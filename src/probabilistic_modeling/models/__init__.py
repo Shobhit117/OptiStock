@@ -8,6 +8,7 @@ from probabilistic_modeling.models.forecasters import (
     load_forecaster,
 )
 from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
+from probabilistic_modeling.models.catboost_count import CatBoostCountForecaster
 from probabilistic_modeling.models.legacy import (
     LegacyCatBoostQuantileForecaster,
     LegacyPerHorizonCatBoostForecaster,
@@ -15,6 +16,7 @@ from probabilistic_modeling.models.legacy import (
 from probabilistic_modeling.models.router import RegimeRouterForecaster
 
 __all__ = [
+    "CatBoostCountForecaster",
     "CatBoostQuantileForecaster",
     "EmpiricalQuantileForecaster",
     "GLMForecaster",

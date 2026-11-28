@@ -530,6 +530,100 @@ def build_stacked_horizon_frame(
     return X_stacked, y_stacked, w_stacked
 
 
+def stacked_fit_valid_indices(
+    group_df: pd.DataFrame,
+    group_pos_arr: np.ndarray,
+    stack_spec: HorizonStackSpec,
+    test_start_pos: int,
+    num_valid_days: int,
+    stacked_zero_subsample_frac: float = 1.0,
+    horizon_subsample_frac: float = 1.0,
+    base_seed: int = 42,
+    weight_col: str | None = "sample_weight",
+) -> tuple[list[np.ndarray], list[np.ndarray | None], list[np.ndarray]]:
+    """
+    Compute leak-free per-horizon training / validation row indices for a stacked multi-horizon panel.
+
+    For each horizon ``h`` the realization date is ``target_pos = group_pos + h``:
+    - Validation pairs: ``test_start_pos - num_valid_days <= target_pos < test_start_pos``.
+    - Training pairs: ``target_pos < test_start_pos - num_valid_days``.
+
+    Training pairs are optionally thinned by staggered Horvitz-Thompson zero-target striding
+    (all positive targets kept; every ``1 / stacked_zero_subsample_frac``-th zero target kept with
+    a horizon-dependent offset and reweighted so the total zero weight is preserved) and by uniform
+    ``horizon_subsample_frac`` subsampling.
+
+    Returns
+    -------
+    fit_idx_per_h, fit_wscale_per_h, val_idx_per_h
+        Positional indices into ``group_df`` per horizon, optional per-row weight multipliers for
+        the training pairs, and validation indices per horizon.
+    """
+    n_horizons = len(stack_spec.target_cols)
+    group_sw_arr = (
+        group_df[weight_col].to_numpy(dtype=np.float64, copy=False)
+        if weight_col is not None and weight_col in group_df.columns
+        else None
+    )
+    fit_idx_per_h: list[np.ndarray] = []
+    fit_wscale_per_h: list[np.ndarray | None] = []
+    val_idx_per_h: list[np.ndarray] = []
+    for h_idx, (target, h_offset) in enumerate(zip(stack_spec.target_cols, stack_spec.target_offsets)):
+        target_pos = group_pos_arr + int(h_offset)
+        not_na = group_df[target].notna().to_numpy(copy=False)
+        has_target = not_na & (target_pos < test_start_pos)
+        if num_valid_days > 0:
+            valid_mask = has_target & (target_pos >= test_start_pos - num_valid_days)
+        else:
+            valid_mask = np.zeros_like(has_target, dtype=bool)
+        fit_mask = has_target & ~valid_mask
+
+        f_idx = np.flatnonzero(fit_mask)
+        w_scale_h: np.ndarray | None = None
+
+        if n_horizons > 1 and stacked_zero_subsample_frac < 1.0 and len(f_idx) > 500:
+            y_h = group_df[target].to_numpy(dtype=np.float64, copy=False)[f_idx]
+            pos_local = np.flatnonzero(y_h > 0.0)
+            zero_local = np.flatnonzero(y_h <= 0.0)
+            stride = max(1, int(round(1.0 / stacked_zero_subsample_frac)))
+            if stride > 1 and len(zero_local) >= stride * 20:
+                offset = h_idx % stride
+                kept_zero_local = zero_local[offset::stride]
+                if group_sw_arr is not None:
+                    w_f = group_sw_arr[f_idx]
+                    tot_zw = float(w_f[zero_local].sum())
+                    kept_zw = float(w_f[kept_zero_local].sum())
+                else:
+                    tot_zw = float(len(zero_local))
+                    kept_zw = float(len(kept_zero_local))
+                z_mult = tot_zw / max(kept_zw, 1e-12)
+
+                merged_local = np.concatenate([pos_local, kept_zero_local])
+                order = np.argsort(merged_local, kind="mergesort")
+                raw_scales = np.concatenate(
+                    [
+                        np.ones(len(pos_local), dtype=np.float64),
+                        np.full(len(kept_zero_local), z_mult, dtype=np.float64),
+                    ]
+                )
+                f_idx = f_idx[merged_local[order]]
+                w_scale_h = raw_scales[order]
+
+        if horizon_subsample_frac < 1.0 and len(f_idx) > 500:
+            n_keep = max(500, int(round(len(f_idx) * horizon_subsample_frac)))
+            if n_keep < len(f_idx):
+                rng_h = np.random.default_rng(base_seed + 1009 * h_idx)
+                pick = np.sort(rng_h.choice(len(f_idx), size=n_keep, replace=False))
+                f_idx = f_idx[pick]
+                if w_scale_h is not None:
+                    w_scale_h = w_scale_h[pick]
+
+        fit_idx_per_h.append(f_idx)
+        fit_wscale_per_h.append(w_scale_h)
+        val_idx_per_h.append(np.flatnonzero(valid_mask))
+    return fit_idx_per_h, fit_wscale_per_h, val_idx_per_h
+
+
 def train_catboost_quantile_stacked(
     X_train: pd.DataFrame,
     y_train: np.ndarray,

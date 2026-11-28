@@ -2358,6 +2358,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
             GLOBAL_MODEL_KEY,
             HorizonStackSpec,
             build_stacked_horizon_frame,
+            stacked_fit_valid_indices,
             train_catboost_quantile_stacked,
         )
 
@@ -2418,78 +2419,20 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         )
 
         base_seed = int((self.catboost_params or {}).get("random_seed", 42))
-        n_horizons = len(stack_spec.target_cols)
-        has_sw_col = "sample_weight" in train_df.columns
         for group_values, group_df in groups:
             g_t0 = time.perf_counter()
             key = CatBoostQuantileModel.group_key(group_values) if partition_cols else ()
             group_pos_arr = train_pos.loc[group_df.index].to_numpy(dtype=np.int64, copy=False)
-            group_sw_arr = (
-                group_df["sample_weight"].to_numpy(dtype=np.float64, copy=False)
-                if has_sw_col
-                else None
+            fit_idx_per_h, fit_wscale_per_h, val_idx_per_h = stacked_fit_valid_indices(
+                group_df,
+                group_pos_arr,
+                stack_spec,
+                test_start_pos,
+                self.num_valid_days,
+                stacked_zero_subsample_frac=self.stacked_zero_subsample_frac,
+                horizon_subsample_frac=self.horizon_subsample_frac,
+                base_seed=base_seed,
             )
-
-            fit_idx_per_h: list[np.ndarray] = []
-            fit_wscale_per_h: list[np.ndarray | None] = []
-            val_idx_per_h: list[np.ndarray] = []
-            for h_idx, (target, h_offset) in enumerate(zip(stack_spec.target_cols, stack_spec.target_offsets)):
-                target_pos = group_pos_arr + int(h_offset)
-                not_na = group_df[target].notna().to_numpy(copy=False)
-                has_target = not_na & (target_pos < test_start_pos)
-                if self.num_valid_days > 0:
-                    valid_mask = has_target & (target_pos >= test_start_pos - self.num_valid_days)
-                else:
-                    valid_mask = np.zeros_like(has_target, dtype=bool)
-                fit_mask = has_target & ~valid_mask
-
-                f_idx = np.flatnonzero(fit_mask)
-                w_scale_h: np.ndarray | None = None
-
-                if (
-                    n_horizons > 1
-                    and self.stacked_zero_subsample_frac < 1.0
-                    and len(f_idx) > 500
-                ):
-                    y_h = group_df[target].to_numpy(dtype=np.float64, copy=False)[f_idx]
-                    pos_local = np.flatnonzero(y_h > 0.0)
-                    zero_local = np.flatnonzero(y_h <= 0.0)
-                    stride = max(1, int(round(1.0 / self.stacked_zero_subsample_frac)))
-                    if stride > 1 and len(zero_local) >= stride * 20:
-                        offset = h_idx % stride
-                        kept_zero_local = zero_local[offset::stride]
-                        if group_sw_arr is not None:
-                            w_f = group_sw_arr[f_idx]
-                            tot_zw = float(w_f[zero_local].sum())
-                            kept_zw = float(w_f[kept_zero_local].sum())
-                        else:
-                            tot_zw = float(len(zero_local))
-                            kept_zw = float(len(kept_zero_local))
-                        z_mult = tot_zw / max(kept_zw, 1e-12)
-
-                        merged_local = np.concatenate([pos_local, kept_zero_local])
-                        order = np.argsort(merged_local, kind="mergesort")
-                        raw_scales = np.concatenate(
-                            [
-                                np.ones(len(pos_local), dtype=np.float64),
-                                np.full(len(kept_zero_local), z_mult, dtype=np.float64),
-                            ]
-                        )
-                        f_idx = f_idx[merged_local[order]]
-                        w_scale_h = raw_scales[order]
-
-                if self.horizon_subsample_frac < 1.0 and len(f_idx) > 500:
-                    n_keep = max(500, int(round(len(f_idx) * self.horizon_subsample_frac)))
-                    if n_keep < len(f_idx):
-                        rng_h = np.random.default_rng(base_seed + 1009 * h_idx)
-                        pick = np.sort(rng_h.choice(len(f_idx), size=n_keep, replace=False))
-                        f_idx = f_idx[pick]
-                        if w_scale_h is not None:
-                            w_scale_h = w_scale_h[pick]
-
-                fit_idx_per_h.append(f_idx)
-                fit_wscale_per_h.append(w_scale_h)
-                val_idx_per_h.append(np.flatnonzero(valid_mask))
 
             X_train, y_train, w_train = build_stacked_horizon_frame(
                 group_df,
@@ -2809,6 +2752,10 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
             return RegimeRouterForecaster.load(out_path)
         if f_type == "glm":
             return GLMForecaster.load(out_path)
+        if f_type == "catboost_count":
+            from probabilistic_modeling.models.catboost_count import CatBoostCountForecaster
+
+            return CatBoostCountForecaster.load(out_path)
         if f_type == "legacy_per_horizon_catboost":
             from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
 

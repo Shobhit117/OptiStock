@@ -52,6 +52,7 @@ except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from probabilistic_modeling import (
+    CatBoostCountForecaster,
     CatBoostQuantileForecaster,
     DEFAULT_QUANTILES,
     DiscreteDistribution,
@@ -82,6 +83,14 @@ ALL_MODELS = (
 
 LEGACY_MODELS = (
     "legacy_catboost",
+)
+
+# Parametric count GBTs (CatBoostCountForecaster): Poisson, NB2, and zero-hurdle NB2
+CB_COUNT_MODELS = (
+    "catboost_poisson",
+    "catboost_nbinom",
+    "catboost_hurdle",
+    "catboost_hurdle_poisson",
 )
 
 ROUTER_MODELS = (
@@ -523,7 +532,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=list(ALL_MODELS),
-        choices=[*ALL_MODELS, *ROUTER_MODELS, *LEGACY_MODELS, "all", "all_with_routers"],
+        choices=[*ALL_MODELS, *ROUTER_MODELS, *LEGACY_MODELS, *CB_COUNT_MODELS, "all", "all_with_routers"],
         help="Models to train and evaluate (default: core 5 models; 'all_with_routers' includes SBC router variants; 'legacy_catboost' runs the 14-model per-horizon CatBoost).",
     )
     parser.add_argument(
@@ -739,7 +748,9 @@ def main() -> None:
         if m in ("glm", "glm_hurdle", "router_glm_emp", "router_glm_emp95", "empirical_trailing", "empirical_seasonal")
     ]
     cb_models_ordered = [
-        m for m in models_to_run if m in ("catboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp")
+        m
+        for m in models_to_run
+        if m in ("catboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp", *CB_COUNT_MODELS)
     ]
 
     for store_id in stores_to_run:
@@ -991,6 +1002,21 @@ def main() -> None:
                                 "learning_rate": 0.08,
                                 "depth": 6,
                                 "one_hot_max_size": 2,
+                                "thread_count": args.n_jobs,
+                                "verbose": False,
+                            },
+                        )
+                        forecaster.fit(ts_cb)
+                        active_ts = ts_cb
+                    elif model_name in CB_COUNT_MODELS:
+                        assert ts_cb is not None
+                        forecaster = CatBoostCountForecaster(
+                            distribution="poisson" if model_name.endswith("poisson") else "nbinom",
+                            hurdle=model_name.startswith("catboost_hurdle"),
+                            catboost_params={
+                                "iterations": args.catboost_iterations,
+                                "learning_rate": 0.08,
+                                "depth": 6,
                                 "thread_count": args.n_jobs,
                                 "verbose": False,
                             },
