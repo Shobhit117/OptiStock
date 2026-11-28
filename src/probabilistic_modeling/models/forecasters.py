@@ -2251,22 +2251,30 @@ class GLMForecaster(ProbabilisticForecaster):
 
 class CatBoostQuantileForecaster(ProbabilisticForecaster):
     """
-    Multi-horizon CatBoost `MultiQuantile` forecaster with Numba-accelerated
-    quantile-to-distribution reconstruction and DDLT calculation.
+    Single Global Multi-Horizon CatBoost ``MultiQuantile`` forecaster with target-day
+    covariate collapsing, Numba-accelerated quantile-to-distribution reconstruction,
+    and DDLT calculation.
 
     What it does
     ------------
-    - **Training (`fit`)**: For each partition in `train_groups` and each horizon
-      `target_t_plus_h`, trains a joint `CatBoostRegressor(loss_function='MultiQuantile:alpha=...')`
-      using a leak-free temporal validation split (`num_valid_days` immediately prior to
-      `test_start_period`).
-    - **Prediction (`predict`)**: Predicts all `K` quantiles simultaneously per horizon,
-      applies non-crossing rearrangement and non-negativity clipping (`predict_catboost_quantile`),
-      and computes the implied discrete expected value `<target>_mu` via `quantiles_to_mean`.
+    - **Training (`fit`)**: Stacks all ``H`` forecast horizons (``target_t_plus_0 .. target_t_plus_{H-1}``)
+      into a single unified panel per partition group, collapsing horizon-aligned future covariates
+      (``<feat>`` + ``<feat>_lag_minus_<h>``) into unified target-day features ``<feat>(t + h)``,
+      shifting relative rolling deviations ``<feat>_rel_<w>`` and integer ``wday`` to ``t + h``,
+      adding explicit ``horizon`` and ``horizon_mod_7`` features, and fitting **one** joint
+      ``CatBoostRegressor(loss_function='MultiQuantile:alpha=...')`` across all horizons and quantiles
+      with a strictly leak-free temporal validation split (`num_valid_days` prior to `test_start_period`).
+    - **Prediction (`predict`)**: Scores all ``H`` horizons and ``K`` quantiles in a single batched
+      ``CatBoostRegressor.predict`` call per group, applies non-crossing rearrangement and
+      non-negativity clipping (`predict_catboost_quantile`), and computes the implied discrete
+      expected value `<target>_mu` via `quantiles_to_mean`.
     - **DDLT (`compute_ddlt`)**: Passes predicted quantile columns to
       `DDLTCalculator.from_quantiles_group`, which converts each row's quantiles into a
       `DiscreteDistribution` via `_quantiles_to_pmf_numba` and convolves them over the
       lead-time distribution.
+
+    Note: The original 14-model per-horizon CatBoost implementation is available in
+    :class:`probabilistic_modeling.models.legacy.LegacyPerHorizonCatBoostForecaster`.
     """
 
     forecaster_type = "catboost"
@@ -2275,15 +2283,25 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         self,
         quantiles: tuple[float, ...] | list[float] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | list[str] | None = None,
-        extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id", "demand_regime_name"),
+        extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
         num_valid_days: int = 28,
         max_train_days: int | None = None,
         catboost_params: dict[str, Any] | None = None,
         tol: float = 1e-4,
         restrict_future_leads: bool = False,
         velocity_tiers: bool | str = False,
+        horizon_subsample_frac: float = 1.0,
+        stacked_zero_subsample_frac: float = 0.25,
     ):
         super().__init__()
+        if not (0.0 < float(horizon_subsample_frac) <= 1.0):
+            raise ValueError(
+                f"horizon_subsample_frac must be in (0.0, 1.0], got {horizon_subsample_frac}."
+            )
+        if not (0.0 < float(stacked_zero_subsample_frac) <= 1.0):
+            raise ValueError(
+                f"stacked_zero_subsample_frac must be in (0.0, 1.0], got {stacked_zero_subsample_frac}."
+            )
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
@@ -2293,6 +2311,8 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         self.tol = tol
         self.restrict_future_leads = restrict_future_leads
         self.velocity_tiers = velocity_tiers
+        self.horizon_subsample_frac = float(horizon_subsample_frac)
+        self.stacked_zero_subsample_frac = float(stacked_zero_subsample_frac)
         self.model: "CatBoostQuantileModel | None" = None
 
     def _resolve_velocity_col(self) -> str | None:
@@ -2316,23 +2336,30 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
 
     def fit(self, ts: "DiscreteTimeSeries") -> "CatBoostQuantileModel":
         """
-        Trains one `CatBoostRegressor` per `(group, horizon)` pair and returns the
-        fitted `CatBoostQuantileModel` container.
+        Trains a single global multi-horizon ``CatBoostRegressor`` per partition group across
+        all stacked horizons ``target_t_plus_0 .. target_t_plus_{H-1}`` and returns the fitted
+        ``CatBoostQuantileModel`` container.
 
-        How the temporal validation split works (lines 869-872)
-        -------------------------------------------------------
-        For a row at period position `group_pos` and a horizon `target_t_plus_h` with offset
-        `h = ts._target_offset(target)`:
-        - The target realization occurs at period position `target_pos = group_pos + h`.
-        - To prevent any look-ahead into the test set, `has_target` requires `target_pos < test_start_pos`.
-        - The validation set (`valid_mask`) consists of rows whose realization date `target_pos`
-          falls in the last `num_valid_days` before `test_start_period`
-          (`test_start_pos - num_valid_days <= target_pos < test_start_pos`).
-        - The training set (`fit_mask`) consists of all earlier rows (`target_pos < test_start_pos - num_valid_days`),
-          optionally bounded by `max_train_days` so training on multi-year panels stays fast
-          and focused on recent regime dynamics.
+        How the leak-free stacked temporal validation split works
+        ---------------------------------------------------------
+        For an origin row at period position ``group_pos`` and a horizon ``target_t_plus_h``
+        with offset ``h = ts._target_offset(target)``:
+        - The target realization occurs at period position ``target_pos = group_pos + h``.
+        - To prevent any look-ahead into the test set, ``has_target`` requires ``target_pos < test_start_pos``.
+        - Validation pairs ``(row, h)`` are those whose realization date ``target_pos`` falls in
+          the last ``num_valid_days`` prior to ``test_start_period``
+          (``test_start_pos - num_valid_days <= target_pos < test_start_pos``).
+        - Training pairs ``(row, h)`` are all earlier realizations (``target_pos < test_start_pos - num_valid_days``),
+          optionally subsampled uniformly per horizon via ``horizon_subsample_frac`` to eliminate
+          overlapping-window redundancy on large multi-horizon panels.
         """
-        from probabilistic_modeling.models.catboost_quantile import CatBoostQuantileModel, train_catboost_quantile
+        from probabilistic_modeling.models.catboost_quantile import (
+            CatBoostQuantileModel,
+            GLOBAL_MODEL_KEY,
+            HorizonStackSpec,
+            build_stacked_horizon_frame,
+            train_catboost_quantile_stacked,
+        )
 
         t0 = time.perf_counter()
         self._bind_training_context(ts)
@@ -2340,7 +2367,6 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         vel_col = self._resolve_velocity_col()
         if vel_col is not None and vel_col not in partition_cols and vel_col in ts.df.columns:
             partition_cols.append(vel_col)
-        # Exclude redundant demand_regime_name from cat features if already partitioned by demand_regime:
         redundant_cats = {"demand_regime_name"} if "demand_regime" in partition_cols else set()
         available_extra_cats = [
             c
@@ -2352,16 +2378,14 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         self.feature_cols_ = list(feature_cols)
         self.cat_feature_cols_ = list(cat_cols)
 
-        horizon_feature_cols = {}
-        horizon_cat_feature_cols = {}
-        for target in ts.target_cols:
-            allowed_num = set(ts.get_features_for_horizon(target, restrict_future_leads=self.restrict_future_leads))
-            horizon_feature_cols[target] = [c for c in feature_cols if c in allowed_num]
-            horizon_cat_feature_cols[target] = ts.get_cat_features_for_horizon(
-                target,
-                restrict_future_leads=self.restrict_future_leads,
-                extra_cat_cols=available_extra_cats,
-            )
+        stack_spec = HorizonStackSpec.from_time_series(
+            ts,
+            feature_cols=feature_cols,
+            cat_cols=cat_cols,
+            restrict_future_leads=self.restrict_future_leads,
+        )
+        s_num_cols = stack_spec.stacked_num_cols
+        s_cat_cols = stack_spec.stacked_cat_cols
 
         result = CatBoostQuantileModel(
             self.quantiles,
@@ -2369,8 +2393,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
             feature_cols,
             cat_cols,
             partition_cols,
-            horizon_feature_cols=horizon_feature_cols,
-            horizon_cat_feature_cols=horizon_cat_feature_cols,
+            stack_spec=stack_spec,
         )
 
         test_start_pos = (
@@ -2385,53 +2408,137 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
 
         groups = list(train_df.groupby(partition_cols, observed=True)) if partition_cols else [((), train_df)]
         logger.info(
-            "Starting CatBoost MultiQuantile training (%d quantiles, %d group(s), %d horizon(s), %d num features, %d cat features)...",
+            "Starting Global Multi-Horizon CatBoost training (%d quantiles, %d group(s), %d stacked horizon(s), %d stacked num features, %d stacked cat features, zero_subsample=%.2f)...",
             len(self.quantiles),
             len(groups),
             len(ts.target_cols),
-            len(feature_cols),
-            len(cat_cols),
+            len(s_num_cols),
+            len(s_cat_cols),
+            self.stacked_zero_subsample_frac,
         )
 
-        n_horizons = len(ts.target_cols)
+        base_seed = int((self.catboost_params or {}).get("random_seed", 42))
+        n_horizons = len(stack_spec.target_cols)
+        has_sw_col = "sample_weight" in train_df.columns
         for group_values, group_df in groups:
+            g_t0 = time.perf_counter()
             key = CatBoostQuantileModel.group_key(group_values) if partition_cols else ()
-            group_pos = train_pos.loc[group_df.index]
-            for h_idx, target in enumerate(ts.target_cols, start=1):
-                h_t0 = time.perf_counter()
-                target_pos = group_pos + ts._target_offset(target)
-                has_target = group_df[target].notna() & (target_pos < test_start_pos)
-                valid_mask = has_target & (target_pos >= test_start_pos - self.num_valid_days)
+            group_pos_arr = train_pos.loc[group_df.index].to_numpy(dtype=np.int64, copy=False)
+            group_sw_arr = (
+                group_df["sample_weight"].to_numpy(dtype=np.float64, copy=False)
+                if has_sw_col
+                else None
+            )
+
+            fit_idx_per_h: list[np.ndarray] = []
+            fit_wscale_per_h: list[np.ndarray | None] = []
+            val_idx_per_h: list[np.ndarray] = []
+            for h_idx, (target, h_offset) in enumerate(zip(stack_spec.target_cols, stack_spec.target_offsets)):
+                target_pos = group_pos_arr + int(h_offset)
+                not_na = group_df[target].notna().to_numpy(copy=False)
+                has_target = not_na & (target_pos < test_start_pos)
+                if self.num_valid_days > 0:
+                    valid_mask = has_target & (target_pos >= test_start_pos - self.num_valid_days)
+                else:
+                    valid_mask = np.zeros_like(has_target, dtype=bool)
                 fit_mask = has_target & ~valid_mask
-                h_num_cols, h_cat_cols = result.features_for_target(target)
-                logger.info(
-                    "Training CatBoost model for group %s, horizon [%d/%d] (%s): %d train rows, %d validation rows...",
-                    key or "(all)",
-                    h_idx,
-                    n_horizons,
-                    target,
-                    int(fit_mask.sum()),
-                    int(valid_mask.sum()),
+
+                f_idx = np.flatnonzero(fit_mask)
+                w_scale_h: np.ndarray | None = None
+
+                if (
+                    n_horizons > 1
+                    and self.stacked_zero_subsample_frac < 1.0
+                    and len(f_idx) > 500
+                ):
+                    y_h = group_df[target].to_numpy(dtype=np.float64, copy=False)[f_idx]
+                    pos_local = np.flatnonzero(y_h > 0.0)
+                    zero_local = np.flatnonzero(y_h <= 0.0)
+                    stride = max(1, int(round(1.0 / self.stacked_zero_subsample_frac)))
+                    if stride > 1 and len(zero_local) >= stride * 20:
+                        offset = h_idx % stride
+                        kept_zero_local = zero_local[offset::stride]
+                        if group_sw_arr is not None:
+                            w_f = group_sw_arr[f_idx]
+                            tot_zw = float(w_f[zero_local].sum())
+                            kept_zw = float(w_f[kept_zero_local].sum())
+                        else:
+                            tot_zw = float(len(zero_local))
+                            kept_zw = float(len(kept_zero_local))
+                        z_mult = tot_zw / max(kept_zw, 1e-12)
+
+                        merged_local = np.concatenate([pos_local, kept_zero_local])
+                        order = np.argsort(merged_local, kind="mergesort")
+                        raw_scales = np.concatenate(
+                            [
+                                np.ones(len(pos_local), dtype=np.float64),
+                                np.full(len(kept_zero_local), z_mult, dtype=np.float64),
+                            ]
+                        )
+                        f_idx = f_idx[merged_local[order]]
+                        w_scale_h = raw_scales[order]
+
+                if self.horizon_subsample_frac < 1.0 and len(f_idx) > 500:
+                    n_keep = max(500, int(round(len(f_idx) * self.horizon_subsample_frac)))
+                    if n_keep < len(f_idx):
+                        rng_h = np.random.default_rng(base_seed + 1009 * h_idx)
+                        pick = np.sort(rng_h.choice(len(f_idx), size=n_keep, replace=False))
+                        f_idx = f_idx[pick]
+                        if w_scale_h is not None:
+                            w_scale_h = w_scale_h[pick]
+
+                fit_idx_per_h.append(f_idx)
+                fit_wscale_per_h.append(w_scale_h)
+                val_idx_per_h.append(np.flatnonzero(valid_mask))
+
+            X_train, y_train, w_train = build_stacked_horizon_frame(
+                group_df,
+                stack_spec,
+                fit_idx_per_h,
+                include_targets=True,
+                weight_col="sample_weight",
+                weight_scales_per_horizon=fit_wscale_per_h,
+            )
+            X_val, y_val, w_val = (
+                build_stacked_horizon_frame(
+                    group_df,
+                    stack_spec,
+                    val_idx_per_h,
+                    include_targets=True,
+                    weight_col="sample_weight",
                 )
-                cb_model = train_catboost_quantile(
-                    group_df[fit_mask],
-                    h_num_cols,
-                    h_cat_cols,
-                    target,
-                    self.quantiles,
-                    eval_df=group_df[valid_mask] if self.num_valid_days > 0 else None,
-                    params=self.catboost_params,
-                )
-                result.models.setdefault(key, {})[target] = cb_model
-                logger.info(
-                    "Completed CatBoost model for group %s, %s in %.2fs (best iteration: %s)",
-                    key or "(all)",
-                    target,
-                    time.perf_counter() - h_t0,
-                    cb_model.get_best_iteration(),
-                )
+                if self.num_valid_days > 0
+                else (None, None, None)
+            )
+            logger.info(
+                "Training Global CatBoost model for group %s across %d horizons: %d stacked train rows, %d stacked validation rows...",
+                key or "(all)",
+                len(stack_spec.target_cols),
+                len(X_train),
+                0 if X_val is None else len(X_val),
+            )
+            cb_model = train_catboost_quantile_stacked(
+                X_train=X_train,
+                y_train=y_train,
+                feature_cols=s_num_cols,
+                cat_feature_cols=s_cat_cols,
+                quantiles=self.quantiles,
+                w_train=w_train,
+                X_eval=X_val,
+                y_eval=y_val,
+                w_eval=w_val,
+                params=self.catboost_params,
+            )
+            result.models[key] = {GLOBAL_MODEL_KEY: cb_model}
+            logger.info(
+                "Completed Global CatBoost model for group %s in %.2fs (best iteration: %s)",
+                key or "(all)",
+                time.perf_counter() - g_t0,
+                cb_model.get_best_iteration(),
+            )
+
         self.model = result
-        logger.info("Finished all CatBoost horizon models in %.2fs", time.perf_counter() - t0)
+        logger.info("Finished Global Multi-Horizon CatBoost training in %.2fs", time.perf_counter() - t0)
         return result
 
     def predict(
@@ -2443,9 +2550,14 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
     ) -> pd.DataFrame:
         """
         Generates quantile forecast columns (`<target>_q_<level>`) and implied discrete
-        mean columns (`<target>_mu`) across all horizons, plus cumulative error metrics.
+        mean columns (`<target>_mu`) across all horizons in a single batched pass per group,
+        plus cumulative error metrics.
         """
-        from probabilistic_modeling.models.catboost_quantile import predict_catboost_quantile
+        from probabilistic_modeling.models.catboost_quantile import (
+            GLOBAL_MODEL_KEY,
+            build_stacked_horizon_frame,
+            predict_catboost_quantile,
+        )
 
         t0 = time.perf_counter()
         cb_container = model if model is not None else self.model
@@ -2484,38 +2596,60 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         )
         preds = {target: np.full((len(test_data), len(levels)), np.nan) for target in cb_container.target_cols}
 
-        if cb_container.train_groups:
-            groups = test_data.groupby(cb_container.train_groups, observed=True).indices
-        else:
-            groups = {(): np.arange(len(test_data))}
+        if len(test_data) > 0:
+            if cb_container.train_groups:
+                groups = test_data.groupby(cb_container.train_groups, observed=True).indices
+            else:
+                groups = {(): np.arange(len(test_data))}
 
-        for group_values, idx in groups.items():
-            key = cb_container.group_key(group_values) if cb_container.train_groups else ()
-            group_models = cb_container.models.get(key)
-            if group_models is None and cb_container.train_groups:
-                # Fallback if an inference demand_regime / velocity_tier was unseen in training:
-                tier_indices = [
-                    i
-                    for i, c in enumerate(cb_container.train_groups)
-                    if c in ("velocity_tier", "demand_regime", "demand_regime_name")
-                ]
-                if tier_indices:
-                    t_idx = tier_indices[-1]
-                    for cand in ("1", "0", "2", "3", "intermittent", "lumpy", "erratic", "smooth"):
-                        cand_key = list(key)
-                        cand_key[t_idx] = cand
-                        group_models = cb_container.models.get(tuple(cand_key))
-                        if group_models is not None:
-                            break
-            if group_models is None:
-                logger.warning("No CatBoost model available for group %s; skipping %d rows", key, len(idx))
-                continue
-            group_df = test_data.iloc[idx]
-            for target, cb_model in group_models.items():
-                h_num_cols, h_cat_cols = cb_container.features_for_target(target)
-                preds[target][idx] = predict_catboost_quantile(
-                    cb_model, group_df, h_num_cols, h_cat_cols
-                )
+            for group_values, idx in groups.items():
+                if len(idx) == 0:
+                    continue
+                key = cb_container.group_key(group_values) if cb_container.train_groups else ()
+                group_models = cb_container.models.get(key)
+                if group_models is None and cb_container.train_groups:
+                    tier_indices = [
+                        i
+                        for i, c in enumerate(cb_container.train_groups)
+                        if c in ("velocity_tier", "demand_regime", "demand_regime_name")
+                    ]
+                    if tier_indices:
+                        t_idx = tier_indices[-1]
+                        for cand in ("1", "0", "2", "3", "intermittent", "lumpy", "erratic", "smooth"):
+                            cand_key = list(key)
+                            cand_key[t_idx] = cand
+                            group_models = cb_container.models.get(tuple(cand_key))
+                            if group_models is not None:
+                                break
+                if group_models is None:
+                    logger.warning("No CatBoost model available for group %s; skipping %d rows", key, len(idx))
+                    continue
+
+                group_df = test_data.iloc[idx]
+                stack_spec = getattr(cb_container, "stack_spec", None)
+                if stack_spec is not None and GLOBAL_MODEL_KEY in group_models:
+                    cb_model = group_models[GLOBAL_MODEL_KEY]
+                    m_rows = len(group_df)
+                    full_idx = np.arange(m_rows, dtype=np.intp)
+                    X_stacked, _, _ = build_stacked_horizon_frame(
+                        group_df,
+                        stack_spec,
+                        [full_idx] * len(stack_spec.target_cols),
+                        include_targets=False,
+                    )
+                    s_num_cols = stack_spec.stacked_num_cols
+                    s_cat_cols = stack_spec.stacked_cat_cols
+                    stacked_preds = predict_catboost_quantile(
+                        cb_model, X_stacked, s_num_cols, s_cat_cols
+                    )
+                    for h_i, target in enumerate(stack_spec.target_cols):
+                        preds[target][idx] = stacked_preds[h_i * m_rows : (h_i + 1) * m_rows]
+                else:
+                    for target, cb_model in group_models.items():
+                        h_num_cols, h_cat_cols = cb_container.features_for_target(target)
+                        preds[target][idx] = predict_catboost_quantile(
+                            cb_model, group_df, h_num_cols, h_cat_cols
+                        )
 
         new_cols = {}
         for target, arr in preds.items():
@@ -2598,6 +2732,8 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                 "tol": self.tol,
                 "restrict_future_leads": self.restrict_future_leads,
                 "velocity_tiers": self.velocity_tiers,
+                "horizon_subsample_frac": self.horizon_subsample_frac,
+                "stacked_zero_subsample_frac": self.stacked_zero_subsample_frac,
                 "prefix": prefix,
             },
         )
@@ -2631,13 +2767,15 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                     if c not in ("velocity_tier", "demand_regime", "demand_regime_name")
                 ],
             ),
-            extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id", "demand_regime_name"))),
+            extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
             num_valid_days=int(meta.get("num_valid_days", 28)),
             max_train_days=meta.get("max_train_days"),
             catboost_params=meta.get("catboost_params"),
             tol=float(meta.get("tol", 1e-4)),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),
             velocity_tiers=meta.get("velocity_tiers", inferred_vel),
+            horizon_subsample_frac=float(meta.get("horizon_subsample_frac", 1.0)),
+            stacked_zero_subsample_frac=float(meta.get("stacked_zero_subsample_frac", 0.25)),
         )
         forecaster.model = cb_model
         if meta:
@@ -2652,21 +2790,9 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
 def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
     """
     Universal loader that inspects `out_dir` and reconstructs the appropriate
-    fitted `ProbabilisticForecaster` (`GLMForecaster`, `CatBoostQuantileForecaster`, or
+    fitted `ProbabilisticForecaster` (`GLMForecaster`, `CatBoostQuantileForecaster`,
+    `LegacyPerHorizonCatBoostForecaster`, `RegimeRouterForecaster`, or
     `EmpiricalQuantileForecaster`), complete with its feature specification and series metadata.
-
-    What it does
-    ------------
-    1. Checks `<out_dir>/forecaster_meta.json` for `"forecaster_type"` (`"empirical"`,
-       `"glm"`, or `"catboost"`) and dispatches to the corresponding `.load(out_path)`.
-    2. Falls back to checking `<out_dir>/catboost_meta.json` or `<out_dir>/glm_meta.json`
-       so directories saved directly via `CatBoostQuantileModel.save` or `GLMModel.save`
-       are also loaded seamlessly.
-
-    Where it is used
-    ----------------
-    Exported at the top-level package (`probabilistic_modeling.load_forecaster`) for
-    reloading any saved model artifact directory without hardcoding the model class.
     """
     out_path = Path(out_dir)
     meta_file = out_path / "forecaster_meta.json"
@@ -2683,10 +2809,26 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
             return RegimeRouterForecaster.load(out_path)
         if f_type == "glm":
             return GLMForecaster.load(out_path)
+        if f_type == "legacy_per_horizon_catboost":
+            from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
+
+            return LegacyPerHorizonCatBoostForecaster.load(out_path)
         if f_type == "catboost":
+            cb_meta_path = out_path / f"{meta.get('prefix', 'catboost')}_meta.json"
+            if cb_meta_path.exists():
+                cb_meta = json.loads(cb_meta_path.read_text(encoding="utf-8"))
+                if cb_meta.get("architecture") == "per_horizon" and cb_meta.get("stack_spec") is None:
+                    from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
+
+                    return LegacyPerHorizonCatBoostForecaster.load(out_path)
             return CatBoostQuantileForecaster.load(out_path)
         raise ValueError(f"Unknown forecaster_type '{f_type}' in {meta_file}.")
     if (out_path / "catboost_meta.json").exists():
+        cb_meta = json.loads((out_path / "catboost_meta.json").read_text(encoding="utf-8"))
+        if cb_meta.get("architecture") == "per_horizon" and cb_meta.get("stack_spec") is None:
+            from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
+
+            return LegacyPerHorizonCatBoostForecaster.load(out_path)
         return CatBoostQuantileForecaster.load(out_path)
     if (out_path / "glm_meta.json").exists():
         return GLMForecaster.load(out_path)

@@ -1,4 +1,4 @@
-"""Probabilistic forecasters (grouped count GLMs, CatBoost multi-quantile, SBC regime router, empirical baseline)."""
+"""Probabilistic forecasters (grouped count GLMs, global multi-horizon CatBoost, SBC regime router, empirical baseline, and legacy models)."""
 from probabilistic_modeling.models.forecasters import (
     CatBoostQuantileForecaster,
     GLMForecaster,
@@ -8,16 +8,21 @@ from probabilistic_modeling.models.forecasters import (
     load_forecaster,
 )
 from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
+from probabilistic_modeling.models.legacy import (
+    LegacyCatBoostQuantileForecaster,
+    LegacyPerHorizonCatBoostForecaster,
+)
 from probabilistic_modeling.models.router import RegimeRouterForecaster
 
 __all__ = [
     "CatBoostQuantileForecaster",
     "EmpiricalQuantileForecaster",
     "GLMForecaster",
+    "LegacyCatBoostQuantileForecaster",
+    "LegacyPerHorizonCatBoostForecaster",
     "ProbabilisticForecaster",
     "RegimeRouterForecaster",
     "compute_forecasting_metrics",
     "evaluate_quantile_forecasts",
     "load_forecaster",
 ]
-

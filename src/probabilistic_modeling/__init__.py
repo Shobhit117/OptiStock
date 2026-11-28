@@ -53,6 +53,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "ProbabilisticForecaster": "models.forecasters",
     "GLMForecaster": "models.forecasters",
     "CatBoostQuantileForecaster": "models.forecasters",
+    "LegacyPerHorizonCatBoostForecaster": "models.legacy",
     "EmpiricalQuantileForecaster": "models.baseline",
     "RegimeRouterForecaster": "models.router",
     "load_forecaster": "models.forecasters",

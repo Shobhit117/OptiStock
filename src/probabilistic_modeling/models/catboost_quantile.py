@@ -1,40 +1,52 @@
 """
-CatBoost multi-quantile regression for multi-horizon demand forecasting.
+CatBoost multi-quantile regression for single-model multi-horizon demand forecasting.
 
 What this module does
 ---------------------
-Provides low-level training, prediction, feature preparation, and `.cbm` + JSON persistence
-for CatBoost ``MultiQuantile`` models (:class:`CatBoostQuantileModel`). One CatBoost regressor
-is trained per forecast horizon (``target_t_plus_<h>``) and, optionally, per training group.
+Provides vectorized horizon-stacking (:class:`HorizonStackSpec`, :func:`build_stacked_horizon_frame`),
+low-level training and prediction (:func:`train_catboost_quantile`, :func:`train_catboost_quantile_stacked`,
+:func:`predict_catboost_quantile`), and ``.cbm`` + JSON persistence (:class:`CatBoostQuantileModel`)
+for CatBoost ``MultiQuantile`` models.
 
-Why this module is needed
--------------------------
-Instead of fitting 12 separate quantile regression trees per horizon (one per quantile level
-``tau``), CatBoost's ``MultiQuantile:alpha=tau_1,...,tau_K`` loss optimizes the sum of pinball
-losses across all ``K`` quantile levels simultaneously in a single multi-output tree ensemble.
-This is ~10x faster to train and score than separate models and drastically reduces quantile
-crossing. Any residual crossing is removed via :func:`rearrange_quantiles`.
+How the Single Global Multi-Horizon Model Works
+-----------------------------------------------
+Instead of training ``H`` separate GBDT ensembles (one per ``target_t_plus_0 .. target_t_plus_{H-1}``),
+all ``H`` forecast horizons are stacked into a single unified training panel:
+1. **Target-day covariate alignment**: Future-known covariate families (``<feat>`` at ``h=0`` and
+   ``<feat>_lag_minus_<h>`` at ``h=1..H-1``, such as ``sell_price``, ``is_event``, ``snap``,
+   ``event_type``, ``day_of_month``) are collapsed into a single target-day column ``<feat>(t + h)``.
+2. **Exact target-day relative deviations**: Relative rolling deviations ``<feat>_rel_<w>``
+   (such as ``sell_price_rel_28``) are shifted from origin ``t`` to target day ``t + h`` via
+   ``<feat>(t + h) - <feat>(t) + <feat>_rel_<w>(t)``.
+3. **Target-day weekday alignment**: Integer-coded origin ``wday`` (``1..7`` or ``0..6``) is
+   shifted directly to target day ``t + h`` via ``((wday - base + h) % 7) + base`` so a single
+   tree split captures day-of-week seasonality across all ``H`` horizons simultaneously.
+4. **Explicit horizon features**: Continuous ``horizon`` (``0 .. H-1``) and ``horizon_mod_7``
+   (``h % 7``) allow oblivious trees to expand predictive quantile intervals smoothly as forecast
+   lead time increases while sharing statistical strength across all horizons and SKUs.
 
-Where this module is used
--------------------------
-- Wrapped by :class:`probabilistic_modeling.models.forecasters.CatBoostQuantileForecaster`
-- ``quantile_col_name`` is also used by :class:`EmpiricalQuantileForecaster`,
-  :func:`evaluate_quantile_forecasts`, and :meth:`DDLTCalculator.from_quantiles_group`.
+The legacy 14-model per-horizon implementation is preserved in
+:class:`probabilistic_modeling.models.legacy.LegacyPerHorizonCatBoostForecaster`.
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import logging
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
 
 from probabilistic_modeling.distributions.quantile import rearrange_quantiles, validate_quantile_levels
 
+if TYPE_CHECKING:
+    from probabilistic_modeling.time_series import DiscreteTimeSeries
+
 logger = logging.getLogger(__name__)
+
+GLOBAL_MODEL_KEY = "__global__"
 
 # Default hyperparameters for CatBoostRegressor when training MultiQuantile models.
 # `allow_writing_files=False` prevents CatBoost from creating `catboost_info/` directories on disk.
@@ -43,6 +55,7 @@ DEFAULT_CATBOOST_PARAMS: dict[str, Any] = {
     "learning_rate": 0.1,
     "depth": 8,
     "l2_leaf_reg": 3.0,
+    "one_hot_max_size": 16,
     "early_stopping_rounds": 50,
     "random_seed": 42,
     "thread_count": -1,
@@ -60,15 +73,505 @@ def multiquantile_loss(quantiles: list[float] | tuple[float, ...] | np.ndarray) 
     return "MultiQuantile:alpha=" + ",".join(f"{q:g}" for q in levels)
 
 
+def _is_clean_str_categorical(s: pd.Series) -> bool:
+    """Return True if ``s`` is a ``pd.Categorical`` with string/object categories and no ``-1`` (NaN) codes."""
+    if not isinstance(s.dtype, pd.CategoricalDtype):
+        return False
+    cats_dtype = s.cat.categories.dtype
+    if not (cats_dtype == object or isinstance(cats_dtype, pd.StringDtype)):
+        return False
+    codes = s.cat.codes.to_numpy(copy=False)
+    return bool(len(codes) == 0 or codes.min() >= 0)
+
+
 def prepare_features(df: pd.DataFrame, feature_cols: list[str], cat_feature_cols: list[str]) -> pd.DataFrame:
     """
-    Select numerical (`feature_cols`) and categorical (`cat_feature_cols`) columns from ``df``
-    and cast categorical columns to ``str`` (required by ``catboost.Pool``).
+    Select numerical (``feature_cols``) and categorical (``cat_feature_cols``) columns from ``df``
+    and ensure categorical columns are ``catboost.Pool``-compatible (preserving zero-copy string
+    ``pd.Categorical`` columns when already clean, otherwise casting to ``str``).
     """
-    X = df[feature_cols + cat_feature_cols].copy()
-    for col in cat_feature_cols:
+    cols = feature_cols + cat_feature_cols
+    needs_cast = [c for c in cat_feature_cols if not _is_clean_str_categorical(df[c])]
+    if not needs_cast and list(df.columns) == cols:
+        return df
+    X = df[cols].copy()
+    for col in needs_cast:
         X[col] = X[col].astype(str)
     return X
+
+
+def _encode_cat_series_fast(s: pd.Series) -> tuple[np.ndarray, pd.Index]:
+    """
+    Encode an origin series ``s`` (length ``N``) once into nonnegative ``int32`` codes and a
+    unique string ``pd.Index`` of categories so stacked ``(N * H)`` categorical columns can be
+    built via ``pd.Categorical.from_codes`` without allocating ``N * H`` Python strings.
+    """
+    if isinstance(s.dtype, pd.CategoricalDtype):
+        str_cats = pd.Index([str(c) for c in s.cat.categories], dtype="object")
+        if str_cats.is_unique:
+            codes = s.cat.codes.to_numpy(dtype=np.int32, copy=True)
+            if len(codes) > 0 and codes.min() < 0:
+                if "__missing__" in str_cats:
+                    miss_code = int(str_cats.get_loc("__missing__"))
+                else:
+                    miss_code = len(str_cats)
+                    str_cats = str_cats.append(pd.Index(["__missing__"], dtype="object"))
+                codes[codes < 0] = miss_code
+            return codes, str_cats
+
+    codes_raw, uniques = pd.factorize(s.astype(str), sort=False)
+    codes = np.asarray(codes_raw, dtype=np.int32)
+    cats = pd.Index(uniques, dtype="object")
+    if len(codes) > 0 and codes.min() < 0:
+        miss_code = len(cats)
+        cats = cats.append(pd.Index(["__missing__"], dtype="object"))
+        codes = codes.copy()
+        codes[codes < 0] = miss_code
+    return codes, cats
+
+
+def _infer_wday_base(s: pd.Series) -> int | None:
+    """
+    Detect whether ``wday`` uses ``0..6`` (ISO/Pandas) or ``1..7`` (M5) integer weekday coding.
+    Returns ``0``, ``1``, or ``None`` (when ``wday`` uses string names like ``'Mon'``).
+    """
+    vals = s.dropna()
+    if len(vals) == 0:
+        return None
+    if isinstance(vals.dtype, pd.CategoricalDtype):
+        raw = vals.cat.categories
+    else:
+        raw = pd.unique(vals)
+    num = pd.to_numeric(pd.Series(raw), errors="coerce")
+    if num.isna().any():
+        return None
+    arr = num.to_numpy(dtype=np.float64)
+    if not np.all(np.floor(arr) == arr):
+        return None
+    iarr = arr.astype(int)
+    lo, hi = int(iarr.min()), int(iarr.max())
+    if lo >= 0 and hi <= 6 and (lo == 0 or hi == 6):
+        return 0
+    if lo >= 1 and hi <= 7:
+        return 1
+    return None
+
+
+@dataclass
+class HorizonStackSpec:
+    """
+    Serializable specification describing how wide multi-horizon panel features are collapsed
+    and aligned into a single stacked ``(origin_row, horizon)`` design matrix.
+    """
+
+    target_cols: list[str]
+    target_offsets: list[int]
+    origin_num_cols: list[str]
+    origin_cat_cols: list[str]
+    aligned_num_families: dict[str, dict[int, str]] = field(default_factory=dict)
+    aligned_cat_families: dict[str, dict[int, str]] = field(default_factory=dict)
+    aligned_rel_adjustments: dict[str, str] = field(default_factory=dict)
+    wday_base: int | None = None
+    uncollapsed_lead_horizons: dict[str, int] = field(default_factory=dict)
+    restrict_future_leads: bool = False
+
+    @property
+    def stacked_num_cols(self) -> list[str]:
+        """Ordered numerical feature names fed to the global multi-horizon CatBoost model."""
+        return [
+            *self.origin_num_cols,
+            *self.aligned_num_families.keys(),
+            "horizon",
+            "horizon_mod_7",
+        ]
+
+    @property
+    def stacked_cat_cols(self) -> list[str]:
+        """Ordered categorical feature names fed to the global multi-horizon CatBoost model."""
+        return [
+            *self.origin_cat_cols,
+            *self.aligned_cat_families.keys(),
+        ]
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize ``HorizonStackSpec`` to a JSON-compatible dictionary."""
+        return {
+            "target_cols": list(self.target_cols),
+            "target_offsets": [int(h) for h in self.target_offsets],
+            "origin_num_cols": list(self.origin_num_cols),
+            "origin_cat_cols": list(self.origin_cat_cols),
+            "aligned_num_families": {
+                base: {str(h): col for h, col in hmap.items()}
+                for base, hmap in self.aligned_num_families.items()
+            },
+            "aligned_cat_families": {
+                base: {str(h): col for h, col in hmap.items()}
+                for base, hmap in self.aligned_cat_families.items()
+            },
+            "aligned_rel_adjustments": dict(self.aligned_rel_adjustments),
+            "wday_base": self.wday_base,
+            "uncollapsed_lead_horizons": {
+                col: int(h) for col, h in self.uncollapsed_lead_horizons.items()
+            },
+            "restrict_future_leads": bool(self.restrict_future_leads),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "HorizonStackSpec":
+        """Reconstruct a ``HorizonStackSpec`` from a JSON dictionary."""
+        return cls(
+            target_cols=list(data["target_cols"]),
+            target_offsets=[int(h) for h in data["target_offsets"]],
+            origin_num_cols=list(data["origin_num_cols"]),
+            origin_cat_cols=list(data["origin_cat_cols"]),
+            aligned_num_families={
+                base: {int(h): col for h, col in hmap.items()}
+                for base, hmap in data.get("aligned_num_families", {}).items()
+            },
+            aligned_cat_families={
+                base: {int(h): col for h, col in hmap.items()}
+                for base, hmap in data.get("aligned_cat_families", {}).items()
+            },
+            aligned_rel_adjustments=dict(data.get("aligned_rel_adjustments", {})),
+            wday_base=data.get("wday_base"),
+            uncollapsed_lead_horizons={
+                col: int(h) for col, h in data.get("uncollapsed_lead_horizons", {}).items()
+            },
+            restrict_future_leads=bool(data.get("restrict_future_leads", False)),
+        )
+
+    @classmethod
+    def from_time_series(
+        cls,
+        ts: "DiscreteTimeSeries",
+        feature_cols: list[str],
+        cat_cols: list[str],
+        restrict_future_leads: bool = False,
+    ) -> "HorizonStackSpec":
+        """
+        Inspect ``ts`` to discover all horizon-aligned covariate families (``<base>`` +
+        ``<base>_lag_minus_<h>``), relative deviation columns (``<base>_rel_<w>``), and
+        integer weekday encodings so stacked horizons receive exact target-day covariates.
+        """
+        target_cols = list(ts.target_cols)
+        target_offsets = [int(ts._target_offset(t)) for t in target_cols]
+        pos_offsets = [h for h in target_offsets if h > 0]
+        df_cols_set = set(ts.df.columns)
+        num_set = set(feature_cols)
+        cat_set = set(cat_cols)
+
+        aligned_num_families: dict[str, dict[int, str]] = {}
+        consumed_num: set[str] = set()
+        if pos_offsets:
+            for col in feature_cols:
+                if "_lag_minus_" in col or col in consumed_num:
+                    continue
+                lead_map: dict[int, str] = {}
+                complete = True
+                for h in target_offsets:
+                    cand = col if h == 0 else f"{col}_lag_minus_{h}"
+                    if cand in num_set or cand in df_cols_set:
+                        lead_map[h] = cand
+                    else:
+                        complete = False
+                        break
+                if complete:
+                    aligned_num_families[col] = lead_map
+                    consumed_num.update(lead_map.values())
+
+        aligned_cat_families: dict[str, dict[int, str]] = {}
+        consumed_cat: set[str] = set()
+        if pos_offsets:
+            for col in cat_cols:
+                if "_lag_minus_" in col or col in consumed_cat:
+                    continue
+                lead_map = {}
+                complete = True
+                for h in target_offsets:
+                    cand = col if h == 0 else f"{col}_lag_minus_{h}"
+                    if cand in cat_set or cand in df_cols_set:
+                        lead_map[h] = cand
+                    else:
+                        complete = False
+                        break
+                if complete:
+                    aligned_cat_families[col] = lead_map
+                    consumed_cat.update(lead_map.values())
+
+        origin_num_cols = [c for c in feature_cols if c not in consumed_num]
+        origin_cat_cols = [c for c in cat_cols if c not in consumed_cat]
+
+        aligned_rel_adjustments: dict[str, str] = {}
+        for base_col in aligned_num_families:
+            prefix = f"{base_col}_rel_"
+            for num_col in origin_num_cols:
+                if num_col.startswith(prefix):
+                    aligned_rel_adjustments[num_col] = base_col
+
+        wday_base: int | None = None
+        if "wday" in origin_cat_cols and "wday" in ts.df.columns:
+            wday_base = _infer_wday_base(ts.df["wday"])
+
+        uncollapsed_lead_horizons: dict[str, int] = {}
+        future_map = getattr(ts, "future_lead_horizon_map", {}) or {}
+        for col, lead_h in future_map.items():
+            if col in origin_num_cols or col in origin_cat_cols:
+                uncollapsed_lead_horizons[col] = int(lead_h)
+
+        return cls(
+            target_cols=target_cols,
+            target_offsets=target_offsets,
+            origin_num_cols=origin_num_cols,
+            origin_cat_cols=origin_cat_cols,
+            aligned_num_families=aligned_num_families,
+            aligned_cat_families=aligned_cat_families,
+            aligned_rel_adjustments=aligned_rel_adjustments,
+            wday_base=wday_base,
+            uncollapsed_lead_horizons=uncollapsed_lead_horizons,
+            restrict_future_leads=bool(restrict_future_leads),
+        )
+
+
+def build_stacked_horizon_frame(
+    df: pd.DataFrame,
+    stack_spec: HorizonStackSpec,
+    row_indices_per_horizon: list[np.ndarray],
+    include_targets: bool = False,
+    weight_col: str | None = "sample_weight",
+    weight_scales_per_horizon: list[np.ndarray | None] | None = None,
+) -> tuple[pd.DataFrame, np.ndarray | None, np.ndarray | None]:
+    """
+    Construct the stacked ``(total_rows, n_stacked_features)`` DataFrame across all horizons
+    in ``stack_spec`` using vectorized ``float32`` numerical slicing and zero-copy
+    ``pd.Categorical`` integer-code indexing.
+
+    Parameters
+    ----------
+    df : pd.DataFrame
+        Unstacked panel DataFrame of shape ``(N, ...)``.
+    stack_spec : HorizonStackSpec
+        Column alignment specification built during ``fit()``.
+    row_indices_per_horizon : list[np.ndarray]
+        List of ``H`` 1D integer positional index arrays into ``df`` (one per target horizon).
+    include_targets : bool, default False
+        When True, also extracts the stacked target vector ``y`` (``float64``) and optional
+        observation weights ``w`` (``float64``).
+
+    Returns
+    -------
+    X_stacked : pd.DataFrame
+        Stacked feature DataFrame with columns ``stack_spec.stacked_num_cols + stack_spec.stacked_cat_cols``.
+    y_stacked : np.ndarray | None
+        1D ``float64`` target array when ``include_targets=True``, else ``None``.
+    w_stacked : np.ndarray | None
+        1D ``float64`` weight array when ``include_targets=True`` and ``weight_col`` is in ``df``, else ``None``.
+    """
+    lengths = [len(idx) for idx in row_indices_per_horizon]
+    total_rows = int(sum(lengths))
+    s_num_cols = stack_spec.stacked_num_cols
+    s_cat_cols = stack_spec.stacked_cat_cols
+
+    if total_rows == 0:
+        empty_cols: dict[str, Any] = {c: np.empty(0, dtype=np.float32) for c in s_num_cols}
+        for c in s_cat_cols:
+            empty_cols[c] = pd.Categorical.from_codes(
+                np.empty(0, dtype=np.int32), categories=pd.Index([], dtype="object")
+            )
+        return (
+            pd.DataFrame(empty_cols),
+            (np.empty(0, dtype=np.float64) if include_targets else None),
+            None,
+        )
+
+    slices: list[tuple[int, int]] = []
+    cursor = 0
+    for ln in lengths:
+        slices.append((cursor, cursor + ln))
+        cursor += ln
+
+    nonempty_parts = [idx for idx in row_indices_per_horizon if len(idx) > 0]
+    all_row_idx = (
+        nonempty_parts[0]
+        if len(nonempty_parts) == 1
+        else np.concatenate(nonempty_parts)
+    )
+
+    columns_dict: dict[str, Any] = {}
+
+    # 1. Origin numerical columns (extracted as a contiguous float32 block, sliced once):
+    if stack_spec.origin_num_cols:
+        orig_mat = df[stack_spec.origin_num_cols].to_numpy(dtype=np.float32, copy=False)
+        stacked_orig = orig_mat[all_row_idx]
+        for j, col in enumerate(stack_spec.origin_num_cols):
+            col_arr = stacked_orig[:, j]
+            if stack_spec.restrict_future_leads and col in stack_spec.uncollapsed_lead_horizons:
+                req_h = stack_spec.uncollapsed_lead_horizons[col]
+                col_arr = col_arr.copy()
+                for (st, en), h_val in zip(slices, stack_spec.target_offsets):
+                    if st < en and h_val < req_h:
+                        col_arr[st:en] = np.nan
+            columns_dict[col] = col_arr
+
+    # 2. Collapsed horizon-aligned numerical families (<base> at h=0, <base>_lag_minus_<h> at h>0):
+    for base_col, h_to_col in stack_spec.aligned_num_families.items():
+        arr = np.empty(total_rows, dtype=np.float32)
+        for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
+            if st < en:
+                src_col = h_to_col[h_val]
+                src_vals = df[src_col].to_numpy(dtype=np.float32, copy=False)
+                arr[st:en] = src_vals[idx_k]
+        columns_dict[base_col] = arr
+
+    # 3. Shift relative rolling features (<base>_rel_<w>) from origin t to target day t+h:
+    for rel_col, base_col in stack_spec.aligned_rel_adjustments.items():
+        if rel_col in columns_dict and base_col in columns_dict and base_col in df.columns:
+            origin_base_vals = df[base_col].to_numpy(dtype=np.float32, copy=False)[all_row_idx]
+            columns_dict[rel_col] = columns_dict[rel_col] + (columns_dict[base_col] - origin_base_vals)
+
+    # 4. Explicit horizon features:
+    horizon_arr = np.empty(total_rows, dtype=np.float32)
+    horizon_mod7_arr = np.empty(total_rows, dtype=np.float32)
+    for (st, en), h_val in zip(slices, stack_spec.target_offsets):
+        if st < en:
+            horizon_arr[st:en] = np.float32(h_val)
+            horizon_mod7_arr[st:en] = np.float32(h_val % 7)
+    columns_dict["horizon"] = horizon_arr
+    columns_dict["horizon_mod_7"] = horizon_mod7_arr
+
+    # 5. Origin categorical columns (with target-day weekday shift for integer `wday`):
+    for col in stack_spec.origin_cat_cols:
+        if col == "wday" and stack_spec.wday_base is not None:
+            wbase = stack_spec.wday_base
+            s_wday = df[col]
+            if isinstance(s_wday.dtype, pd.CategoricalDtype):
+                cat_nums = pd.to_numeric(pd.Series(s_wday.cat.categories), errors="coerce").fillna(wbase).to_numpy(dtype=np.int32)
+                raw_codes = s_wday.cat.codes.to_numpy(dtype=np.int32, copy=False)
+                wday_int = np.where(raw_codes >= 0, cat_nums[np.maximum(raw_codes, 0)], wbase)
+            else:
+                wday_int = pd.to_numeric(s_wday, errors="coerce").fillna(wbase).to_numpy(dtype=np.int32)
+            shifted_codes = np.empty(total_rows, dtype=np.int32)
+            for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
+                if st < en:
+                    shifted_codes[st:en] = (wday_int[idx_k] - wbase + h_val) % 7
+            wday_cats = pd.Index([str(wbase + j) for j in range(7)], dtype="object")
+            columns_dict[col] = pd.Categorical.from_codes(shifted_codes, categories=wday_cats)
+        else:
+            codes_n, cats = _encode_cat_series_fast(df[col])
+            stacked_codes = codes_n[all_row_idx]
+            if stack_spec.restrict_future_leads and col in stack_spec.uncollapsed_lead_horizons:
+                req_h = stack_spec.uncollapsed_lead_horizons[col]
+                if "__future_masked__" in cats:
+                    mask_code = int(cats.get_loc("__future_masked__"))
+                else:
+                    mask_code = len(cats)
+                    cats = cats.append(pd.Index(["__future_masked__"], dtype="object"))
+                stacked_codes = stacked_codes.copy()
+                for (st, en), h_val in zip(slices, stack_spec.target_offsets):
+                    if st < en and h_val < req_h:
+                        stacked_codes[st:en] = mask_code
+            columns_dict[col] = pd.Categorical.from_codes(stacked_codes, categories=cats)
+
+    # 6. Collapsed horizon-aligned categorical families (e.g. `event_type` + `event_type_lag_minus_1..13`):
+    for base_col, h_to_col in stack_spec.aligned_cat_families.items():
+        encoded_per_col: dict[str, tuple[np.ndarray, pd.Index]] = {}
+        all_cat_lists: list[pd.Index] = []
+        for src_col in dict.fromkeys(h_to_col.values()):
+            c_arr, c_idx = _encode_cat_series_fast(df[src_col])
+            encoded_per_col[src_col] = (c_arr, c_idx)
+            all_cat_lists.append(c_idx)
+        unified_cats = all_cat_lists[0]
+        for extra_idx in all_cat_lists[1:]:
+            unified_cats = unified_cats.union(extra_idx, sort=False)
+        unified_cats = pd.Index(unified_cats, dtype="object")
+
+        remapped_per_col: dict[str, np.ndarray] = {}
+        for src_col, (c_arr, c_idx) in encoded_per_col.items():
+            if c_idx.equals(unified_cats):
+                remapped_per_col[src_col] = c_arr
+            else:
+                lut = unified_cats.get_indexer(c_idx).astype(np.int32)
+                remapped_per_col[src_col] = lut[c_arr]
+
+        stacked_cat_codes = np.empty(total_rows, dtype=np.int32)
+        for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
+            if st < en:
+                src_col = h_to_col[h_val]
+                stacked_cat_codes[st:en] = remapped_per_col[src_col][idx_k]
+        columns_dict[base_col] = pd.Categorical.from_codes(stacked_cat_codes, categories=unified_cats)
+
+    ordered_cols = {c: columns_dict[c] for c in (s_num_cols + s_cat_cols)}
+    X_stacked = pd.DataFrame(ordered_cols, copy=False)
+
+    if not include_targets:
+        return X_stacked, None, None
+
+    y_stacked = np.empty(total_rows, dtype=np.float64)
+    for (st, en), idx_k, t_col in zip(slices, row_indices_per_horizon, stack_spec.target_cols):
+        if st < en:
+            y_vals = df[t_col].to_numpy(dtype=np.float64, copy=False)
+            y_stacked[st:en] = y_vals[idx_k]
+
+    w_stacked: np.ndarray | None = None
+    has_orig_w = weight_col is not None and weight_col in df.columns
+    has_scales = weight_scales_per_horizon is not None and any(
+        sc is not None for sc in weight_scales_per_horizon
+    )
+    if has_orig_w or has_scales:
+        if has_orig_w:
+            w_orig = df[weight_col].to_numpy(dtype=np.float64, copy=False)
+            w_stacked = w_orig[all_row_idx].copy()
+        else:
+            w_stacked = np.ones(total_rows, dtype=np.float64)
+        if has_scales and weight_scales_per_horizon is not None:
+            for (st, en), sc in zip(slices, weight_scales_per_horizon):
+                if st < en and sc is not None:
+                    w_stacked[st:en] *= sc
+
+    return X_stacked, y_stacked, w_stacked
+
+
+def train_catboost_quantile_stacked(
+    X_train: pd.DataFrame,
+    y_train: np.ndarray,
+    feature_cols: list[str],
+    cat_feature_cols: list[str],
+    quantiles: list[float] | tuple[float, ...],
+    w_train: np.ndarray | None = None,
+    X_eval: pd.DataFrame | None = None,
+    y_eval: np.ndarray | None = None,
+    w_eval: np.ndarray | None = None,
+    params: dict[str, Any] | None = None,
+):
+    """
+    Fit a single global multi-horizon ``CatBoostRegressor`` with ``MultiQuantile`` loss on a
+    pre-stacked ``(X_train, y_train)`` panel and optional temporal validation set ``(X_eval, y_eval)``.
+    """
+    from catboost import CatBoostRegressor, Pool
+
+    model_params = {**DEFAULT_CATBOOST_PARAMS, **(params or {})}
+    model_params["loss_function"] = multiquantile_loss(quantiles)
+    has_eval = X_eval is not None and y_eval is not None and len(X_eval) > 0
+    if not has_eval:
+        model_params.pop("early_stopping_rounds", None)
+
+    train_pool = Pool(
+        prepare_features(X_train, feature_cols, cat_feature_cols),
+        label=y_train,
+        cat_features=cat_feature_cols,
+        weight=w_train,
+    )
+    eval_pool = None
+    if has_eval:
+        eval_pool = Pool(
+            prepare_features(X_eval, feature_cols, cat_feature_cols),
+            label=y_eval,
+            cat_features=cat_feature_cols,
+            weight=w_eval,
+        )
+
+    model = CatBoostRegressor(**model_params)
+    model.fit(train_pool, eval_set=eval_pool, use_best_model=eval_pool is not None)
+    return model
 
 
 def train_catboost_quantile(
@@ -82,19 +585,10 @@ def train_catboost_quantile(
     weight_col: str | None = "sample_weight",
 ):
     """
-    Fit a single ``CatBoostRegressor`` with ``MultiQuantile`` loss for one forecast horizon ``target_col``.
-
-    If a temporal validation split ``eval_df`` is provided, enables early stopping and keeps
-    the iteration with the lowest validation ``MultiQuantile`` loss (`use_best_model=True`).
-    When ``weight_col`` is present on ``train_df`` (e.g. reciprocal importance weights from
-    ``downsample_zeros_frac``), passes observation weights into ``catboost.Pool`` so predicted
-    quantiles remain unbiased on the true population scale.
-
-    Where it is used
-    ----------------
-    Called inside the group x horizon training loop of :meth:`CatBoostQuantileForecaster.fit`.
+    Fit a single ``CatBoostRegressor`` with ``MultiQuantile`` loss for a single target column
+    ``target_col`` (used by single-target calls and :class:`LegacyPerHorizonCatBoostForecaster`).
     """
-    from catboost import CatBoostRegressor, Pool  # imported lazily: optional dependency
+    from catboost import CatBoostRegressor, Pool
 
     model_params = {**DEFAULT_CATBOOST_PARAMS, **(params or {})}
     model_params["loss_function"] = multiquantile_loss(quantiles)
@@ -131,18 +625,18 @@ def train_catboost_quantile(
     return model
 
 
-def predict_catboost_quantile(model, df: pd.DataFrame, feature_cols: list[str], cat_feature_cols: list[str]) -> np.ndarray:
+def predict_catboost_quantile(
+    model, df: pd.DataFrame, feature_cols: list[str], cat_feature_cols: list[str]
+) -> np.ndarray:
     """
     Predict all quantiles for ``df`` using a fitted ``CatBoostRegressor`` and apply
     :func:`rearrange_quantiles` so the returned ``(n_obs, n_quantiles)`` matrix is guaranteed
     monotonically non-decreasing and non-negative.
-
-    Where it is used
-    ----------------
-    Called inside :meth:`CatBoostQuantileForecaster.predict`.
     """
     from catboost import Pool
 
+    if len(df) == 0:
+        return np.empty((0, 0), dtype=float)
     pool = Pool(prepare_features(df, feature_cols, cat_feature_cols), cat_features=cat_feature_cols)
     pred = np.asarray(model.predict(pool), dtype=float)
     return rearrange_quantiles(np.atleast_2d(pred).reshape(len(df), -1))
@@ -159,31 +653,25 @@ def quantile_col_name(target_col: str, level: float) -> str:
 @dataclass
 class CatBoostQuantileModel:
     """
-    Serializable container holding the fitted per-group, per-horizon ``CatBoostRegressor``
-    objects and their feature/quantile metadata.
-
-    What it does
-    ------------
-    - Stores ``models[group_key][target_col] -> CatBoostRegressor`` where ``group_key`` is a
-      tuple of strings (or ``()`` when trained globally without ``train_groups``).
-    - Tracks horizon-specific feature lists (``horizon_feature_cols``, ``horizon_cat_feature_cols``)
-      when ``restrict_future_leads=True``.
-    - Exports tidy feature importances via :meth:`feature_importance` and saves/loads binary
-      ``.cbm`` files plus ``catboost_meta.json`` via :meth:`save` / :meth:`load`.
-
-    Where it is used
-    ----------------
-    Returned by :meth:`CatBoostQuantileForecaster.fit` and stored on ``forecaster.model``.
+    Serializable container holding the fitted global multi-horizon ``CatBoostRegressor``
+    (one model per partition group under key ``GLOBAL_MODEL_KEY = "__global__"``) and its
+    :class:`HorizonStackSpec` metadata.
     """
+
     quantiles: tuple[float, ...]
     target_cols: list[str]
     feature_cols: list[str]
     cat_feature_cols: list[str]
     train_groups: list[str] = field(default_factory=list)
-    # models[group_key][target_col] -> CatBoostRegressor; group_key is a tuple of strings (empty for a global model)
     models: dict[tuple, dict[str, Any]] = field(default_factory=dict)
     horizon_feature_cols: dict[str, list[str]] = field(default_factory=dict)
     horizon_cat_feature_cols: dict[str, list[str]] = field(default_factory=dict)
+    stack_spec: HorizonStackSpec | None = None
+
+    @property
+    def is_global_multi_horizon(self) -> bool:
+        """Return True when using the single-model stacked multi-horizon architecture."""
+        return self.stack_spec is not None
 
     @staticmethod
     def group_key(values: Any) -> tuple[str, ...]:
@@ -193,7 +681,9 @@ class CatBoostQuantileModel:
         return tuple(str(v) for v in values)
 
     def features_for_target(self, target_col: str) -> tuple[list[str], list[str]]:
-        """Return ``(numerical_cols, categorical_cols)`` used by horizon ``target_col``."""
+        """Return ``(numerical_cols, categorical_cols)`` used by ``target_col`` (or stacked model)."""
+        if self.stack_spec is not None:
+            return self.stack_spec.stacked_num_cols, self.stack_spec.stacked_cat_cols
         num_cols = self.horizon_feature_cols.get(target_col, self.feature_cols)
         cat_cols = self.horizon_cat_feature_cols.get(target_col, self.cat_feature_cols)
         return num_cols, cat_cols
@@ -203,19 +693,28 @@ class CatBoostQuantileModel:
         return [quantile_col_name(target_col, q) for q in self.quantiles]
 
     def feature_importance(self) -> pd.DataFrame:
-        """Return a tidy DataFrame of CatBoost feature importances across all groups and horizons."""
+        """Return a tidy DataFrame of CatBoost feature importances across all groups."""
         rows = []
         for group_key, group_models in self.models.items():
             for target, model in group_models.items():
+                label = "all_horizons" if target == GLOBAL_MODEL_KEY else target
                 for feat, imp in zip(model.feature_names_, model.get_feature_importance()):
-                    rows.append({**dict(zip(self.train_groups, group_key)), "target": target, "feature": feat, "importance": imp})
+                    rows.append(
+                        {
+                            **dict(zip(self.train_groups, group_key)),
+                            "target": label,
+                            "feature": feat,
+                            "importance": imp,
+                        }
+                    )
         return pd.DataFrame(rows)
 
     def save(self, out_dir: Path | str, prefix: str = "catboost") -> None:
         """Save all ``CatBoostRegressor`` models as ``.cbm`` files plus ``<prefix>_meta.json`` in ``out_dir``."""
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
-        meta = {
+        meta: dict[str, Any] = {
+            "architecture": "global_multi_horizon" if self.stack_spec is not None else "per_horizon",
             "quantiles": list(self.quantiles),
             "target_cols": self.target_cols,
             "feature_cols": self.feature_cols,
@@ -223,15 +722,23 @@ class CatBoostQuantileModel:
             "train_groups": self.train_groups,
             "horizon_feature_cols": self.horizon_feature_cols,
             "horizon_cat_feature_cols": self.horizon_cat_feature_cols,
+            "stack_spec": self.stack_spec.to_dict() if self.stack_spec is not None else None,
             "models": [],
         }
         for group_key, group_models in self.models.items():
             group_str = "_".join(str(k) for k in group_key) or "all"
             for target, model in group_models.items():
-                file_name = f"{prefix}_{group_str}_{target}.cbm"
+                suffix = "global" if target == GLOBAL_MODEL_KEY else target
+                file_name = f"{prefix}_{group_str}_{suffix}.cbm"
                 model.save_model(str(out_dir / file_name))
-                meta["models"].append({"group_key": [str(k) for k in group_key], "target": target, "file": file_name,
-                                       "best_iteration": model.get_best_iteration()})
+                meta["models"].append(
+                    {
+                        "group_key": [str(k) for k in group_key],
+                        "target": target,
+                        "file": file_name,
+                        "best_iteration": model.get_best_iteration(),
+                    }
+                )
         with open(out_dir / f"{prefix}_meta.json", "w", encoding="utf-8") as f:
             json.dump(meta, f, indent=2)
 
@@ -243,6 +750,8 @@ class CatBoostQuantileModel:
         out_dir = Path(out_dir)
         with open(out_dir / f"{prefix}_meta.json", encoding="utf-8") as f:
             meta = json.load(f)
+        stack_spec_raw = meta.get("stack_spec")
+        stack_spec = HorizonStackSpec.from_dict(stack_spec_raw) if stack_spec_raw is not None else None
         obj = cls(
             tuple(meta["quantiles"]),
             meta["target_cols"],
@@ -251,6 +760,7 @@ class CatBoostQuantileModel:
             meta["train_groups"],
             horizon_feature_cols=meta.get("horizon_feature_cols", {}),
             horizon_cat_feature_cols=meta.get("horizon_cat_feature_cols", {}),
+            stack_spec=stack_spec,
         )
         for entry in meta["models"]:
             model = CatBoostRegressor()

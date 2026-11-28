@@ -58,6 +58,7 @@ from probabilistic_modeling import (
     DiscreteTimeSeries,
     EmpiricalQuantileForecaster,
     GLMForecaster,
+    LegacyPerHorizonCatBoostForecaster,
     M5Section,
     RegimeRouterForecaster,
     build_m5_sections,
@@ -77,6 +78,10 @@ ALL_MODELS = (
     "catboost",
     "empirical_trailing",
     "empirical_seasonal",
+)
+
+LEGACY_MODELS = (
+    "legacy_catboost",
 )
 
 ROUTER_MODELS = (
@@ -518,8 +523,8 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=list(ALL_MODELS),
-        choices=[*ALL_MODELS, *ROUTER_MODELS, "all", "all_with_routers"],
-        help="Models to train and evaluate (default: core 5 models; 'all_with_routers' includes SBC router variants).",
+        choices=[*ALL_MODELS, *ROUTER_MODELS, *LEGACY_MODELS, "all", "all_with_routers"],
+        help="Models to train and evaluate (default: core 5 models; 'all_with_routers' includes SBC router variants; 'legacy_catboost' runs the 14-model per-horizon CatBoost).",
     )
     parser.add_argument(
         "--train-days",
@@ -733,7 +738,9 @@ def main() -> None:
         for m in models_to_run
         if m in ("glm", "glm_hurdle", "router_glm_emp", "router_glm_emp95", "empirical_trailing", "empirical_seasonal")
     ]
-    cb_models_ordered = [m for m in models_to_run if m in ("catboost", "router_cb_hurdle", "router_cb_emp")]
+    cb_models_ordered = [
+        m for m in models_to_run if m in ("catboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp")
+    ]
 
     for store_id in stores_to_run:
         sales_path = data_dir / f"sales_data_{store_id}.parquet"
@@ -969,6 +976,21 @@ def main() -> None:
                                 "iterations": args.catboost_iterations,
                                 "learning_rate": 0.08,
                                 "depth": 6,
+                                "thread_count": args.n_jobs,
+                                "verbose": False,
+                            },
+                        )
+                        forecaster.fit(ts_cb)
+                        active_ts = ts_cb
+                    elif model_name == "legacy_catboost":
+                        assert ts_cb is not None
+                        forecaster = LegacyPerHorizonCatBoostForecaster(
+                            quantiles=quantiles,
+                            catboost_params={
+                                "iterations": args.catboost_iterations,
+                                "learning_rate": 0.08,
+                                "depth": 6,
+                                "one_hot_max_size": 2,
                                 "thread_count": args.n_jobs,
                                 "verbose": False,
                             },
