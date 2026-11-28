@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
+import copy
 from dataclasses import dataclass, field
 import json
 import logging
@@ -770,6 +771,16 @@ def _fit_hurdle_binary_stage(
 
     if params_dict is None:
         beta_hat = _fit_logit_fast(y_bin, X, reg_alpha=reg_a, l1_wt=l1_wt, sample_weight=w)
+        n_min_class = min(n_pos, len(train_df) - n_pos)
+        if len(active_features) > 0 and (
+            beta_hat is None
+            or float(np.max(np.abs(beta_hat[1:]))) > 5.0
+            or (reg_a == 0.0 and n_min_class < 20 * len(active_features))
+        ):
+            reg_a_eff = max(reg_a, 1e-2, 1.0 / max(float(n_min_class), 1.0))
+            beta_hat = _fit_logit_fast(y_bin, X, reg_alpha=reg_a_eff, l1_wt=0.0, sample_weight=w)
+            if beta_hat is not None and float(np.max(np.abs(beta_hat[1:]))) > 5.0:
+                beta_hat = None
         if beta_hat is not None:
             params_dict = {col_names[i]: float(beta_hat[i]) for i in range(len(col_names))}
 
@@ -890,6 +901,9 @@ def _fit_hurdle_count_stage(
 
     pos_df = train_df.loc[pos_mask]
     X, active_features = _build_design_matrix(pos_df, feature_cols)
+    if n_pos <= len(active_features) + 2:
+        X = np.ones((n_pos, 1), dtype=np.float64)
+        active_features = []
     col_names = ["Intercept", *active_features]
     reg_a = float(regularization_alpha) if regularization_alpha is not None and regularization_alpha > 0.0 else 0.0
 
@@ -916,14 +930,37 @@ def _fit_hurdle_count_stage(
         except Exception:
             pass
 
-    ztp_beta = _fit_ztp_fast(y_pos, X, reg_alpha=reg_a, l1_wt=l1_wt)
+    reg_a_eff = reg_a
+    ztp_beta = _fit_ztp_fast(y_pos, X, reg_alpha=reg_a_eff, l1_wt=l1_wt)
+    # Guard against quasi-separation / collinearity slope explosion on small positive subsets:
+    if len(active_features) > 0 and (
+        ztp_beta is None
+        or float(np.max(np.abs(ztp_beta[1:]))) > 5.0
+        or (reg_a_eff == 0.0 and n_pos < 20 * len(active_features))
+    ):
+        reg_a_eff = max(reg_a_eff, 1e-2, 1.0 / max(float(n_pos), 1.0))
+        ztp_beta = _fit_ztp_fast(y_pos, X, reg_alpha=reg_a_eff, l1_wt=0.0)
+        if ztp_beta is not None and float(np.max(np.abs(ztp_beta[1:]))) > 5.0:
+            ztp_beta = None
+
     beta_hat: np.ndarray | None = None
     alpha_val: float | None = None
 
     if base_type == "nbinom":
         beta_hat, alpha_val = _fit_ztnb2_fast(
-            y_pos, X, reg_alpha=reg_a, l1_wt=l1_wt, init_beta=ztp_beta
+            y_pos, X, reg_alpha=reg_a_eff, l1_wt=(l1_wt if reg_a_eff == reg_a else 0.0), init_beta=ztp_beta
         )
+        if len(active_features) > 0 and (
+            beta_hat is None or float(np.max(np.abs(beta_hat[1:]))) > 5.0
+        ):
+            reg_a_eff = max(reg_a_eff, 1e-2, 1.0 / max(float(n_pos), 1.0))
+            if ztp_beta is None or float(np.max(np.abs(ztp_beta[1:]))) > 5.0:
+                ztp_beta = _fit_ztp_fast(y_pos, X, reg_alpha=reg_a_eff, l1_wt=0.0)
+            beta_hat, alpha_val = _fit_ztnb2_fast(
+                y_pos, X, reg_alpha=reg_a_eff, l1_wt=0.0, init_beta=ztp_beta
+            )
+            if beta_hat is not None and float(np.max(np.abs(beta_hat[1:]))) > 5.0:
+                beta_hat = None
         if beta_hat is None and active_features:
             X_int = np.ones((n_pos, 1), dtype=np.float64)
             b_int, a_int = _fit_ztnb2_fast(y_pos, X_int, reg_alpha=reg_a, l1_wt=l1_wt)
@@ -1609,6 +1646,8 @@ class GLMForecaster(ProbabilisticForecaster):
         restrict_future_leads: bool = False,
         hurdle: bool = False,
         velocity_tiers: bool | str = False,
+        min_tier_pos_rows: int = 300,
+        min_tier_series: int = 15,
         n_jobs: int = -1,
     ):
         super().__init__()
@@ -1618,6 +1657,8 @@ class GLMForecaster(ProbabilisticForecaster):
         self.restrict_future_leads = restrict_future_leads
         self.hurdle = bool(hurdle)
         self.velocity_tiers = velocity_tiers
+        self.min_tier_pos_rows = int(min_tier_pos_rows)
+        self.min_tier_series = int(min_tier_series)
         self.n_jobs = int(n_jobs)
         self.model_data: pd.DataFrame | None = None
         self.model: GLMModel | None = None
@@ -1734,9 +1775,36 @@ class GLMForecaster(ProbabilisticForecaster):
             for target in ts.target_cols
         }
         disp_idx = partition_cols.index(dispersion_col)
+        primary_target = ts.target_cols[0]
+        id_cols_present = [c for c in ts.ts_id_cols if c in train_df.columns]
 
-        tasks: list[tuple[int, tuple[Any, ...], pd.DataFrame, int, str, str]] = []
+        def _count_series(df_sub: pd.DataFrame) -> int:
+            if not id_cols_present:
+                return len(df_sub)
+            if len(id_cols_present) == 1:
+                return int(df_sub[id_cols_present[0]].nunique())
+            return int(len(df_sub[id_cols_present].drop_duplicates()))
+
+        parent_lookup: dict[tuple[Any, ...], tuple[pd.DataFrame, int, int]] = {}
+        vel_idx: int | None = None
+        if (
+            vel_col is not None
+            and vel_col in partition_cols
+            and (self.min_tier_pos_rows > 0 or self.min_tier_series > 0)
+            and len(partition_cols) > 1
+        ):
+            vel_idx = partition_cols.index(vel_col)
+            parent_cols = [c for i, c in enumerate(partition_cols) if i != vel_idx]
+            for p_name, p_df in train_df.groupby(parent_cols, observed=True):
+                p_key = p_name if isinstance(p_name, tuple) else (p_name,)
+                n_pos_p = int((p_df[primary_target].fillna(0.0).to_numpy(dtype=np.float64, copy=False) > 0.0).sum())
+                n_ser_p = _count_series(p_df)
+                parent_lookup[p_key] = (p_df, n_pos_p, n_ser_p)
+
+        unique_tasks: list[tuple[tuple[Any, ...], pd.DataFrame, int, str, str]] = []
+        task_targets_map: dict[tuple[Any, ...], list[int]] = {}
         group_rows: list[dict[str, Any]] = []
+        n_pooled_subgroups = 0
         for g_idx, (group_name, group_df) in enumerate(groups_list):
             g_tuple = group_name if isinstance(group_name, tuple) else (group_name,)
             is_overdispersed = g_tuple[disp_idx]
@@ -1745,16 +1813,52 @@ class GLMForecaster(ProbabilisticForecaster):
             else:
                 model_type = "nbinom" if is_overdispersed == 1 else "poisson"
             group_rows.append(dict(zip(partition_cols, g_tuple)))
+
+            fit_df = group_df
+            fit_group_id: tuple[Any, ...] = ("sub", *g_tuple)
+            if vel_idx is not None:
+                n_pos_sub = int(
+                    (group_df[primary_target].fillna(0.0).to_numpy(dtype=np.float64, copy=False) > 0.0).sum()
+                )
+                n_ser_sub = _count_series(group_df) if self.min_tier_series > 0 else self.min_tier_series
+                too_small = (self.min_tier_pos_rows > 0 and n_pos_sub < self.min_tier_pos_rows) or (
+                    self.min_tier_series > 0 and n_ser_sub < self.min_tier_series
+                )
+                if too_small:
+                    p_key = tuple(val for i, val in enumerate(g_tuple) if i != vel_idx)
+                    p_entry = parent_lookup.get(p_key)
+                    if p_entry is not None and (p_entry[1] > n_pos_sub or p_entry[2] > n_ser_sub):
+                        fit_df = p_entry[0]
+                        fit_group_id = ("parent", *p_key)
+                        n_pooled_subgroups += 1
+
             for h_idx, target in enumerate(ts.target_cols, start=1):
-                tasks.append((g_idx, g_tuple, group_df, h_idx, target, model_type))
+                dedup_key = (*fit_group_id, target, model_type)
+                if dedup_key not in task_targets_map:
+                    task_targets_map[dedup_key] = [g_idx]
+                    unique_tasks.append((dedup_key, fit_df, h_idx, target, model_type))
+                else:
+                    task_targets_map[dedup_key].append(g_idx)
+
+        if n_pooled_subgroups > 0:
+            logger.info(
+                "Pooled %d/%d small %s subgroup(s) (min_pos=%d, min_series=%d) to parent %s models.",
+                n_pooled_subgroups,
+                n_groups,
+                vel_col,
+                self.min_tier_pos_rows,
+                self.min_tier_series,
+                [c for i, c in enumerate(partition_cols) if i != vel_idx],
+            )
+        workers = self._resolve_n_jobs(len(unique_tasks))
 
         def _fit_one_task(
-            task: tuple[int, tuple[Any, ...], pd.DataFrame, int, str, str]
-        ) -> tuple[int, str, dict[str, Any]]:
-            g_idx, g_tuple, g_df, h_idx, target, model_type = task
+            task: tuple[tuple[Any, ...], pd.DataFrame, int, str, str]
+        ) -> tuple[tuple[Any, ...], str, dict[str, Any]]:
+            dedup_key, g_df, h_idx, target, model_type = task
             h_t0 = time.perf_counter()
             h_features = horizon_feature_cols[target]
-            display_group = g_tuple[0] if len(g_tuple) == 1 else g_tuple
+            display_group = dedup_key[1:-2]
             logger.debug(
                 "Training %s GLM for group %s, horizon [%d/%d] (%s)...",
                 model_type,
@@ -1766,7 +1870,7 @@ class GLMForecaster(ProbabilisticForecaster):
             effective_reg_alpha = (
                 self.regularization_alpha
                 if self.regularization_alpha is not None
-                else (None if self.hurdle else 1e-3)
+                else 1e-3
             )
             model_dict, summary = train_single_glm(
                 g_df,
@@ -1786,16 +1890,17 @@ class GLMForecaster(ProbabilisticForecaster):
                 target,
                 time.perf_counter() - h_t0,
             )
-            return g_idx, target, model_dict
+            return dedup_key, target, model_dict
 
         if workers > 1:
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                task_outputs = list(pool.map(_fit_one_task, tasks))
+                task_outputs = list(pool.map(_fit_one_task, unique_tasks))
         else:
-            task_outputs = [_fit_one_task(t) for t in tasks]
+            task_outputs = [_fit_one_task(t) for t in unique_tasks]
 
-        for g_idx, target, model_dict in task_outputs:
-            group_rows[g_idx][target] = model_dict
+        for dedup_key, target, model_dict in task_outputs:
+            for g_idx in task_targets_map[dedup_key]:
+                group_rows[g_idx][target] = copy.deepcopy(model_dict)
 
         result_df = pd.DataFrame(group_rows)
         self.model_data = result_df
@@ -2090,6 +2195,8 @@ class GLMForecaster(ProbabilisticForecaster):
                 "restrict_future_leads": self.restrict_future_leads,
                 "hurdle": self.hurdle,
                 "velocity_tiers": self.velocity_tiers,
+                "min_tier_pos_rows": self.min_tier_pos_rows,
+                "min_tier_series": self.min_tier_series,
                 "prefix": prefix,
             },
         )
@@ -2129,6 +2236,8 @@ class GLMForecaster(ProbabilisticForecaster):
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),
             hurdle=bool(meta.get("hurdle", inferred_hurdle)),
             velocity_tiers=meta.get("velocity_tiers", inferred_vel),
+            min_tier_pos_rows=int(meta.get("min_tier_pos_rows", 300)),
+            min_tier_series=int(meta.get("min_tier_series", 15)),
         )
         forecaster.model = glm_model
         forecaster.model_data = glm_model.to_dataframe()

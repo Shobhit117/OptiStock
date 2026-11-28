@@ -464,3 +464,124 @@ def test_regime_aware_inventory_service_levels_and_adaptive_rounding():
     by_item = sim_res.item_summary_df.set_index("item_id")
     assert float(by_item.loc["SKU_INT", "avg_target_inventory"]) == 0.0
     assert float(by_item.loc["SKU_SMOOTH", "avg_target_inventory"]) == 11.0
+
+
+def test_hurdle_glm_stabilizes_collinear_and_tiny_positive_subgroups():
+    """
+    Regression test for Hurdle GLM Stage-1/Stage-2 slope explosion on small or collinear
+    lumpy subgroups (e.g. `n_pos ~ 25` with nearly-collinear `rolling_mean_28` and `zero_freq_28`).
+    """
+    from probabilistic_modeling.models.forecasters import train_single_glm
+    from probabilistic_modeling.time_series import predict_glm
+
+    rng = np.random.default_rng(77)
+    n_train = 400
+    m_28_tr = rng.choice([0.0, 1.0 / 28.0, 2.0 / 28.0], size=n_train, p=[0.90, 0.07, 0.03])
+    rolling_mean_28_tr = np.log1p(m_28_tr)
+    zero_freq_28_tr = 1.0 - m_28_tr + rng.normal(0.0, 1e-5, size=n_train)
+    rolling_mean_7_tr = np.log1p(np.minimum(m_28_tr * 2.0, 2.0 / 7.0))
+    is_pos = rng.binomial(1, np.clip(m_28_tr * 0.9 + 0.02, 0.0, 0.3)).astype(bool)
+    y_tr = np.where(is_pos, 1 + rng.negative_binomial(1, 0.25, size=n_train), 0).astype(np.float64)
+
+    df_tr = pd.DataFrame(
+        {
+            "rolling_mean_28": rolling_mean_28_tr,
+            "zero_freq_28": zero_freq_28_tr,
+            "rolling_mean_7": rolling_mean_7_tr,
+            "target_t_plus_0": y_tr,
+            "is_test": 0,
+        }
+    )
+
+    for model_type in ("hurdle_poisson", "hurdle_nbinom"):
+        m_hurdle, _ = train_single_glm(
+            df_tr,
+            ["rolling_mean_28", "zero_freq_28", "rolling_mean_7"],
+            "target_t_plus_0",
+            model_type=model_type,
+            hurdle=True,
+        )
+        for comp in ("coefficients", "hurdle_coefficients"):
+            for feat in ("rolling_mean_28", "zero_freq_28", "rolling_mean_7"):
+                assert abs(m_hurdle[comp][feat]) <= 5.0
+
+        test_row = pd.Series(
+            {
+                "rolling_mean_28": float(np.log1p(15.0)),
+                "zero_freq_28": 0.60,
+                "rolling_mean_7": float(np.log1p(38.0)),
+            }
+        )
+        mu_pred, _ = predict_glm(m_hurdle, test_row)
+        assert np.isfinite(mu_pred) and 0.0 <= mu_pred < 200.0
+
+
+def test_glm_forecaster_min_tier_pos_rows_hierarchical_pooling(tmp_path):
+    """
+    Verifies that small `demand_regime` / `velocity_tier` subgroups with fewer than
+    `min_tier_pos_rows` positive observations automatically pool to the parent
+    `(train_groups, dispersion_col)` model while preserving full `model_data` keys and persistence.
+    """
+    rng = np.random.default_rng(108)
+    rows = []
+    for d in range(1, 90):
+        # 5 smooth SKUs on {2, 10}: mean=6, var=16 (>6 -> positive_overdispersion=1), CV^2=16/36=0.44 < 0.49 -> Smooth (0)
+        for k in range(5):
+            rows.append(
+                {
+                    "store_id": "S1",
+                    "cat_id": "FOODS",
+                    "item_id": f"SMOOTH_{k}",
+                    "day": d,
+                    "demand": 2 if (d + k) % 2 == 0 else 10,
+                }
+            )
+        # 1 sparse lumpy SKU on {1, 15}: ~18% nonzero -> ~15 positive rows (< min_tier_pos_rows=100), CV^2 > 0.49 -> Lumpy (3)
+        rows.append(
+            {
+                "store_id": "S1",
+                "cat_id": "FOODS",
+                "item_id": "LUMPY_TINY",
+                "day": d,
+                "demand": (1 if (d // 6) % 2 == 0 else 15) if d % 6 == 0 else 0,
+            }
+        )
+    sales_df = pd.DataFrame(rows)
+    ts = DiscreteTimeSeries(
+        sales_df,
+        ts_id_cols=["store_id", "cat_id", "item_id"],
+        period_col="day",
+        var_col="demand",
+        lags=(1, 7),
+        rolling_windows=(7,),
+        num_future_targets=2,
+        num_test_days=4,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+    )
+    fc_pool = GLMForecaster(
+        train_groups=["store_id", "cat_id"],
+        hurdle=True,
+        velocity_tiers="demand_regime",
+        min_tier_pos_rows=100,
+        min_tier_series=3,
+    )
+    m_df = fc_pool.fit(ts)
+    assert "demand_regime" in m_df.columns
+    assert len(m_df) == 2
+
+    fc_parent = GLMForecaster(
+        train_groups=["store_id", "cat_id"],
+        hurdle=True,
+        velocity_tiers=False,
+    )
+    m_parent = fc_parent.fit(ts)
+    lumpy_row = m_df[m_df["demand_regime"] == 3].iloc[0]
+    parent_row = m_parent.iloc[0]
+    assert lumpy_row["target_t_plus_0"]["coefficients"] == pytest.approx(parent_row["target_t_plus_0"]["coefficients"])
+
+    save_dir = tmp_path / "glm_pool_test"
+    fc_pool.save(save_dir)
+    loaded = load_forecaster(save_dir)
+    assert isinstance(loaded, GLMForecaster) and loaded.min_tier_pos_rows == 100 and loaded.min_tier_series == 3

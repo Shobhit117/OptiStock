@@ -143,10 +143,14 @@ def classify_demand_regimes(
         p_pos = np.where(days_avail > 0.0, days_sale / days_avail, 0.0)
         cv2 = np.where(p_mean > 1e-12, p_var / (p_mean * p_mean), 0.0)
 
-    # Guard single-sale series in panels > 7 periods from appearing artificially "smooth" (ADI=1/1):
-    sparse_single_sale = (days_sale <= 1.0) & (n_tot > 7.0)
-    p_pos_eff = np.where(sparse_single_sale, np.minimum(p_pos, 1.0 / np.maximum(n_tot, 1.0)), p_pos)
-    adi_eff = np.where(sparse_single_sale & (days_sale == 1.0), np.maximum(adi, n_tot), adi)
+    # Guard single-sale or ultra-short (< 7 active days in multi-week panels) series from appearing artificially "smooth":
+    sparse_short_history = ((days_sale <= 1.0) & (n_tot > 7.0)) | ((days_avail < 7.0) & (n_tot > 14.0))
+    p_pos_eff = np.where(sparse_short_history, np.minimum(p_pos, days_sale / np.maximum(n_tot, 1.0)), p_pos)
+    adi_eff = np.where(
+        sparse_short_history & (days_sale > 0.0),
+        np.maximum(adi, n_tot / np.maximum(days_sale, 1.0)),
+        adi,
+    )
 
     is_intermittent = adi_eff >= float(adi_threshold)
     is_erratic = cv2 >= float(cv2_threshold)

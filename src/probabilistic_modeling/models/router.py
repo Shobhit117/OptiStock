@@ -358,12 +358,14 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
 
         if np.any(prim_mask):
             prim_pred = self.primary_forecaster.predict(df=work.loc[prim_mask].copy())
+            prim_pred["_pit_use_quantiles"] = self.primary_forecaster.forecaster_type != "glm"
             if self.populate_quantiles:
                 prim_pred = populate_model_quantiles(prim_pred, target_cols, quantiles=self.quantiles)
             parts.append(prim_pred)
 
         if np.any(int_mask):
             int_pred = self.intermittent_forecaster.predict(df=work.loc[int_mask].copy())
+            int_pred["_pit_use_quantiles"] = self.intermittent_forecaster.forecaster_type != "glm"
             if self.populate_quantiles:
                 int_pred = populate_model_quantiles(int_pred, target_cols, quantiles=self.quantiles)
             parts.append(int_pred)

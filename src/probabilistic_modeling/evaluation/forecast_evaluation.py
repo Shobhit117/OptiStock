@@ -929,21 +929,29 @@ def evaluate_forecast_pit(
             um_f[idx_h], usq_f[idx_h], cov_f[idx_h], pitcov_f[idx_h], pit_f[idx_h] = um1, usq1, cv1, pcv1, pt1
             assigned[idx_h] = True
 
-    # 2. Quantile-grid entries (pure quantile models, or intermittent quantile branch in RegimeRouterForecaster):
+    # 2. Quantile-grid entries (pure quantile models, or quantile branch in RegimeRouterForecaster):
+    explicit_q_flag = (
+        np.repeat(pred_df["_pit_use_quantiles"].fillna(False).to_numpy(dtype=bool), n_horizons)
+        if "_pit_use_quantiles" in pred_df.columns
+        else None
+    )
     is_router_intermittent = (
         np.repeat((pred_df["model_route"].astype(str).to_numpy() == "intermittent"), n_horizons)
         if "model_route" in pred_df.columns
         else np.zeros(n_total, dtype=bool)
     )
-    if has_q_cols and (not has_glm_alpha or np.any(~assigned & (is_router_intermittent | (not has_mu_cols)))):
+    prefer_q = (
+        explicit_q_flag
+        if explicit_q_flag is not None
+        else (is_router_intermittent | (~np.isfinite(alpha_flat) & has_hurdle_cols) | np.full(n_total, not has_glm_alpha, dtype=bool))
+    )
+    if has_q_cols and np.any(~assigned & (prefer_q | (not has_mu_cols))):
         q_3d = np.empty((n_rows, n_horizons, len(q_arr)), dtype=np.float64)
         for h, t in enumerate(target_list):
             for k, q in enumerate(q_arr):
                 q_3d[:, h, k] = pred_df[quantile_col_name(t, float(q))].to_numpy(dtype=np.float64)
         q_flat = q_3d.reshape(n_total, len(q_arr))
-        q_mask = (~assigned) & np.isfinite(q_flat[:, 0])
-        if has_glm_alpha and has_mu_cols:
-            q_mask = q_mask & (is_router_intermittent | (~np.isfinite(alpha_flat) & has_hurdle_cols))
+        q_mask = (~assigned) & np.isfinite(q_flat[:, 0]) & (prefer_q | (not has_mu_cols))
         if np.any(q_mask):
             idx_q = np.flatnonzero(q_mask)
             m2, v2, c2, s2, um2, usq2, cv2, pcv2, _, pt2 = _quantile_pit_kernel(

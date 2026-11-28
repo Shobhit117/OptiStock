@@ -59,11 +59,13 @@ from probabilistic_modeling import (
     EmpiricalQuantileForecaster,
     GLMForecaster,
     M5Section,
+    RegimeRouterForecaster,
     build_m5_sections,
     compute_pit_uniformity_metrics,
     evaluate_ddlt_calibration,
     evaluate_forecast_pit,
     evaluate_quantile_wmape,
+    evaluate_wspl,
     populate_model_quantiles,
     setup_logging,
 )
@@ -75,6 +77,13 @@ ALL_MODELS = (
     "catboost",
     "empirical_trailing",
     "empirical_seasonal",
+)
+
+ROUTER_MODELS = (
+    "router_glm_emp",
+    "router_glm_emp95",
+    "router_cb_hurdle",
+    "router_cb_emp",
 )
 
 ALL_M5_STORES = (
@@ -509,8 +518,8 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=list(ALL_MODELS),
-        choices=[*ALL_MODELS, "all"],
-        help="Models to train and evaluate (default: all 5 models).",
+        choices=[*ALL_MODELS, *ROUTER_MODELS, "all", "all_with_routers"],
+        help="Models to train and evaluate (default: core 5 models; 'all_with_routers' includes SBC router variants).",
     )
     parser.add_argument(
         "--train-days",
@@ -558,6 +567,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=None,
         help="Optional number of SKUs to sample per store for rapid smoke testing.",
+    )
+    parser.add_argument(
+        "--sample-seed",
+        type=int,
+        default=None,
+        help="Optional random seed when --sample-skus is set (samples randomly across all categories instead of first N alphabetically).",
     )
     parser.add_argument(
         "--downsample-zeros-frac",
@@ -658,7 +673,12 @@ def main() -> None:
     )
     warnings.filterwarnings("ignore", category=RuntimeWarning)
 
-    models_to_run = list(ALL_MODELS) if "all" in args.models else list(dict.fromkeys(args.models))
+    if "all_with_routers" in args.models:
+        models_to_run = [*ALL_MODELS, *ROUTER_MODELS]
+    elif "all" in args.models:
+        models_to_run = list(ALL_MODELS)
+    else:
+        models_to_run = list(dict.fromkeys(args.models))
     stores_to_run = list(ALL_M5_STORES) if "all" in [s.lower() for s in args.stores] else list(dict.fromkeys(args.stores))
     lt_profiles_to_run = (
         list(DEFAULT_LEAD_TIME_PROFILES.keys())
@@ -698,7 +718,9 @@ def main() -> None:
     }
 
     manifest_rows: list[dict] = []
+    timing_rows: list[dict] = []
     wmape_sec_frames: list[pd.DataFrame] = []
+    wspl_sec_frames: list[pd.DataFrame] = []
     fpit_summ_frames: list[pd.DataFrame] = []
     fpit_cov_frames: list[pd.DataFrame] = []
     fpit_hist_frames: list[pd.DataFrame] = []
@@ -707,9 +729,11 @@ def main() -> None:
     ddlt_hist_frames: list[pd.DataFrame] = []
 
     glm_models_ordered = [
-        m for m in models_to_run if m in ("glm", "glm_hurdle", "empirical_trailing", "empirical_seasonal")
+        m
+        for m in models_to_run
+        if m in ("glm", "glm_hurdle", "router_glm_emp", "router_glm_emp95", "empirical_trailing", "empirical_seasonal")
     ]
-    cb_models_ordered = [m for m in models_to_run if m == "catboost"]
+    cb_models_ordered = [m for m in models_to_run if m in ("catboost", "router_cb_hurdle", "router_cb_emp")]
 
     for store_id in stores_to_run:
         sales_path = data_dir / f"sales_data_{store_id}.parquet"
@@ -719,9 +743,21 @@ def main() -> None:
             )
         sales_df = pd.read_parquet(sales_path)
         if args.sample_skus is not None and args.sample_skus > 0:
-            keep_items = sorted(sales_df["item_id"].unique())[: int(args.sample_skus)]
+            uniq_items = sorted(sales_df["item_id"].unique())
+            n_take = min(int(args.sample_skus), len(uniq_items))
+            if args.sample_seed is not None:
+                rng_sample = np.random.default_rng(int(args.sample_seed))
+                keep_items = sorted(rng_sample.choice(uniq_items, size=n_take, replace=False).tolist())
+            else:
+                keep_items = uniq_items[:n_take]
             sales_df = sales_df[sales_df["item_id"].isin(keep_items)].reset_index(drop=True)
-            logger.info("Store %s: sampled %d SKUs (%d rows)", store_id, len(keep_items), len(sales_df))
+            logger.info(
+                "Store %s: sampled %d SKUs (seed=%s, %d rows)",
+                store_id,
+                len(keep_items),
+                args.sample_seed,
+                len(sales_df),
+            )
 
         # Pre-filter price table to this store once (reduces 60M rows -> ~6M rows)
         store_prices_df = prices_df[prices_df["store_id"] == store_id].reset_index(drop=True)
@@ -861,6 +897,7 @@ def main() -> None:
 
                 for model_name in phase_models:
                     m_t0 = time.perf_counter()
+                    fit_t0 = time.perf_counter()
                     logger.info("Running model '%s' on %s / %s...", model_name, store_id, sec.name)
 
                     if model_name == "glm":
@@ -883,6 +920,47 @@ def main() -> None:
                         )
                         forecaster.fit(ts_glm)
                         active_ts = ts_glm
+                    elif model_name == "router_glm_emp":
+                        assert ts_glm is not None
+                        forecaster = RegimeRouterForecaster(
+                            primary_forecaster=GLMForecaster(
+                                train_groups=["store_id", "cat_id"],
+                                hurdle=True,
+                                velocity_tiers="demand_regime",
+                                n_jobs=args.n_jobs,
+                            ),
+                            intermittent_forecaster=EmpiricalQuantileForecaster(
+                                quantiles=quantiles,
+                                method="trailing",
+                                window=args.trailing_window,
+                                horizon=args.horizon,
+                            ),
+                            intermittent_regimes=("intermittent",),
+                            quantiles=quantiles,
+                        )
+                        forecaster.fit(ts_glm, history=sales_slice)
+                        active_ts = ts_glm
+                    elif model_name == "router_glm_emp95":
+                        assert ts_glm is not None
+                        forecaster = RegimeRouterForecaster(
+                            primary_forecaster=GLMForecaster(
+                                train_groups=["store_id", "cat_id"],
+                                hurdle=True,
+                                velocity_tiers="demand_regime",
+                                n_jobs=args.n_jobs,
+                            ),
+                            intermittent_forecaster=EmpiricalQuantileForecaster(
+                                quantiles=quantiles,
+                                method="trailing",
+                                window=args.trailing_window,
+                                horizon=args.horizon,
+                            ),
+                            intermittent_regimes=("intermittent",),
+                            intermittent_zero_threshold=0.95,
+                            quantiles=quantiles,
+                        )
+                        forecaster.fit(ts_glm, history=sales_slice)
+                        active_ts = ts_glm
                     elif model_name == "catboost":
                         assert ts_cb is not None
                         forecaster = CatBoostQuantileForecaster(
@@ -896,6 +974,54 @@ def main() -> None:
                             },
                         )
                         forecaster.fit(ts_cb)
+                        active_ts = ts_cb
+                    elif model_name == "router_cb_hurdle":
+                        assert ts_cb is not None
+                        forecaster = RegimeRouterForecaster(
+                            primary_forecaster=CatBoostQuantileForecaster(
+                                quantiles=quantiles,
+                                catboost_params={
+                                    "iterations": args.catboost_iterations,
+                                    "learning_rate": 0.08,
+                                    "depth": 6,
+                                    "thread_count": args.n_jobs,
+                                    "verbose": False,
+                                },
+                            ),
+                            intermittent_forecaster=GLMForecaster(
+                                train_groups=["store_id", "cat_id"],
+                                hurdle=True,
+                                velocity_tiers="demand_regime",
+                                n_jobs=args.n_jobs,
+                            ),
+                            intermittent_regimes=("intermittent",),
+                            quantiles=quantiles,
+                        )
+                        forecaster.fit(ts_cb, history=sales_slice)
+                        active_ts = ts_cb
+                    elif model_name == "router_cb_emp":
+                        assert ts_cb is not None
+                        forecaster = RegimeRouterForecaster(
+                            primary_forecaster=CatBoostQuantileForecaster(
+                                quantiles=quantiles,
+                                catboost_params={
+                                    "iterations": args.catboost_iterations,
+                                    "learning_rate": 0.08,
+                                    "depth": 6,
+                                    "thread_count": args.n_jobs,
+                                    "verbose": False,
+                                },
+                            ),
+                            intermittent_forecaster=EmpiricalQuantileForecaster(
+                                quantiles=quantiles,
+                                method="trailing",
+                                window=args.trailing_window,
+                                horizon=args.horizon,
+                            ),
+                            intermittent_regimes=("intermittent",),
+                            quantiles=quantiles,
+                        )
+                        forecaster.fit(ts_cb, history=sales_slice)
                         active_ts = ts_cb
                     elif model_name == "empirical_trailing":
                         assert ts_glm is not None
@@ -920,11 +1046,12 @@ def main() -> None:
                     else:
                         raise ValueError(f"Unknown model: {model_name}")
 
+                    fit_elapsed = time.perf_counter() - fit_t0
                     target_cols = list(active_ts.target_cols)
                     pred_df = forecaster.predict(active_ts, period=eval_period)
                     populate_model_quantiles(pred_df, target_cols, quantiles=quantiles, inplace=True)
 
-                    # (i) Evaluate WMAPE across quantiles
+                    # (i) Evaluate WMAPE across quantiles (overall, by cat_id, and by demand_regime_name)
                     wmape_sec = evaluate_quantile_wmape(
                         pred_df=pred_df,
                         target_cols=target_cols,
@@ -933,12 +1060,42 @@ def main() -> None:
                         include_mean=True,
                         include_horizon_sum=True,
                     )
+                    if "demand_regime_name" in pred_df.columns:
+                        wmape_reg = evaluate_quantile_wmape(
+                            pred_df=pred_df,
+                            target_cols=target_cols,
+                            quantiles=quantiles,
+                            group_cols=["demand_regime_name"],
+                            include_mean=True,
+                            include_horizon_sum=True,
+                        )
+                        wmape_sec = pd.concat(
+                            [wmape_sec, wmape_reg[wmape_reg["group"] != "overall"]], ignore_index=True
+                        )
                     wmape_sec.insert(0, "model", model_name)
                     wmape_sec.insert(0, "section", sec.name)
                     wmape_sec.insert(0, "section_id", sec.section_id)
                     wmape_sec.insert(0, "store_id", store_id)
                     wmape_sec_frames.append(wmape_sec)
                     sec_wmape_list.append(wmape_sec)
+
+                    # (i-b) Evaluate WSPL (overall and stratified by SBC demand_regime_name)
+                    wspl_sec = evaluate_wspl(
+                        pred_df=pred_df,
+                        history=sales_slice,
+                        target_cols=target_cols,
+                        quantiles=quantiles,
+                        ts_id_cols=active_ts.ts_id_cols,
+                        period_col=active_ts.period_col,
+                        var_col=active_ts.var_col,
+                        train_end_period=sec.train_end_day,
+                        stratify_by_regime=True,
+                    )
+                    wspl_sec.insert(0, "model", model_name)
+                    wspl_sec.insert(0, "section", sec.name)
+                    wspl_sec.insert(0, "section_id", sec.section_id)
+                    wspl_sec.insert(0, "store_id", store_id)
+                    wspl_sec_frames.append(wspl_sec)
 
                     # (ii-a) Evaluate horizon-level PIT distributions
                     fpit_res = evaluate_forecast_pit(
@@ -1016,12 +1173,25 @@ def main() -> None:
                     ]
                     q50_wmape = float(q50_row["wmape"].iloc[0]) if not q50_row.empty else np.nan
                     pit_mae = float(pit_row["pit_mae"].iloc[0]) if not pit_row.empty else np.nan
+                    total_elapsed = time.perf_counter() - m_t0
+                    timing_rows.append(
+                        {
+                            "store_id": store_id,
+                            "section_id": sec.section_id,
+                            "section": sec.name,
+                            "model": model_name,
+                            "fit_sec": fit_elapsed,
+                            "eval_and_ddlt_sec": total_elapsed - fit_elapsed,
+                            "total_sec": total_elapsed,
+                        }
+                    )
                     logger.info(
-                        "Finished '%s' on %s / %s in %.2fs | all_horizons q0.5 WMAPE=%.2f%% | PIT MAE=%.3f",
+                        "Finished '%s' on %s / %s in %.2fs (fit=%.2fs) | all_horizons q0.5 WMAPE=%.2f%% | PIT MAE=%.3f",
                         model_name,
                         store_id,
                         sec.name,
-                        time.perf_counter() - m_t0,
+                        total_elapsed,
+                        fit_elapsed,
                         q50_wmape,
                         pit_mae,
                     )
@@ -1076,9 +1246,55 @@ def main() -> None:
     wmape_summary_df.to_csv(output_dir / "quantile_wmape_summary.csv", index=False)
 
     wmape_by_cat_df = aggregate_quantile_wmape_across_sections(
-        wmape_by_sec_df, group_filter="cat", extra_group_cols=["cat_id"]
+        wmape_by_sec_df[wmape_by_sec_df["cat_id"].notna()] if "cat_id" in wmape_by_sec_df.columns else wmape_by_sec_df,
+        group_filter="cat",
+        extra_group_cols=["cat_id"],
     )
     wmape_by_cat_df.to_csv(output_dir / "quantile_wmape_by_cat.csv", index=False)
+
+    if "demand_regime_name" in wmape_by_sec_df.columns:
+        wmape_by_reg_df = aggregate_quantile_wmape_across_sections(
+            wmape_by_sec_df[wmape_by_sec_df["demand_regime_name"].notna()],
+            group_filter="regime",
+            extra_group_cols=["demand_regime_name"],
+        )
+        wmape_by_reg_df.to_csv(output_dir / "quantile_wmape_by_regime.csv", index=False)
+
+    if timing_rows:
+        timing_df = pd.DataFrame(timing_rows)
+        timing_df.to_csv(output_dir / "model_timings_by_section.csv", index=False)
+        timing_summary = (
+            timing_df.groupby("model", as_index=False, observed=True)[["fit_sec", "eval_and_ddlt_sec", "total_sec"]]
+            .mean()
+            .round(3)
+        )
+        timing_summary.to_csv(output_dir / "model_timings_summary.csv", index=False)
+        logger.info("\n=== Mean Runtime per Section (seconds) ===\n%s", timing_summary.to_string(index=False))
+
+    if wspl_sec_frames:
+        wspl_by_sec_df = pd.concat(wspl_sec_frames, ignore_index=True)
+        wspl_by_sec_df.to_csv(output_dir / "wspl_by_section.csv", index=False)
+        wspl_valid = wspl_by_sec_df[wspl_by_sec_df["n_series_valid"] > 0].copy()
+        if not wspl_valid.empty:
+            wspl_summary = (
+                wspl_valid.groupby(["model", "group", "target", "quantile"], as_index=False, observed=True)
+                .apply(
+                    lambda g: pd.Series(
+                        {
+                            "n_sections": len(g),
+                            "n_series_valid_sum": int(g["n_series_valid"].sum()),
+                            "n_series_omitted_sum": int(g["n_series_omitted"].sum()),
+                            "wspl": float(np.average(g["wspl"], weights=g["n_series_valid"])),
+                        }
+                    ),
+                    include_groups=False,
+                )
+            )
+            wspl_summary.to_csv(output_dir / "wspl_summary.csv", index=False)
+            wspl_piv = wspl_summary[
+                (wspl_summary["target"] == "all_horizons") & (wspl_summary["quantile"] == "wspl")
+            ].pivot(index="model", columns="group", values="wspl")
+            logger.info("\n=== Pooled WSPL by Demand Regime (lower = better) ===\n%s", wspl_piv.round(4).to_string())
 
     fpit_by_sec_df = pd.concat(fpit_summ_frames, ignore_index=True)
     fpit_cov_sec_df = pd.concat(fpit_cov_frames, ignore_index=True)
