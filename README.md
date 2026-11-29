@@ -43,7 +43,7 @@ Sales history + calendar / price / promo covariates
   - `DiscreteDistribution` algebra: convolution, i.i.d. and non-identical random sums, quantiles, CDF, CRPS, sampling.
   - Demand during lead time + review period as a mixture of convolutions, with adaptive direct/FFT Numba kernels (up to ~49× faster on large supports).
 - **Decisions & evaluation**
-  - Service-level quantile targets or **budget-constrained multi-product newsvendor**.
+  - Service-level DDLT quantile targets, classical **King's formula** (`policy="kings"`), **hybrid ML forecast cycle stock + King's safety stock** (`policy="forecast_kings"`), or **budget-constrained multi-product newsvendor** (`policy="newsvendor"`).
   - **Numba-parallel inventory simulation** with stochastic lead times, lost sales or backorders, Monte Carlo KPI bands, and economic P&L.
   - Metrics: WMAPE, pinball loss, quantile coverage, CRPS, fill rate, cycle service level, turnover, profit.
 

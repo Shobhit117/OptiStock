@@ -18,7 +18,14 @@ Policies Compared
    - ``kings_trailing_ceil``  : Trailing 56-day empirical $\hat{\mu}_D, \hat{\sigma}_D$ with ceiling rounding.
    - ``kings_seasonal_round`` : Same-weekday 8-week seasonal $\hat{\mu}_D, \hat{\sigma}_D$ with nearest-integer rounding.
 
-2. **Discrete Convolution (DDLT) Policies** (:class:`DDLTCalculator` + :func:`resolve_target_inventory`):
+2. **Hybrid Forecast Cycle Stock + King's Safety Stock** (:func:`compute_forecast_kings_target_inventory`):
+   $$\text{CS}_{\text{fcst}, t} = \sum_{h=0}^{\lfloor \mathbb{E}[L]+R \rfloor - 1} \hat{\mu}_{t+h}
+     + \big(\mathbb{E}[L]+R - \lfloor \mathbb{E}[L]+R \rfloor\big)\,\hat{\mu}_{t+\lfloor \mathbb{E}[L]+R \rfloor}$$
+   $$S_{\text{hybrid}}(\alpha) = \text{round\_or\_ceil}\!\big(\max(0,\, \text{CS}_{\text{fcst}, t} + \Phi^{-1}(\alpha)\,\sigma_{\text{King}})\big)$$
+   - ``fcst_kings_<model>_ceil``  : Multi-horizon point-forecast cycle stock + 56-day trailing King's SS (ceiling).
+   - ``fcst_kings_<model>_round`` : Multi-horizon point-forecast cycle stock + 56-day trailing King's SS (nearest integer).
+
+3. **Discrete Convolution (DDLT) Policies** (:class:`DDLTCalculator` + :func:`resolve_target_inventory`):
    Propagates daily predictive distributions $D_{t+h}$ over the stochastic lead-time mixture
    of discrete convolutions $\mathbb{P}(D^{L+R}_t = k) = \sum_l \mathbb{P}(L = l)(f_t * \cdots * f_{t+l+R-1})(k)$
    and sets $S_{\text{DDLT}}(\alpha) = F_{D^{L+R}_t}^{-1}(\alpha)$:
@@ -26,6 +33,7 @@ Policies Compared
    - ``ddlt_glm_hurdle``         : Two-part Zero-Hurdle (Logit + ZTP / ZTNB2) GLM + discrete convolution.
    - ``ddlt_glm_hurdle_round``   : Zero-Hurdle GLM + nearest-integer interpolated discrete quantile.
    - ``ddlt_catboost``           : Multi-Quantile CatBoost Regressor + discrete convolution (optional).
+   - ``ddlt_catboost_round``     : Multi-Quantile CatBoost Regressor + nearest-integer interpolated discrete quantile.
    - ``ddlt_empirical_trailing`` : Covariate-free trailing empirical quantiles + discrete convolution.
    - ``ddlt_empirical_seasonal`` : Covariate-free seasonal empirical quantiles + discrete convolution.
 
@@ -62,6 +70,7 @@ from probabilistic_modeling import (
     EmpiricalQuantileForecaster,
     GLMForecaster,
     build_m5_sections,
+    compute_forecast_kings_target_inventory,
     compute_kings_target_inventory,
     resolve_target_inventory,
     setup_logging,
@@ -178,7 +187,7 @@ def build_iso_service_comparison(summary_df: pd.DataFrame) -> pd.DataFrame:
         ddlt_policies = [
             p
             for p in gdf["policy"].unique()
-            if str(p).startswith("ddlt_")
+            if str(p).startswith(("ddlt_", "fcst_kings_"))
         ]
 
         for king_pol in king_policies:
@@ -368,6 +377,12 @@ def parse_args() -> argparse.Namespace:
         help="Optional number of SKUs to sample per store for rapid testing.",
     )
     parser.add_argument(
+        "--sample-seed",
+        type=int,
+        default=42,
+        help="Random seed for deterministic SKU subsampling when --sample-skus is set (default: 42; -1 for lexicographic).",
+    )
+    parser.add_argument(
         "--downsample-zeros-frac",
         type=float,
         default=0.2,
@@ -402,6 +417,25 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default="data/output/experiments_kings_vs_ddlt",
         help="Directory to save simulation benchmark CSV tables and logs.",
+    )
+    parser.add_argument(
+        "--no-forecast-kings",
+        action="store_true",
+        help="Disable hybrid forecast-cycle-stock + King's safety-stock policies (fcst_kings_<model>_*).",
+    )
+    parser.add_argument(
+        "--skip-kings",
+        action="store_true",
+        help="Skip simulating pure King's formula baselines (useful with --merge-from-dir).",
+    )
+    parser.add_argument(
+        "--merge-from-dir",
+        type=str,
+        default=None,
+        help=(
+            "Optional existing benchmark output directory whose per-section checkpoint CSVs "
+            "are merged into each section so previously evaluated policies do not need to be re-run."
+        ),
     )
     parser.add_argument(
         "--resume",
@@ -471,9 +505,11 @@ def main() -> None:
     ckpt_dir = output_dir / "checkpoints"
     if args.resume:
         ckpt_dir.mkdir(parents=True, exist_ok=True)
+    merge_dir = Path(args.merge_from_dir) if args.merge_from_dir else None
+    merge_ckpt_dir = (merge_dir / "checkpoints") if merge_dir is not None else None
 
     calendar_df = load_enriched_calendar(data_dir)
-    prices_df = pd.read_parquet(data_dir / "price.parquet")
+    prices_df = pd.read_parquet(data_dir / "price.parquet", filters=[("store_id", "in", stores_to_run)])
     prices_df["sell_price"] = np.log1p(prices_df["sell_price"])
     lead_time_maps = {
         prof: build_lead_time_map_for_profile(prof) for prof in lt_profiles_to_run
@@ -495,9 +531,21 @@ def main() -> None:
             )
         sales_df = pd.read_parquet(sales_path)
         if args.sample_skus is not None and args.sample_skus > 0:
-            keep_items = sorted(sales_df["item_id"].unique())[: int(args.sample_skus)]
+            uniq_items = sorted(sales_df["item_id"].unique())
+            n_take = min(int(args.sample_skus), len(uniq_items))
+            if args.sample_seed is not None and int(args.sample_seed) >= 0:
+                rng_sample = np.random.default_rng(int(args.sample_seed))
+                keep_items = sorted(rng_sample.choice(uniq_items, size=n_take, replace=False).tolist())
+            else:
+                keep_items = uniq_items[:n_take]
             sales_df = sales_df[sales_df["item_id"].isin(keep_items)].reset_index(drop=True)
-            logger.info("Store %s: sampled %d SKUs (%d rows)", store_id, len(keep_items), len(sales_df))
+            logger.info(
+                "Store %s: sampled %d SKUs (seed=%s, %d rows)",
+                store_id,
+                len(keep_items),
+                args.sample_seed,
+                len(sales_df),
+            )
 
         store_prices_df = prices_df[prices_df["store_id"] == store_id].reset_index(drop=True)
         min_day = int(sales_df["day"].min())
@@ -539,6 +587,31 @@ def main() -> None:
             sec_overall_list: list[pd.DataFrame] = []
             sec_cat_list: list[pd.DataFrame] = []
 
+            prev_overall_df: pd.DataFrame | None = None
+            prev_cat_df: pd.DataFrame | None = None
+            if merge_ckpt_dir is not None:
+                m_ov_path = merge_ckpt_dir / f"{store_id}_{sec.name}_overall.csv"
+                m_cat_path = merge_ckpt_dir / f"{store_id}_{sec.name}_cat.csv"
+                if m_ov_path.exists():
+                    prev_overall_df = pd.read_csv(m_ov_path)
+                    if "lead_time_profile" in prev_overall_df.columns:
+                        prev_overall_df = prev_overall_df[
+                            prev_overall_df["lead_time_profile"].isin(lt_profiles_to_run)
+                        ].reset_index(drop=True)
+                    logger.info(
+                        "Loaded %d existing overall rows for [%s | %s] from %s",
+                        len(prev_overall_df),
+                        store_id,
+                        sec.name,
+                        m_ov_path,
+                    )
+                if m_cat_path.exists():
+                    prev_cat_df = pd.read_csv(m_cat_path)
+                    if "lead_time_profile" in prev_cat_df.columns:
+                        prev_cat_df = prev_cat_df[
+                            prev_cat_df["lead_time_profile"].isin(lt_profiles_to_run)
+                        ].reset_index(drop=True)
+
             slice_end_day = min(max_day, sec.test_end_day + args.horizon - 1)
             day_mask = (sales_df["day"] >= sec.train_start_day) & (sales_df["day"] <= slice_end_day)
             sales_slice = sales_df.loc[day_mask].reset_index(drop=True)
@@ -552,18 +625,34 @@ def main() -> None:
 
             eval_period = list(range(sec.test_start_day, sec.test_end_day + 1))
 
-            # Build GLM/Baseline panel first
-            ts_glm = build_section_time_series(
-                sales_slice=sales_slice,
-                calendar_slice=cal_slice,
-                prices_slice=price_slice,
-                section=sec,
-                horizon=args.horizon,
-                for_catboost=False,
-                downsample_zeros_frac=args.downsample_zeros_frac,
-            )
-            base_test_df = ts_glm.get_inference_data(period=eval_period)[
-                [*ts_glm.ts_id_cols, "day", "target_t_plus_0"]
+            # Build GLM/Baseline panel first only if needed; otherwise build CatBoost panel once
+            ts_glm = None
+            ts_cb = None
+            if glm_phase_models:
+                ts_glm = build_section_time_series(
+                    sales_slice=sales_slice,
+                    calendar_slice=cal_slice,
+                    prices_slice=price_slice,
+                    section=sec,
+                    horizon=args.horizon,
+                    for_catboost=False,
+                    downsample_zeros_frac=args.downsample_zeros_frac,
+                )
+                ref_ts = ts_glm
+            else:
+                ts_cb = build_section_time_series(
+                    sales_slice=sales_slice,
+                    calendar_slice=cal_slice,
+                    prices_slice=price_slice,
+                    section=sec,
+                    horizon=args.horizon,
+                    for_catboost=True,
+                    downsample_zeros_frac=args.downsample_zeros_frac,
+                )
+                ref_ts = ts_cb
+
+            base_test_df = ref_ts.get_inference_data(period=eval_period)[
+                [*ref_ts.ts_id_cols, "day", "target_t_plus_0"]
             ].copy()
 
             def _resolve_initial_inventory(
@@ -631,7 +720,6 @@ def main() -> None:
                 s_df.insert(0, "section", sec.name)
                 s_df.insert(0, "section_id", sec.section_id)
                 s_df.insert(0, "store_id", store_id)
-                sec_overall_frames.append(s_df)
                 sec_overall_list.append(s_df)
 
                 if sim_res.group_summary_df is not None:
@@ -652,7 +740,6 @@ def main() -> None:
                     c_df.insert(0, "section", sec.name)
                     c_df.insert(0, "section_id", sec.section_id)
                     c_df.insert(0, "store_id", store_id)
-                    sec_cat_frames.append(c_df)
                     sec_cat_list.append(c_df)
 
             # Precompute trailing and seasonal daily demand moments once per section for King's Formula:
@@ -679,11 +766,37 @@ def main() -> None:
                 base_test_df[f"_kings_mu_d_{k_m}_{int(args.kings_window)}"] = mu_d_m
                 base_test_df[f"_kings_std_d_{k_m}_{int(args.kings_window)}"] = std_d_m
 
-            # 1. Evaluate King's Formula Baselines across all lead-time profiles and target quantiles
+            if prev_overall_df is not None and not prev_overall_df.empty and "n_items" in prev_overall_df.columns:
+                prev_n_items = int(prev_overall_df["n_items"].iloc[0])
+                curr_n_items = int(base_test_df["item_id"].nunique())
+                if prev_n_items != curr_n_items:
+                    raise ValueError(
+                        f"SKU count mismatch when merging section {store_id}/{sec.name}: "
+                        f"existing checkpoint has n_items={prev_n_items}, current run has {curr_n_items}."
+                    )
+
+            kings_already_merged = (
+                prev_overall_df is not None
+                and not prev_overall_df.empty
+                and {"kings_trailing_round", "kings_trailing_ceil", "kings_seasonal_round"}.issubset(
+                    set(prev_overall_df["policy"].unique())
+                )
+            )
+            run_kings_now = (not args.skip_kings) and (not kings_already_merged)
+            if kings_already_merged:
+                logger.info(
+                    "Reusing pure King's Formula baselines from merged checkpoint for [%s | %s]",
+                    store_id,
+                    sec.name,
+                )
+
+            # 1. Resolve day-0 initial inventory (and evaluate King's baselines if not already merged)
             init_inv_by_profile: dict[str, str | np.ndarray] = {}
             for lt_prof_name, lt_map in lead_time_maps.items():
                 init_inv = _resolve_initial_inventory(base_test_df, lt_map)
                 init_inv_by_profile[lt_prof_name] = init_inv
+                if not run_kings_now:
+                    continue
 
                 for king_name, k_method, k_round in (
                     ("kings_trailing_round", "trailing", "round"),
@@ -715,25 +828,29 @@ def main() -> None:
                             init_inv=init_inv,
                         )
 
-            # 2. Evaluate DDLT (Discrete Convolution) Forecasters
+            # 2. Evaluate Hybrid Forecast-Cycle + King's SS and DDLT Convolution Forecasters
+            trail_mu_col = f"_kings_mu_d_trailing_{int(args.kings_window)}"
+            trail_std_col = f"_kings_std_d_trailing_{int(args.kings_window)}"
+            kings_cache_df = base_test_df[["store_id", "item_id", "day", trail_mu_col, trail_std_col]]
+
             for phase_models, is_cb in ((glm_phase_models, False), (cb_phase_models, True)):
                 if not phase_models:
                     continue
                 if is_cb:
-                    del ts_glm
-                    ts_glm = None
-                    gc.collect()
-                    ts_cb = build_section_time_series(
-                        sales_slice=sales_slice,
-                        calendar_slice=cal_slice,
-                        prices_slice=price_slice,
-                        section=sec,
-                        horizon=args.horizon,
-                        for_catboost=True,
-                        downsample_zeros_frac=args.downsample_zeros_frac,
-                    )
-                else:
-                    ts_cb = None
+                    if ts_glm is not None:
+                        del ts_glm
+                        ts_glm = None
+                        gc.collect()
+                    if ts_cb is None:
+                        ts_cb = build_section_time_series(
+                            sales_slice=sales_slice,
+                            calendar_slice=cal_slice,
+                            prices_slice=price_slice,
+                            section=sec,
+                            horizon=args.horizon,
+                            for_catboost=True,
+                            downsample_zeros_frac=args.downsample_zeros_frac,
+                        )
 
                 for model_name in phase_models:
                     m_t0 = time.perf_counter()
@@ -766,7 +883,7 @@ def main() -> None:
                                 "learning_rate": 0.08,
                                 "depth": 6,
                                 "thread_count": args.n_jobs,
-                                "verbose": False,
+                                "verbose": 50,
                             },
                         )
                         forecaster.fit(ts_cb)
@@ -795,6 +912,54 @@ def main() -> None:
                         raise ValueError(f"Unknown model: {model_name}")
 
                     pred_eval_df = forecaster.predict(active_ts, period=eval_period)
+
+                    # 2a. Hybrid Policy: Forecast Cycle Stock (sum over E[L] + R days) + King's Safety Stock
+                    if (not args.no_forecast_kings) and model_name in ("glm", "glm_hurdle", "catboost"):
+                        fk_t0 = time.perf_counter()
+                        mu_cols = [f"target_t_plus_{h}_mu" for h in range(args.horizon)]
+                        fk_base = pd.merge(
+                            pred_eval_df[[*active_ts.ts_id_cols, "day", "target_t_plus_0", *mu_cols]],
+                            kings_cache_df,
+                            on=["store_id", "item_id", "day"],
+                            how="left",
+                        )
+                        for lt_prof_name, lt_map in lead_time_maps.items():
+                            init_inv = init_inv_by_profile[lt_prof_name]
+                            for fk_round in ("ceil", "round"):
+                                for q_lv in service_levels:
+                                    fk_df = compute_forecast_kings_target_inventory(
+                                        fk_base,
+                                        lead_time=lt_map,
+                                        lead_time_keys=["store_id", "cat_id"],
+                                        cycle_time=args.cycle_time,
+                                        service_level=q_lv,
+                                        history=sales_slice,
+                                        ts_id_cols=["store_id", "item_id"],
+                                        period_col="day",
+                                        var_col="demand",
+                                        window=args.kings_window,
+                                        kings_method="trailing",
+                                        rounding=fk_round,
+                                    )
+                                    _record_simulation(
+                                        fk_df,
+                                        lt_prof_name,
+                                        lt_map,
+                                        policy_name=f"fcst_kings_{model_name}_{fk_round}",
+                                        policy_family="forecast_kings",
+                                        q_lv=q_lv,
+                                        init_inv=init_inv,
+                                    )
+                        del fk_base
+                        logger.info(
+                            "Finished Hybrid Forecast+King's simulations for '%s' on %s / %s in %.2fs",
+                            model_name,
+                            store_id,
+                            sec.name,
+                            time.perf_counter() - fk_t0,
+                        )
+
+                    # 2b. Full DDLT Discrete Convolution Policy
                     for lt_prof_name, lt_map in lead_time_maps.items():
                         init_inv = init_inv_by_profile[lt_prof_name]
                         ddlt_dist_df = forecaster.compute_ddlt(
@@ -806,11 +971,15 @@ def main() -> None:
                             return_distribution=True,
                             pred_first_day=False,
                         )
+                        ddlt_slim_df = ddlt_dist_df[
+                            [*active_ts.ts_id_cols, "day", "target_t_plus_0", "demand_distribution"]
+                        ]
+                        del ddlt_dist_df
 
                         # Standard discrete quantile F^{-1}(q) = min{k : F(k) >= q}
                         for q_lv in service_levels:
                             decided_ceil = resolve_target_inventory(
-                                ddlt_dist_df,
+                                ddlt_slim_df,
                                 policy="quantile",
                                 service_level=q_lv,
                                 quantile_rounding="ceil",
@@ -828,7 +997,7 @@ def main() -> None:
                             # Also record nearest-integer interpolated discrete quantile for GLM/Hurdle/CatBoost
                             if model_name in ("glm", "glm_hurdle", "catboost"):
                                 decided_round = resolve_target_inventory(
-                                    ddlt_dist_df,
+                                    ddlt_slim_df,
                                     policy="quantile",
                                     service_level=q_lv,
                                     quantile_rounding="round",
@@ -843,7 +1012,7 @@ def main() -> None:
                                     init_inv=init_inv,
                                 )
 
-                        del ddlt_dist_df
+                        del ddlt_slim_df
 
                     logger.info(
                         "Finished DDLT simulations for '%s' on %s / %s in %.2fs",
@@ -852,20 +1021,42 @@ def main() -> None:
                         sec.name,
                         time.perf_counter() - m_t0,
                     )
+                    del pred_eval_df
                     del forecaster
                     gc.collect()
 
             if ts_glm is not None:
                 del ts_glm
+            if ts_cb is not None:
+                del ts_cb
             gc.collect()
+
+            ov_parts = [df_p for df_p in ([prev_overall_df] if prev_overall_df is not None else []) + sec_overall_list if not df_p.empty]
+            merged_sec_overall = pd.concat(ov_parts, ignore_index=True)
+            ov_dedup = [
+                c
+                for c in ("store_id", "section_id", "section", "lead_time_profile", "policy", "target_quantile")
+                if c in merged_sec_overall.columns
+            ]
+            merged_sec_overall = merged_sec_overall.drop_duplicates(subset=ov_dedup, keep="last").reset_index(drop=True)
+            sec_overall_frames.append(merged_sec_overall)
+
+            cat_parts = [df_p for df_p in ([prev_cat_df] if prev_cat_df is not None else []) + sec_cat_list if not df_p.empty]
+            merged_sec_cat: pd.DataFrame | None = None
+            if cat_parts:
+                merged_sec_cat = pd.concat(cat_parts, ignore_index=True)
+                cat_dedup = [
+                    c
+                    for c in ("store_id", "section_id", "section", "lead_time_profile", "cat_id", "policy", "target_quantile")
+                    if c in merged_sec_cat.columns
+                ]
+                merged_sec_cat = merged_sec_cat.drop_duplicates(subset=cat_dedup, keep="last").reset_index(drop=True)
+                sec_cat_frames.append(merged_sec_cat)
+
             if args.resume:
-                pd.concat(sec_overall_list, ignore_index=True).to_csv(
-                    ckpt_prefix.with_name(f"{ckpt_prefix.name}_overall.csv"), index=False
-                )
-                if sec_cat_list:
-                    pd.concat(sec_cat_list, ignore_index=True).to_csv(
-                        ckpt_prefix.with_name(f"{ckpt_prefix.name}_cat.csv"), index=False
-                    )
+                merged_sec_overall.to_csv(ckpt_prefix.with_name(f"{ckpt_prefix.name}_overall.csv"), index=False)
+                if merged_sec_cat is not None:
+                    merged_sec_cat.to_csv(ckpt_prefix.with_name(f"{ckpt_prefix.name}_cat.csv"), index=False)
                 ckpt_prefix.with_name(f"{ckpt_prefix.name}_done.flag").write_text("ok", encoding="utf-8")
             logger.info("Completed section %s / %s in %.2fs", store_id, sec.name, time.perf_counter() - sec_t0)
 
@@ -897,7 +1088,7 @@ def main() -> None:
         "total_lost_sales",
     ]
     logger.info(
-        "\n=== Pooled Simulation Summary: King's Formula vs. DDLT Convolution ===\n%s",
+        "\n=== Pooled Simulation Summary: King's Formula vs. Hybrid Forecast+King's vs. DDLT Convolution ===\n%s",
         summary_df[[c for c in display_cols if c in summary_df.columns]]
         .sort_values([*(["lead_time_profile"] if "lead_time_profile" in summary_df.columns else []), "target_quantile", "policy"])
         .to_string(index=False),
@@ -926,9 +1117,23 @@ def main() -> None:
             "pareto_target_inv_saving_pct",
             "pareto_on_hand_saving_pct",
         ]
-        focus_iso = iso_df[iso_df["ddlt_policy"].isin(["ddlt_glm_hurdle", "ddlt_glm_hurdle_round", "ddlt_glm", "ddlt_catboost"])]
+        focus_iso = iso_df[
+            iso_df["ddlt_policy"].isin(
+                [
+                    "fcst_kings_catboost_ceil",
+                    "fcst_kings_catboost_round",
+                    "fcst_kings_glm_hurdle_ceil",
+                    "fcst_kings_glm_hurdle_round",
+                    "ddlt_catboost",
+                    "ddlt_catboost_round",
+                    "ddlt_glm_hurdle",
+                    "ddlt_glm_hurdle_round",
+                    "ddlt_glm",
+                ]
+            )
+        ]
         logger.info(
-            "\n=== Iso-Service & Pareto Frontier Efficiency Summary (DDLT vs. King's Formula) ===\n%s",
+            "\n=== Iso-Service & Pareto Frontier Efficiency Summary (Hybrid & DDLT vs. King's Formula) ===\n%s",
             focus_iso[[c for c in iso_cols if c in focus_iso.columns]].to_string(index=False),
         )
 

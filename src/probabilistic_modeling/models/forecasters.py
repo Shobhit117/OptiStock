@@ -2632,7 +2632,18 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         if cb_container is None:
             raise ValueError("CatBoostQuantileForecaster has not been fitted yet.")
 
-        predictions = self.predict(ts, df=df, model=cb_container, period=period)
+        expected_q_cols = [
+            col for target in cb_container.target_cols for col in cb_container.quantile_cols(target)
+        ]
+        if (
+            df is not None
+            and period is None
+            and expected_q_cols
+            and all(c in df.columns for c in expected_q_cols)
+        ):
+            predictions = df.copy()
+        else:
+            predictions = self.predict(ts, df=df, model=cb_container, period=period)
         _, target_cols, _, period_col = self._resolve_inference_inputs(
             ts=ts,
             df=predictions,

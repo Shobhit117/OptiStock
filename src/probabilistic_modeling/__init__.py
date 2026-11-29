@@ -77,6 +77,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "simulate_inventory": "inventory.simulation",
     "resolve_target_inventory": "inventory.simulation",
     "compute_kings_target_inventory": "inventory.simulation",
+    "compute_forecast_kings_target_inventory": "inventory.simulation",
     "compute_simulation_kpis": "inventory.simulation",
     "REGIME_ADAPTIVE_ROUNDING": "inventory.simulation",
     # utils

@@ -244,12 +244,14 @@ Because the daily distributions differ across the horizon and *L* is random, thi
 
 ### 4.6 Choosing a target inventory
 
-Two policies are supported (and a third option to bring your own):
+Five policies are supported via `resolve_target_inventory` / `simulate_inventory`:
 
 | Policy | Rule | Needs |
 |---|---|---|
-| **Quantile** (`policy="quantile"`) | Target = τ-quantile of the DDLT distribution (e.g. τ = 0.95). | Only the DDLT distribution. |
-| **Budgeted newsvendor** (`policy="newsvendor"`) | Each product gets an economically optimal critical fractile, adjusted by a shared budget shadow price. | Selling price, purchase cost, shortage penalty, budget. |
+| **Quantile** (`policy="quantile"`) | Target = τ-quantile of the convolved DDLT distribution (`"ceil"`, `"round"`, or `"regime_adaptive"`). | DDLT distribution (`demand_distribution`). |
+| **King's formula** (`policy="kings"`) | Classical Gaussian `(E[L] + R) · μ_D + Φ⁻¹(τ) · σ_King` from trailing or seasonal historical moments (`compute_kings_target_inventory`). | Historical demand panel + lead-time distribution. |
+| **Hybrid forecast + King's SS** (`policy="forecast_kings"`) | Sums forward-looking daily point forecasts (`target_t_plus_<h>_mu`) over `M = E[L] + R` days (with linear interpolation for fractional `M`) for cycle stock, plus King's historical safety stock (`compute_forecast_kings_target_inventory`). | Multi-horizon forecast `_mu` columns + historical demand panel + lead-time distribution. |
+| **Budgeted newsvendor** (`policy="newsvendor"`) | Each product gets an economically optimal critical fractile, adjusted by a shared budget shadow price. | DDLT distribution, selling price, purchase cost, shortage penalty, budget. |
 | **Precomputed** (`policy="precomputed"`) | Use an existing `target_inventory` column. | Your own targets. |
 
 **Multi-product newsvendor under a budget.** With price *p*, cost *c* and shortage penalty *b*, the unconstrained critical fractile is (p − c + b)/(p + b). A shared budget *B* is enforced through a Lagrange multiplier *k* ≥ 0:

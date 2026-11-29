@@ -2,6 +2,7 @@
 from probabilistic_modeling.inventory.simulation import (
     InventorySimulationResult,
     InventorySimulator,
+    compute_forecast_kings_target_inventory,
     compute_kings_target_inventory,
     compute_simulation_kpis,
     resolve_target_inventory,
@@ -11,6 +12,7 @@ from probabilistic_modeling.inventory.simulation import (
 __all__ = [
     "InventorySimulationResult",
     "InventorySimulator",
+    "compute_forecast_kings_target_inventory",
     "compute_kings_target_inventory",
     "compute_simulation_kpis",
     "resolve_target_inventory",

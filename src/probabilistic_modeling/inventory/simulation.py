@@ -547,6 +547,160 @@ def _resolve_per_row_rounding_is_round(
     return np.array([rounding_map.get(str(r), default_mode) == "round" for r in reg_names], dtype=bool)
 
 
+def _discover_forecast_horizon_cols(
+    df: pd.DataFrame,
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
+) -> list[str]:
+    """
+    Return horizon-ordered daily point forecast columns ``[h=0, h=1, ..., h=H-1]``.
+    """
+    if forecast_cols is not None:
+        cols = list(forecast_cols)
+        missing = [c for c in cols if c not in df.columns]
+        if missing:
+            raise ValueError(f"Forecast columns missing from DataFrame: {missing}")
+        if not cols:
+            raise ValueError("'forecast_cols' must contain at least one column.")
+        return cols
+
+    parsed: list[tuple[int, str]] = []
+    plen = len(forecast_prefix)
+    slen = len(forecast_suffix)
+    for col in df.columns:
+        if not (col.startswith(forecast_prefix) and (slen == 0 or col.endswith(forecast_suffix))):
+            continue
+        mid = col[plen : len(col) - slen if slen > 0 else len(col)]
+        if mid.isdigit():
+            parsed.append((int(mid), col))
+    if not parsed:
+        raise ValueError(
+            f"No forecast horizon columns matching '{forecast_prefix}<h>{forecast_suffix}' found on DataFrame."
+        )
+    parsed.sort(key=lambda pair: pair[0])
+    expected_offsets = list(range(len(parsed)))
+    actual_offsets = [h for h, _ in parsed]
+    if actual_offsets != expected_offsets:
+        raise ValueError(
+            f"Forecast horizon columns must cover contiguous offsets 0..{len(parsed) - 1}, "
+            f"got offsets {actual_offsets}."
+        )
+    return [col for _, col in parsed]
+
+
+def _sum_forecast_over_exposure(
+    df: pd.DataFrame,
+    exposure_mean: np.ndarray,
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
+) -> np.ndarray:
+    """
+    Sum daily point forecasts over each row's expected exposure window ``M_i = E[L_i] + R``:
+
+        CS_i = sum_{h=0}^{floor(M_i) - 1} f_{i, h} + (M_i - floor(M_i)) * f_{i, floor(M_i)}
+
+    When ``M_i`` is an integer, this is the exact ``M_i``-day forecast sum; when ``f_{i, h} = mu_D``
+    is constant across horizons, this reduces identically to ``(E[L_i] + R) * mu_D``.
+    """
+    ordered_cols = _discover_forecast_horizon_cols(
+        df,
+        forecast_cols=forecast_cols,
+        forecast_prefix=forecast_prefix,
+        forecast_suffix=forecast_suffix,
+    )
+    n_rows = len(df)
+    n_horizons = len(ordered_cols)
+    if n_rows == 0:
+        return np.empty(0, dtype=np.float64)
+
+    exposure = np.maximum(0.0, np.asarray(exposure_mean, dtype=np.float64))
+    exposure = np.where(np.abs(exposure - np.round(exposure)) < 1e-12, np.round(exposure), exposure)
+    max_exp = float(np.max(exposure))
+    if max_exp > float(n_horizons) + 1e-9:
+        raise ValueError(
+            f"Forecast horizon H={n_horizons} is shorter than required exposure "
+            f"max(E[L] + cycle_time)={max_exp:.4g}."
+        )
+    exposure = np.minimum(exposure, float(n_horizons))
+
+    fcst_mat = df[ordered_cols].to_numpy(dtype=np.float64)
+    fcst_mat = np.maximum(0.0, np.nan_to_num(fcst_mat, nan=0.0, posinf=0.0, neginf=0.0))
+
+    csum = np.empty((n_rows, n_horizons + 1), dtype=np.float64)
+    csum[:, 0] = 0.0
+    np.cumsum(fcst_mat, axis=1, out=csum[:, 1:])
+
+    m = np.floor(exposure).astype(np.int64)
+    frac = exposure - m
+    row_idx = np.arange(n_rows, dtype=np.int64)
+    cycle_stock = csum[row_idx, m]
+    has_frac = frac > 1e-12
+    if np.any(has_frac):
+        m_safe = np.minimum(m, n_horizons - 1)
+        cycle_stock = cycle_stock + np.where(has_frac, frac * fcst_mat[row_idx, m_safe], 0.0)
+    return cycle_stock
+
+
+def _compute_historical_demand_moments(
+    out: pd.DataFrame,
+    history: pd.DataFrame | None,
+    ts_id_cols: list[str] | None,
+    period_col: str,
+    var_col: str,
+    window: int,
+    method_norm: str,
+    missing_history_hint: str = "",
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute or retrieve cached causal historical daily demand moments ``(mu_d, std_d)``
+    over the trailing ``window`` periods (``method_norm="trailing"``) or trailing
+    ``max(2, window // 7)`` same-weekday observations (``method_norm="seasonal"``).
+    """
+    mu_cache_col = f"_kings_mu_d_{method_norm}_{int(window)}"
+    std_cache_col = f"_kings_std_d_{method_norm}_{int(window)}"
+    if mu_cache_col in out.columns and std_cache_col in out.columns:
+        return (
+            out[mu_cache_col].to_numpy(dtype=np.float64),
+            out[std_cache_col].to_numpy(dtype=np.float64),
+        )
+
+    if history is None:
+        suffix = f" {missing_history_hint}".rstrip()
+        raise ValueError(f"'history' DataFrame is required when method='{method_norm}'.{suffix}")
+    id_cols = list(ts_id_cols) if ts_id_cols else [
+        c for c in ("store_id", "item_id") if c in out.columns and c in history.columns
+    ]
+    if not id_cols:
+        id_cols = [c for c in ("id", "item_id") if c in out.columns and c in history.columns]
+    if not id_cols:
+        raise ValueError("Could not infer 'ts_id_cols' shared between 'df' and 'history'.")
+
+    dense_hist = DenseHistory.from_frame(history, id_cols, period_col, var_col)
+    r, c = dense_hist.locate(out)
+    hist_mat = dense_hist.matrix
+    if method_norm == "seasonal":
+        n_weeks = max(2, int(window) // 7)
+        offsets = -7 * np.arange(1, n_weeks + 1)
+    else:
+        offsets = np.arange(-max(2, int(window)), 0)
+
+    idx = c[:, None] + offsets[None, :]
+    valid = (idx >= 0) & (idx < hist_mat.shape[1]) & (r[:, None] >= 0) & (c[:, None] >= 0)
+    vals = np.where(
+        valid,
+        hist_mat[np.clip(r, 0, None)[:, None], np.clip(idx, 0, hist_mat.shape[1] - 1)],
+        np.nan,
+    )
+    n_valid = np.sum(np.isfinite(vals), axis=1)
+    mu_d = np.where(n_valid > 0, np.nanmean(vals, axis=1), 0.0)
+    std_d = np.where(n_valid > 1, np.nanstd(vals, axis=1, ddof=1), 0.0)
+    mu_d = np.nan_to_num(mu_d, nan=0.0, posinf=0.0, neginf=0.0)
+    std_d = np.nan_to_num(std_d, nan=0.0, posinf=0.0, neginf=0.0)
+    return mu_d, std_d
+
+
 def compute_kings_target_inventory(
     df: pd.DataFrame,
     lead_time: DiscreteDistribution | dict[Any, DiscreteDistribution] | int = 1,
@@ -630,46 +784,23 @@ def compute_kings_target_inventory(
         distrs = list(out[dist_col])
         mu_ddlt = np.array([float(d.mean()) for d in distrs], dtype=np.float64)
         sigma_king = np.array([float(d.std()) for d in distrs], dtype=np.float64)
-    elif f"_kings_mu_d_{method_norm}_{int(window)}" in out.columns and f"_kings_std_d_{method_norm}_{int(window)}" in out.columns:
-        mu_d = out[f"_kings_mu_d_{method_norm}_{int(window)}"].to_numpy(dtype=np.float64)
-        std_d = out[f"_kings_std_d_{method_norm}_{int(window)}"].to_numpy(dtype=np.float64)
-        mu_ddlt = exposure_mean * mu_d
-        sigma_king = np.sqrt(np.maximum(0.0, exposure_mean * (std_d ** 2) + var_lt * (mu_d ** 2)))
     else:
-        if history is None:
-            raise ValueError(f"'history' DataFrame is required when method='{method_norm}' and '{dist_col}' is absent.")
-        id_cols = list(ts_id_cols) if ts_id_cols else [
-            c for c in ("store_id", "item_id") if c in out.columns and c in history.columns
-        ]
-        if not id_cols:
-            id_cols = [c for c in ("id", "item_id") if c in out.columns and c in history.columns]
-        if not id_cols:
-            raise ValueError("Could not infer 'ts_id_cols' shared between 'df' and 'history'.")
-
-        dense_hist = DenseHistory.from_frame(history, id_cols, period_col, var_col)
-        r, c = dense_hist.locate(out)
-        hist_mat = dense_hist.matrix
-        if method_norm == "seasonal":
-            n_weeks = max(2, int(window) // 7)
-            offsets = -7 * np.arange(1, n_weeks + 1)
-        else:
-            offsets = np.arange(-max(2, int(window)), 0)
-
-        idx = c[:, None] + offsets[None, :]
-        valid = (idx >= 0) & (idx < hist_mat.shape[1]) & (r[:, None] >= 0) & (c[:, None] >= 0)
-        vals = np.where(
-            valid,
-            hist_mat[np.clip(r, 0, None)[:, None], np.clip(idx, 0, hist_mat.shape[1] - 1)],
-            np.nan,
+        hist_method = "trailing" if method_norm == "model" else method_norm
+        mu_d, std_d = _compute_historical_demand_moments(
+            out=out,
+            history=history,
+            ts_id_cols=ts_id_cols,
+            period_col=period_col,
+            var_col=var_col,
+            window=window,
+            method_norm=hist_method,
+            missing_history_hint=f"(and '{dist_col}' is absent)" if method_norm == "model" else "",
         )
-        n_valid = np.sum(np.isfinite(vals), axis=1)
-        mu_d = np.where(n_valid > 0, np.nanmean(vals, axis=1), 0.0)
-        std_d = np.where(n_valid > 1, np.nanstd(vals, axis=1, ddof=1), 0.0)
-        mu_d = np.nan_to_num(mu_d, nan=0.0, posinf=0.0, neginf=0.0)
-        std_d = np.nan_to_num(std_d, nan=0.0, posinf=0.0, neginf=0.0)
-
         if method_norm == "model":
-            mu_cols = sorted(col for col in out.columns if col.startswith("target_t_plus_") and col.endswith("_mu"))
+            try:
+                mu_cols = _discover_forecast_horizon_cols(out)
+            except ValueError:
+                mu_cols = []
             if mu_cols:
                 mu_d = np.nanmean(out[mu_cols].to_numpy(dtype=np.float64), axis=1)
                 mu_d = np.nan_to_num(mu_d, nan=0.0, posinf=0.0, neginf=0.0)
@@ -687,6 +818,96 @@ def compute_kings_target_inventory(
         target_inv = np.where(use_round_mask, np.round(raw_target), np.ceil(raw_target)).astype(np.int64)
 
     out["kings_cycle_stock"] = mu_ddlt
+    out["kings_safety_stock"] = safety_stock
+    out["kings_sigma"] = sigma_king
+    out[target_col] = target_inv
+    return out
+
+
+def compute_forecast_kings_target_inventory(
+    df: pd.DataFrame,
+    lead_time: DiscreteDistribution | dict[Any, DiscreteDistribution] | int = 1,
+    lead_time_keys: list[str] | None = None,
+    cycle_time: int = 1,
+    service_level: float | dict[Any, float] = 0.95,
+    history: pd.DataFrame | None = None,
+    ts_id_cols: list[str] | None = None,
+    period_col: str = "day",
+    var_col: str = "demand",
+    window: int = 56,
+    kings_method: str = "trailing",
+    rounding: str | dict[Any, str] = "round",
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
+    target_col: str = "target_inventory",
+) -> pd.DataFrame:
+    """
+    Computes hybrid order-up-to target inventory ``S_t`` combining a **forward-looking ML/GLM
+    forecast cycle stock** over the next ``M = E[L] + R`` days with **King's Formula safety stock**:
+
+        M          = E[L] + R
+        CS_fcst    = sum_{h=0}^{floor(M)-1} hat_mu_{t+h} + (M - floor(M)) * hat_mu_{t+floor(M)}
+        sigma_King = sqrt((E[L] + R) * sigma_D^2 + Var(L) * mu_D^2)
+        SS_King    = Phi^{-1}(alpha) * sigma_King
+        S_hybrid   = round_or_ceil(max(0, CS_fcst + SS_King))
+
+    Why this policy is useful
+    -------------------------
+    Isolates the operational benefit of replacing backward-looking trailing average cycle stock
+    ``(E[L] + R) * mu_D`` with covariate-aware multi-horizon forecasts (capturing upcoming day-of-week,
+    price, SNAP, and holiday effects over ``E[L] + R`` days) while keeping the classical Gaussian
+    King's safety-stock buffer unchanged. Comparing Pure King's vs. ``forecast_kings`` vs. exact
+    ``DDLT`` convolution cleanly separates **point-forecast cycle-stock value** from **non-Gaussian
+    distributional convolution safety-stock value**.
+
+    Returns
+    -------
+    pd.DataFrame
+        Copy of ``df`` with ``target_col``, ``forecast_cycle_stock``, ``kings_safety_stock``,
+        and ``kings_sigma`` columns populated.
+    """
+    method_norm = kings_method.lower().strip()
+    if method_norm not in ("trailing", "seasonal"):
+        raise ValueError(
+            f"Unsupported kings_method '{kings_method}' for forecast_kings. Choose from 'trailing' or 'seasonal'."
+        )
+
+    out = df.copy()
+    alphas = _resolve_per_row_service_levels(out, service_level, default_sl=0.95, strict_open_interval=True)
+    use_round_mask = _resolve_per_row_rounding_is_round(out, rounding, param_name="rounding")
+    mu_lt, var_lt = _lead_time_mean_var_vectors(out, lead_time, lead_time_keys)
+    exposure_mean = mu_lt + float(cycle_time)
+    z_alpha = norm.ppf(alphas)
+
+    cycle_stock = _sum_forecast_over_exposure(
+        out,
+        exposure_mean=exposure_mean,
+        forecast_cols=forecast_cols,
+        forecast_prefix=forecast_prefix,
+        forecast_suffix=forecast_suffix,
+    )
+    mu_d, std_d = _compute_historical_demand_moments(
+        out=out,
+        history=history,
+        ts_id_cols=ts_id_cols,
+        period_col=period_col,
+        var_col=var_col,
+        window=window,
+        method_norm=method_norm,
+    )
+    sigma_king = np.sqrt(np.maximum(0.0, exposure_mean * (std_d ** 2) + var_lt * (mu_d ** 2)))
+    safety_stock = z_alpha * sigma_king
+    raw_target = np.maximum(0.0, cycle_stock + safety_stock)
+
+    if np.all(use_round_mask):
+        target_inv = np.round(raw_target).astype(np.int64)
+    elif not np.any(use_round_mask):
+        target_inv = np.ceil(raw_target).astype(np.int64)
+    else:
+        target_inv = np.where(use_round_mask, np.round(raw_target), np.ceil(raw_target)).astype(np.int64)
+
+    out["forecast_cycle_stock"] = cycle_stock
     out["kings_safety_stock"] = safety_stock
     out["kings_sigma"] = sigma_king
     out[target_col] = target_inv
@@ -712,6 +933,9 @@ def resolve_target_inventory(
     kings_window: int = 56,
     kings_method: str = "trailing",
     kings_rounding: str | dict[Any, str] = "round",
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
 ) -> pd.DataFrame:
     """
     Computes or validates `target_col` on `df` according to `policy`:
@@ -722,6 +946,9 @@ def resolve_target_inventory(
       `_batch_pmf_quantiles_round_numba` when `quantile_rounding="round"`).
     - `policy="kings"`: sets `target_col` using King's safety-stock formula via
       :func:`compute_kings_target_inventory`.
+    - `policy="forecast_kings"`: sets `target_col` by summing multi-horizon point forecasts
+      (`target_t_plus_<h>_mu`) over ``E[L] + cycle_time`` days for cycle stock and adding
+      King's safety stock via :func:`compute_forecast_kings_target_inventory`.
     - `policy="newsvendor"`: solves the budget-constrained multi-product newsvendor problem
       using `budget` and economic columns (`sell_price`, `purchase_cost`, `shortage_penalty`)
       via `_solve_multi_product_newsvendor`.
@@ -744,9 +971,10 @@ def resolve_target_inventory(
         out["shortage_penalty"] = out["shortage_cost"]
 
     policy_norm = policy.lower().strip()
-    if policy_norm not in ("auto", "quantile", "kings", "newsvendor", "precomputed"):
+    if policy_norm not in ("auto", "quantile", "kings", "forecast_kings", "newsvendor", "precomputed"):
         raise ValueError(
-            f"Unsupported policy '{policy}'. Choose from 'auto', 'quantile', 'kings', 'newsvendor', 'precomputed'."
+            f"Unsupported policy '{policy}'. Choose from 'auto', 'quantile', 'kings', "
+            f"'forecast_kings', 'newsvendor', 'precomputed'."
         )
 
     if policy_norm == "auto":
@@ -783,6 +1011,26 @@ def resolve_target_inventory(
             rounding=kings_rounding,
             target_col=target_col,
             dist_col=dist_col,
+        )
+
+    if policy_norm == "forecast_kings":
+        return compute_forecast_kings_target_inventory(
+            out,
+            lead_time=lead_time,
+            lead_time_keys=lead_time_keys,
+            cycle_time=cycle_time,
+            service_level=0.95 if service_level is None else service_level,
+            history=history,
+            ts_id_cols=ts_id_cols,
+            period_col=period_col,
+            var_col=var_col,
+            window=kings_window,
+            kings_method="trailing" if kings_method.lower().strip() == "model" else kings_method,
+            rounding=kings_rounding,
+            forecast_cols=forecast_cols,
+            forecast_prefix=forecast_prefix,
+            forecast_suffix=forecast_suffix,
+            target_col=target_col,
         )
 
     if dist_col not in out.columns:
@@ -1121,11 +1369,14 @@ class InventorySimulator:
         budget: float | None = None,
         group_cols: list[str] | None = None,
         n_mc_simulations: int = 0,
-        quantile_rounding: str = "ceil",
+        quantile_rounding: str | dict[Any, str] = "ceil",
         history: pd.DataFrame | None = None,
         kings_window: int = 56,
         kings_method: str = "trailing",
-        kings_rounding: str = "round",
+        kings_rounding: str | dict[Any, str] = "round",
+        forecast_cols: list[str] | tuple[str, ...] | None = None,
+        forecast_prefix: str = "target_t_plus_",
+        forecast_suffix: str = "_mu",
     ) -> InventorySimulationResult:
         """
         Runs the multi-period inventory simulation over `predictions_df`.
@@ -1183,6 +1434,9 @@ class InventorySimulator:
             kings_window=kings_window,
             kings_method=kings_method,
             kings_rounding=kings_rounding,
+            forecast_cols=forecast_cols,
+            forecast_prefix=forecast_prefix,
+            forecast_suffix=forecast_suffix,
         )
         if "demand_distribution" in df.columns:
             df = df.drop(columns=["demand_distribution"])
@@ -1493,11 +1747,14 @@ def simulate_inventory(
     n_mc_simulations: int = 0,
     random_seed: int = 42,
     random_state: int | None = None,
-    quantile_rounding: str = "ceil",
+    quantile_rounding: str | dict[Any, str] = "ceil",
     history: pd.DataFrame | None = None,
     kings_window: int = 56,
     kings_method: str = "trailing",
-    kings_rounding: str = "round",
+    kings_rounding: str | dict[Any, str] = "round",
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
 ) -> InventorySimulationResult:
     """
     Functional convenience wrapper around `InventorySimulator(...).run(predictions_df, ...)`.
@@ -1535,4 +1792,7 @@ def simulate_inventory(
         kings_window=kings_window,
         kings_method=kings_method,
         kings_rounding=kings_rounding,
+        forecast_cols=forecast_cols,
+        forecast_prefix=forecast_prefix,
+        forecast_suffix=forecast_suffix,
     )
