@@ -9,7 +9,6 @@ The calibration tests use synthetic data where the truth is known:
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
 
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
 from probabilistic_modeling.evaluation import evaluate_ddlt_calibration

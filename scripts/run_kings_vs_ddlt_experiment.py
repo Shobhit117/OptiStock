@@ -59,7 +59,6 @@ except ImportError:  # pragma: no cover
 from probabilistic_modeling import (
     CatBoostQuantileForecaster,
     DEFAULT_QUANTILES,
-    DiscreteTimeSeries,
     EmpiricalQuantileForecaster,
     GLMForecaster,
     build_m5_sections,

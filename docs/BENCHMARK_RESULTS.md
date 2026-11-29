@@ -4,6 +4,10 @@ This document reports the benchmark results for the M5 probabilistic demand fore
 1. **100-SKU Multi-Store & 7-Lead-Time-Profile Calibration Study (Sections 1–6):** Comparing **Velocity-Segmented Base GLM (`glm`)**, **Demand-Regime Zero-Hurdle GLM (`glm_hurdle`)**, **CatBoost MultiQuantile (`catboost`)**, **Trailing Empirical (`empirical_trailing`)**, and **Seasonal Empirical (`empirical_seasonal`)** across daily multi-horizon demand forecasts and convolved Demand During Lead Time (DDLT) distributions.
 2. **Full-SKU 11-Section M5 Forecasting & DDLT Calibration Benchmark (Section 7):** Scaling all 5 models to all 3,049 SKUs per store across 11 rolling annual sections (6.57M horizon observations), including the root-cause diagnosis and L2 ridge fix for single-stage base `glm` log-link overflow.
 3. **Full-SKU King's Formula vs. `glm_hurdle` DDLT Inventory Replenishment Simulation (Section 8):** Evaluating periodic-review order-up-to replenishment across 9,147 SKUs (`CA_1`, `TX_1`, `WI_1`, 512,232 simulated item-days per policy) and all 7 synthetic lead-time regimes (`deterministic_short`, `short_concentrated`, `right_skewed`, `bimodal_disrupted`, `uniform_wide`, `long_symmetric`, `deterministic_long`).
+4. **Forecasting model upgrades (Section 10):** SBC regime routers, the single global multi-horizon CatBoost model, and parametric count GBTs (Poisson / NB / hurdle CatBoost).
+
+> [!NOTE]
+> Sections 1–8 were produced with the earlier per-horizon CatBoost (`legacy_catboost` today). Section 10 reports the current models.
 
 ---
 
@@ -42,7 +46,7 @@ Each parametric count GLM variant uses the grouping and dispersion-routing schem
 | :--- | :--- | :--- | :--- |
 | **`glm`** | Velocity-Segmented Base GLM (`hurdle=False, velocity_tiers=True`) | Partitioned by `(store_id, cat_id, velocity_tier, overdispersion)`. Fits standard **Poisson** or **NB2** MLE via Numba analytical gradient kernels (`_poisson_nll_and_grad_eta`, `_nb2_nll_and_grad_eta`) + `L-BFGS-B`. | Parametric moment-matched NB2 approximation (`_ddlt_quantiles_nb2_approx_kernel`) over $L+R \in \{2,3,4\}$. |
 | **`glm_hurdle`** | Demand-Regime Zero-Hurdle GLM (`hurdle=True, velocity_tiers="demand_regime"`) | Partitioned by `(store_id, cat_id, demand_regime, positive_overdispersion)`. Stage 1 fits binary **Logit** (`_logit_nll_and_grad_eta`); Stage 2 fits positive-support **Zero-Truncated Poisson (ZTP)** or **Zero-Truncated NB2 (ZTNB2)** (`_ztp_nll_and_grad_eta`, `_ztnb2_nll_and_grad_eta`) + `L-BFGS-B`. | Exact discrete PMF DP convolution (`_ddlt_hurdle_exact_pmf_kernel`) over $y \in \{0, \dots, 512\}$. |
-| **`catboost`** | MultiQuantile GBDT (`MultiQuantile`) | Global per-horizon GBDT (`iterations=500, depth=6, learning_rate=0.08`) predicting 12 quantiles simultaneously, followed by monotonic rearrangement. | Piecewise-linear CDF inversion & Numba Monte Carlo lead-time mixture (`n_sims=3000`). |
+| **`catboost`** | MultiQuantile GBDT (`MultiQuantile`) | Per-horizon GBDTs at the time of this benchmark (`iterations=500, depth=6, learning_rate=0.08`, now `LegacyPerHorizonCatBoostForecaster`) predicting 12 quantiles simultaneously, followed by monotonic rearrangement. See Section 10 for the current single global multi-horizon model. | Piecewise-linear CDF inversion & Numba Monte Carlo lead-time mixture (`n_sims=3000`). |
 | **`empirical_trailing`** | Non-Parametric Trailing Window | Per-SKU 56-day trailing empirical PMF (`window=56`) prior to each decision date. | Empirical Monte Carlo trajectory sampling (`n_sims=3000`). |
 | **`empirical_seasonal`** | Non-Parametric Seasonal Window | Per-SKU 8-week same-day-of-week empirical PMF (`n_weeks=8`) prior to each decision date. | Empirical Monte Carlo trajectory sampling (`n_sims=3000`). |
 
@@ -534,3 +538,84 @@ All generated CSV summary tables are stored in:
   - [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_iso_service.csv)
   - [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_cat.csv)
   - [`kings_vs_ddlt_by_section.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_section.csv)
+
+
+---
+
+## 10. Forecasting Model Upgrades (Regime Routing, Global Multi-Horizon CatBoost, Count GBTs)
+
+All runs use 100 sampled SKUs per store (`sample_seed = 42`) on `CA_1`, `TX_1`, `WI_1` × 2 sections (6 store-sections), `downsample_zeros_frac = 0.2`, 14 daily horizons. Lower is better for every metric except where noted.
+
+### 10.1 SBC Demand-Regime Routing (`RegimeRouterForecaster`)
+
+Protocol: `run_m5_experiments.py` defaults (365 train days, 14 test days, step 365). CatBoost here is still the per-horizon model.
+
+| Model | Fit s / section | Overall WSPL | Smooth | Erratic | Intermittent | Lumpy |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `glm` | 3.3 | **0.5076** | 0.2815 | 0.2633 | **0.5757** | 0.3610 |
+| `catboost` (per-horizon) | 57.0 | 0.5149 | 0.2860 | 0.2671 | 0.5852 | 0.3649 |
+| `glm_hurdle` | 4.7 | 0.5161 | 0.2607 | 0.2617 | 0.5917 | 0.3516 |
+| `router_cb_hurdle` (CB primary, hurdle GLM for intermittent) | 37.0 | 0.5173 | 0.2888 | 0.2640 | 0.5875 | 0.3704 |
+| `router_glm_emp95` (hurdle GLM primary, empirical for ≥95%-zero series) | 4.5 | 0.5552 | **0.2606** | 0.2617 | 0.6439 | 0.3519 |
+| `router_glm_emp` | 3.1 | 0.5683 | 0.2633 | **0.2607** | 0.6612 | **0.3507** |
+| `router_cb_emp` | 35.6 | 0.5698 | 0.2888 | 0.2640 | 0.6578 | 0.3704 |
+| `empirical_trailing` | 0.3 | 0.5732 | 0.2872 | 0.2615 | 0.6612 | 0.3734 |
+
+Takeaway: routing cuts CatBoost training time by ~35% but does not improve accuracy; routing intermittent series to empirical quantiles hurts. Routers remain available as a speed option.
+
+### 10.2 Single Global Multi-Horizon CatBoost vs. Per-Horizon CatBoost
+
+Protocol: 365 train days, 28 test days, step 28, all test decision days evaluated, `short_concentrated` lead-time profile, `iterations=500, depth=6, learning_rate=0.08`.
+
+| Metric | Per-horizon (`legacy_catboost`) | Global, no thinning | **Global (default, `stacked_zero_subsample_frac=0.25`)** |
+| :--- | ---: | ---: | ---: |
+| Fit time / section | 73.5 s | 40.6 s | **24.3 s (3.0× faster)** |
+| Predict time / section | 0.18 s | 0.06 s | **0.06 s** |
+| Overall WSPL | 0.3022 | 0.2985 | **0.2945** |
+| Intermittent WSPL | 0.3241 | 0.3198 | **0.3146** |
+| Daily CRPS | 0.4230 | 0.4196 | **0.4194** |
+| Daily bias | −2.14% | −1.40% | **−0.62%** |
+| Daily mean / q0.50 WMAPE | 66.91% / 61.96% | **66.48% / 61.45%** | 66.75% / 61.51% |
+| 14-day-sum mean WMAPE | 31.02% | **30.87%** | 31.27% |
+| DDLT CRPS | **0.9771** | 0.9895 | 0.9825 |
+| DDLT bias | −1.54% | −0.78% | **+0.07%** |
+
+Takeaway: the global model is ~3× faster with equal or better accuracy and is now the default `CatBoostQuantileForecaster`.
+
+### 10.3 Parametric Count GBTs (`CatBoostCountForecaster`)
+
+Protocol: `run_m5_experiments.py` defaults (same sections as 10.1; `glm_hurdle` reproduces its Section 10.1 numbers exactly).
+
+| Model | Fit s / section | Overall WSPL | Intermittent | Lumpy | Daily CRPS | DDLT CRPS | DDLT PIT MAE | Daily mean WMAPE | 14-day-sum mean WMAPE |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `catboost` (global MultiQuantile) | 11.2 | **0.5092** | **0.5794** | 0.3635 | 0.5110 | 1.0865 | **0.0299** | 71.09% | 35.76% |
+| `catboost_hurdle` (NB) | 14.7 | 0.5117 | 0.5830 | 0.3545 | 0.5216 | 1.1282 | 0.0308 | 72.21% | 39.35% |
+| `catboost_hurdle_poisson` | 13.7 | 0.5123 | 0.5819 | 0.3546 | 0.5332 | 1.1441 | 0.0442 | 72.21% | 39.35% |
+| `glm_hurdle` | **3.0** | 0.5161 | 0.5917 | **0.3516** | **0.5023** | **1.0780** | 0.0531 | **69.29%** | **35.62%** |
+| `catboost_nbinom` | 10.8 | 0.5309 | 0.6047 | 0.3751 | 0.5336 | 1.1408 | 0.0418 | 72.13% | 39.50% |
+| `catboost_poisson` | 10.6 | 0.5367 | 0.6088 | 0.3772 | 0.5512 | 1.1708 | 0.1090 | 72.13% | 39.50% |
+
+Takeaways:
+- The hurdle structure matters even for trees (NB WSPL 0.531 → 0.512 with `hurdle=True`).
+- Plain Poisson is far too narrow (daily dispersion ratio 6.0) and is not recommended.
+- Validation-window NB dispersion grows with horizon (≈0.26 → 0.35; zero-truncated ≈0.48 → 0.74), confirming horizon-bucketed α.
+- Count GBTs trail on mean / 14-day-sum accuracy; the multi-quantile CatBoost and `glm_hurdle` remain the recommended defaults, with `catboost_hurdle` an option when an exact, well-calibrated DDLT PMF is needed.
+
+### 10.4 Reproducing Section 10
+
+```powershell
+# 10.1 regime routers
+python scripts/run_m5_experiments.py --stores CA_1 TX_1 WI_1 --sample-skus 100 --sample-seed 42 --max-sections 2 `
+  --downsample-zeros-frac 0.2 --models all_with_routers --output-dir data/output/experiments_router_100sku
+
+# 10.3 count GBTs
+python scripts/run_m5_experiments.py --stores CA_1 TX_1 WI_1 --sample-skus 100 --sample-seed 42 --max-sections 2 `
+  --downsample-zeros-frac 0.2 --models glm_hurdle catboost catboost_poisson catboost_nbinom catboost_hurdle catboost_hurdle_poisson `
+  --output-dir data/output/experiments_cb_count_100sku
+
+# 10.2 global vs per-horizon CatBoost (28-day test windows, step 28)
+# (the 10.2 numbers were produced by an equivalent standalone script using the same evaluation functions)
+python scripts/run_m5_experiments.py --stores CA_1 TX_1 WI_1 --sample-skus 100 --sample-seed 42 --max-sections 2 `
+  --test-days 28 --step-days 28 --downsample-zeros-frac 0.2 --models catboost legacy_catboost `
+  --output-dir data/output/experiments_global_cb
+```

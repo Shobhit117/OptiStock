@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from probabilistic_modeling.ddlt import DDLTCalculator, _ddlt_from_quantiles_row_numba  # noqa: E402
+from probabilistic_modeling.ddlt import _ddlt_from_quantiles_row_numba  # noqa: E402
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution  # noqa: E402
 from probabilistic_modeling.models.forecasters import CatBoostQuantileForecaster, GLMForecaster  # noqa: E402
 from probabilistic_modeling.inventory.newsvendor import _solve_multi_product_newsvendor  # noqa: E402

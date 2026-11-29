@@ -9,7 +9,7 @@ Sales history + calendar / price / promo covariates
                      │
      DiscreteTimeSeries  (leak-free features, future-known covariates)
                      │
-     Forecaster  ── GLM (Poisson / Neg-Binomial)  or  CatBoost multi-quantile
+     Forecaster  ── GLM / hurdle GLM  ·  global CatBoost multi-quantile  ·  CatBoost count (Poisson / NB / hurdle)
                      │
      Daily discrete predictive distributions
                      │
@@ -33,8 +33,10 @@ Sales history + calendar / price / promo covariates
 
 - **Forecasting**
   - Panel feature engineering with lags, rolling stats, calendar and external features — no train/test leakage, and production mode with **future-known covariates** (planned promotions, holidays, prices).
-  - Grouped **Poisson / negative-binomial GLMs** with automatic overdispersion detection.
-  - **CatBoost `MultiQuantile`** regression predicting a whole quantile grid per horizon.
+  - Grouped **Poisson / negative-binomial GLMs** with automatic overdispersion detection, plus a **zero-hurdle GLM** for intermittent demand.
+  - **Single global multi-horizon CatBoost `MultiQuantile`** model: all 14 horizons stacked into one model with target-day-aligned covariates and an explicit `horizon` feature (~3× faster than one model per horizon, with equal or better accuracy).
+  - **Parametric count GBTs** (`CatBoostCountForecaster`): CatBoost Poisson mean + NB dispersion fitted on held-out data, optionally as a zero-hurdle model, giving exact count PMFs.
+  - **Syntetos–Boylan demand-regime classification** (smooth / erratic / intermittent / lumpy), used for stratified metrics, GLM partitioning, and a `RegimeRouterForecaster` that routes regimes to different models.
   - Quantile grid → proper discrete PMF (monotone rearrangement, interpolation, tail extrapolation).
   - **Train once, predict many times**: self-contained model bundles (`save` / `load_forecaster` / `predict_from_raw`) that replay feature engineering on new raw data.
 - **Uncertainty propagation**
@@ -135,7 +137,7 @@ python scripts/run_m5_pipeline.py --model glm --stores CA_1 --target-policy quan
 | `--baseline` | `none` | `trailing` / `seasonal` empirical-quantile baseline through the same DDLT, policy and simulation |
 | `--baseline-window` | `56` | Baseline history window in days |
 | `--quantiles` | `0.05 … 0.99` | Quantile grid for CatBoost |
-| `--catboost-iterations` | `1000` | Max boosting iterations per horizon |
+| `--catboost-iterations` | `1000` | Max boosting iterations of the global multi-horizon CatBoost model |
 | `--catboost-train-days` | `730` | Training history window (`0` = all) |
 | `--synthetic-data-dir` | `data/synthetic_data` | Lead-time & newsvendor inputs |
 | `--m5-data-dir` | `data/m5-forecasting-accuracy/partitioned_data` | Partitioned M5 Parquet files |
@@ -160,9 +162,19 @@ python scripts/run_m5_pipeline.py --model glm --stores CA_1 --target-policy quan
 
 ### Multi-section M5 forecasting & PIT calibration benchmark (`run_m5_experiments.py`)
 
-Trains all 5 implemented models (`glm`, `glm_hurdle`, `catboost`, `empirical_trailing`, `empirical_seasonal`) across multiple 1-year training + 14-day test sections of the M5 dataset and evaluates:
+Trains and evaluates any subset of the implemented models across multiple 1-year training + 14-day test sections of the M5 dataset:
+
+| Group | `--models` names |
+|---|---|
+| Core (default) | `glm`, `glm_hurdle`, `catboost`, `empirical_trailing`, `empirical_seasonal` |
+| Count GBTs | `catboost_poisson`, `catboost_nbinom`, `catboost_hurdle`, `catboost_hurdle_poisson` |
+| Regime routers | `router_glm_emp`, `router_glm_emp95`, `router_cb_hurdle`, `router_cb_emp` (or `all_with_routers`) |
+| Legacy | `legacy_catboost` (one CatBoost model per horizon) |
+
+Evaluation covers:
 1. **Multi-quantile WMAPE & Pinball WMAPE** (`evaluate_quantile_wmape`) across all quantiles (`q0.05 .. q0.99` and `mean`) at individual horizons, pooled across horizons (`all_horizons`), and summed across the 14-day horizon (`horizon_sum`).
 2. **Probability Integral Transform (PIT) distributions** (`evaluate_forecast_pit` & `evaluate_ddlt_calibration`) at both the daily horizon level and the convolved DDLT level (`pit_mean`, `pit_std`, `pit_mae`, `pit_rmse`, `pit_ks`, decile histograms, and discrete-corrected PIT coverage).
+3. **WSPL** (M5 weighted scaled pinball loss, `evaluate_wspl`), overall and stratified by demand regime.
 
 ```bash
 # Run all 5 models across all 1-year sections (5 sections across 1,941 days) on store CA_1
@@ -182,14 +194,17 @@ python scripts/run_m5_experiments.py --stores CA_1 --max-sections 2 --sample-sku
 ```text
 src/probabilistic_modeling/
 ├── distributions/   discrete.py · quantile.py · probability_utils.py
-├── models/          forecasters.py · catboost_quantile.py
+├── models/          forecasters.py (base, GLM, global CatBoost quantile, load_forecaster)
+│                    catboost_quantile.py (horizon stacking + CatBoost helpers) · catboost_count.py
+│                    router.py (SBC regime router) · baseline.py (empirical) · legacy.py
+├── evaluation/      forecast_evaluation.py (WMAPE, PIT, WSPL, M5 sections) · ddlt_calibration.py
 ├── inventory/       newsvendor.py · simulation.py
 ├── ddlt.py          Numba kernels + DDLTCalculator
-├── time_series.py   DiscreteTimeSeries + TimeSeriesFeatureSpec
+├── time_series.py   DiscreteTimeSeries + TimeSeriesFeatureSpec + demand-regime classification
 └── logging_utils.py
-scripts/             process_m5_dataset.py · run_m5_pipeline.py
+scripts/             process_m5_dataset.py · run_m5_pipeline.py · run_m5_experiments.py · run_kings_vs_ddlt_experiment.py
 tests/               pytest suite + benchmarks vs. legacy implementation
-docs/                DOCUMENTATION.md · slides/ (LaTeX presentation)
+docs/                DOCUMENTATION.md · CODEBASE_GUIDE.md · BENCHMARK_RESULTS.md · slides/
 data/                (git-ignored) raw, processed and output data
 ```
 
@@ -216,8 +231,12 @@ Numba kernels are JIT-compiled on first use and cached on disk, so the first run
 - [x] `src/` package layout
 - [x] DDLT calibration report + empirical-quantile baseline
 - [x] Numba GLM → DDLT path (~20× faster)
-- [ ] Rolling-origin backtesting
-- [ ] GLM vs CatBoost decision benchmarking
+- [x] Rolling-origin multi-section M5 benchmark (WMAPE, PIT, WSPL, DDLT calibration)
+- [x] SBC demand-regime classification, hurdle GLM, regime router
+- [x] Single global multi-horizon CatBoost (replaces one model per horizon)
+- [x] Parametric count GBTs (Poisson / NB / hurdle CatBoost)
+- [x] GLM vs CatBoost decision benchmarking (King's formula vs DDLT simulations)
+- [ ] Inventory policy experiments (base-stock, (s, S), (R, s, S), service-level vs newsvendor)
 - [ ] Constrained replenishment (budget, capacity, MOQ) inside the simulation
 - [ ] Publish to PyPI
 

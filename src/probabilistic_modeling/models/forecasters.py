@@ -37,7 +37,6 @@ import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
 import statsmodels.api as sm
-import statsmodels.formula.api as smf
 
 from probabilistic_modeling.ddlt import DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution

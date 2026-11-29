@@ -4,7 +4,6 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
 
 from probabilistic_modeling import (
     CatBoostCountForecaster,
@@ -178,4 +177,4 @@ def test_nb_dispersion_estimated_on_validation_is_larger_than_poisson_calibrated
     model = cb.fit(ts)
     pooled = np.asarray(model.alpha_table["__all__"]["__all__"])
     assert np.all(pooled > 0.15)
-    assert stats.describe(pooled).mean < 2.0
+    assert float(pooled.mean()) < 2.0

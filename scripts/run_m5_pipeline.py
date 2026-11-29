@@ -86,7 +86,7 @@ def parse_args():
         "--catboost-iterations",
         type=int,
         default=DEFAULT_CATBOOST_ITERATIONS,
-        help=f"Maximum number of boosting iterations per horizon (default: {DEFAULT_CATBOOST_ITERATIONS}).",
+        help=f"Maximum number of boosting iterations for the global multi-horizon CatBoost model (default: {DEFAULT_CATBOOST_ITERATIONS}).",
     )
     parser.add_argument(
         "--catboost-train-days",

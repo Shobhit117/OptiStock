@@ -3,14 +3,12 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
-import pytest
 from scipy.stats import nbinom, poisson
 
 from probabilistic_modeling import (
     DEFAULT_QUANTILES,
     DiscreteDistribution,
     build_m5_sections,
-    compute_pit_uniformity_metrics,
     evaluate_ddlt_calibration,
     evaluate_forecast_pit,
     evaluate_quantile_wmape,

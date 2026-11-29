@@ -24,7 +24,6 @@ from probabilistic_modeling import (
     ProbabilisticForecaster,
     REGIME_ADAPTIVE_ROUNDING,
     RegimeRouterForecaster,
-    classify_demand_regimes,
     evaluate_ddlt_calibration,
     evaluate_forecast_pit,
     evaluate_quantile_wmape,

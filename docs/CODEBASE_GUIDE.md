@@ -26,6 +26,9 @@ For mathematical modeling background and CLI recipes, see also [`docs/DOCUMENTAT
    - [4.4 `time_series.py`](#44-time_seriespy)
    - [4.5 `models/forecasters.py`](#45-modelsforecasterspy)
    - [4.6 `models/catboost_quantile.py`](#46-modelscatboost_quantilepy)
+     - [4.6.1 `models/catboost_count.py`](#461-modelscatboost_countpy)
+     - [4.6.2 `models/router.py`](#462-modelsrouterpy)
+     - [4.6.3 `models/legacy.py`](#463-modelslegacypy)
    - [4.7 `models/baseline.py`](#47-modelsbaselinepy)
    - [4.8 `evaluation/ddlt_calibration.py`](#48-evaluationddlt_calibrationpy)
    - [4.9 `inventory/newsvendor.py`](#49-inventorynewsvendorpy)
@@ -47,13 +50,15 @@ flowchart TD
     end
 
     subgraph Layer2["2. Multi-Horizon Probabilistic Forecasters (models/)"]
-        DTS --> GLM["GLMForecaster (Poisson / NB2 per horizon)"]
-        DTS --> CB["CatBoostQuantileForecaster (MultiQuantile GBDT)"]
+        DTS --> GLM["GLMForecaster (Poisson / NB2 / zero-hurdle, per horizon)"]
+        DTS --> CB["CatBoostQuantileForecaster (single global multi-horizon MultiQuantile GBDT)"]
+        DTS --> CBC["CatBoostCountForecaster (Poisson / NB2 / hurdle count GBT)"]
         DTS --> Emp["EmpiricalQuantileForecaster (Rolling Window Baseline)"]
+        Router["RegimeRouterForecaster (SBC regime routing)"] -.-> GLM & CB & Emp
     end
 
     subgraph Layer3["3. Uncertainty Propagation & Distribution Algebra (ddlt.py, distributions/)"]
-        GLM -->|"(mu_h, alpha_h)"| CountK["_count_pmf_truncated_numba"]
+        GLM & CBC -->|"(mu_h, alpha_h[, pi_h, lambda_h])"| CountK["_count_pmf_truncated_numba / _hurdle_count_pmf_truncated_numba"]
         CB & Emp -->|"Quantile Grid q_h"| QuantK["_quantiles_to_pmf_numba"]
         LT["Lead-Time DiscreteDistribution L"] --> DDLT["DDLTCalculator (FFT / Direct Convolution + Random Sum)"]
         CountK & QuantK --> DDLT
@@ -296,8 +301,8 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 | [`GLMModel`](../src/probabilistic_modeling/models/forecasters.py) | Serializable container for grouped multi-horizon GLMs (`to_dataframe`, `from_dataframe`, `coefficients_table`, `save`, `load`). | `GLMForecaster.model`. | Gives GLM models the same JSON persistence and inspection ergonomics as `CatBoostQuantileModel`. |
 | [`ProbabilisticForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Abstract base class managing training context (`feature_spec_`, `series_metadata_`), `_resolve_inference_inputs`, `transform`, `predict_from_raw`, and persistence. | Base class for `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. | Eliminates code duplication across forecasters and enables universal `load_forecaster(dir)`. |
 | [`GLMForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Grouped Poisson/NB2 multi-horizon forecaster (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_glm`. | Parametric count-distribution baseline with automatic per-series overdispersion routing. |
-| [`CatBoostQuantileForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Multi-horizon CatBoost `MultiQuantile` forecaster with leak-free temporal validation split (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_catboost`. | High-accuracy non-parametric gradient-boosted quantile forecaster for large retail panels. |
-| [`load_forecaster(out_dir)`](../src/probabilistic_modeling/models/forecasters.py) | Inspects `forecaster_meta.json` (or model metadata files) and loads the matching `ProbabilisticForecaster` subclass. | Top-level package export, `scripts/run_m5_pipeline.py`. | Lets downstream scoring scripts load any saved model directory without hardcoding the model type. |
+| [`CatBoostQuantileForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Single global multi-horizon CatBoost `MultiQuantile` forecaster: stacks all horizons with target-day-aligned covariates (`HorizonStackSpec`), staggered zero-target thinning (`stacked_zero_subsample_frac`), leak-free temporal validation, and one batched prediction call per group (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `scripts/run_m5_experiments.py`, `DiscreteTimeSeries.train_catboost`, `RegimeRouterForecaster`. | Non-parametric gradient-boosted quantile forecaster; ~3× faster to train than one model per horizon with equal or better accuracy. |
+| [`load_forecaster(out_dir)`](../src/probabilistic_modeling/models/forecasters.py) | Inspects `forecaster_meta.json` (or model metadata files) and loads the matching `ProbabilisticForecaster` subclass (GLM, global / legacy CatBoost, count CatBoost, router, empirical). | Top-level package export, `scripts/run_m5_pipeline.py`. | Lets downstream scoring scripts load any saved model directory without hardcoding the model type; legacy per-horizon CatBoost bundles are detected automatically. |
 
 ---
 
@@ -305,10 +310,40 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`multiquantile_loss(quantiles)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Formats `"MultiQuantile:alpha=0.01,0.05,..."` string for CatBoost. | `train_catboost_quantile`. | Trains a single shared tree ensemble predicting all $K$ quantiles jointly (10x faster than training $K$ separate models). |
-| [`prepare_features(df, feature_cols, cat_feature_cols)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Casts categorical columns to string (replacing `NaN` with `"unknown"`), guaranteeing CatBoost `Pool` compatibility. | `train_catboost_quantile`, `predict_catboost_quantile`. | CatBoost raises a runtime error if a categorical feature contains `NaN` floats or mismatched category dtypes at inference time. |
-| [`train_catboost_quantile` & `predict_catboost_quantile`](../src/probabilistic_modeling/models/catboost_quantile.py) | Fits a single-horizon `CatBoostRegressor` with early stopping and predicts rearranged, non-negative quantiles. | `CatBoostQuantileForecaster.fit` and `.predict`. | Encapsulates CatBoost `Pool` construction, hyperparameter defaults, and post-prediction quantile rearrangement. |
-| [`CatBoostQuantileModel`](../src/probabilistic_modeling/models/catboost_quantile.py) | Container holding `(group, horizon)` CatBoost models, feature lists, `feature_importance()`, and `.cbm` + JSON persistence. | `CatBoostQuantileForecaster.model`. | Manages multi-file `.cbm` binary serialization alongside `catboost_meta.json`. |
+| [`HorizonStackSpec`](../src/probabilistic_modeling/models/catboost_quantile.py) | Discovers horizon-aligned covariate families (`<feat>` + `<feat>_lag_minus_<h>`), relative-deviation columns to shift (`<feat>_rel_<w>`), integer weekday coding, and partial future leads; serializable via `to_dict` / `from_dict`. | `CatBoostQuantileForecaster`, `CatBoostCountForecaster`. | Lets one model serve every horizon with the covariate value of the target day instead of 14 shifted copies. |
+| [`build_stacked_horizon_frame(...)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Builds the stacked `(rows × horizons)` design matrix with `float32` numerics and zero-copy `pd.Categorical` codes, plus targets and (rescaled) weights. | Training and prediction of both CatBoost forecasters. | Avoids `pd.concat` of 14 frames and per-row string conversion (~25× faster `Pool` construction). |
+| [`stacked_fit_valid_indices(...)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Leak-free per-horizon train / validation indices (`target_pos = origin + h`), with staggered Horvitz–Thompson zero-target striding and optional uniform subsampling. | Both CatBoost forecasters. | Keeps every positive target while thinning redundant zero targets without biasing the zero/positive weight ratio. |
+| [`multiquantile_loss(quantiles)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Formats `"MultiQuantile:alpha=0.01,0.05,..."` string for CatBoost. | Training helpers. | Trains a single shared tree ensemble predicting all $K$ quantiles jointly. |
+| [`prepare_features(df, feature_cols, cat_feature_cols)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Selects model columns; keeps clean string `pd.Categorical` columns as-is and casts other categoricals to `str`. | All CatBoost training / prediction helpers. | CatBoost requires string or integer categorical values. |
+| [`train_catboost_quantile_stacked`, `train_catboost_quantile` & `predict_catboost_quantile`](../src/probabilistic_modeling/models/catboost_quantile.py) | Fit a `MultiQuantile` regressor on a stacked panel (or a single target column, used by the legacy model) and predict rearranged, non-negative quantiles. | `CatBoostQuantileForecaster`, `LegacyPerHorizonCatBoostForecaster`. | Encapsulates `Pool` construction, defaults (`one_hot_max_size=16`), early stopping and quantile rearrangement. |
+| [`CatBoostQuantileModel`](../src/probabilistic_modeling/models/catboost_quantile.py) | Container holding one global model per partition group (key `"__global__"`) plus its `HorizonStackSpec`, `feature_importance()`, and `.cbm` + JSON persistence. | `CatBoostQuantileForecaster.model`. | Single `.cbm` file per group instead of one per horizon. |
+
+---
+
+### 4.6.1 [`models/catboost_count.py`](../src/probabilistic_modeling/models/catboost_count.py)
+
+| Symbol | What It Does | Where It Is Used | Why It Is Needed |
+| :--- | :--- | :--- | :--- |
+| [`CatBoostCountForecaster`](../src/probabilistic_modeling/models/catboost_count.py) | Stacked multi-horizon count GBT: `distribution="poisson" \| "nbinom"`, optional `hurdle=True` (Logloss zero stage + Poisson positive stage). Outputs the GLM column contract (`_mu`, `_alpha`, `_pi`, `_lambda`). | `scripts/run_m5_experiments.py` (`catboost_poisson`, `catboost_nbinom`, `catboost_hurdle`, `catboost_hurdle_poisson`). | Exact discrete PMFs from a tree model, reusing the GLM DDLT / quantile / PIT Numba kernels unchanged. |
+| [`fit_nb2_alpha`, `fit_ztnb2_alpha`](../src/probabilistic_modeling/models/catboost_count.py) | Weighted 1-D MLE of NB2 / zero-truncated NB2 dispersion with means held fixed. | Dispersion table per demand regime × horizon bucket, fitted on the validation window. | In-sample boosted residuals are too small; validation-window α gives honest interval widths. |
+| [`zt_lambda_from_conditional_mean`](../src/probabilistic_modeling/models/catboost_count.py) | Vectorized bisection solving λ / (1 − p₀(λ, α)) = E[Y \| Y > 0]. | Hurdle predictions and ZTNB α estimation. | Converts the positive-stage conditional mean into the untruncated rate the hurdle kernels expect. |
+| [`CatBoostCountModel`](../src/probabilistic_modeling/models/catboost_count.py) | Container for stage models, `alpha_table`, degenerate-stage constants and the `HorizonStackSpec`, with `.cbm` + JSON persistence. | `CatBoostCountForecaster.model`. | Reproducible save / `load_forecaster` round-trip. |
+
+---
+
+### 4.6.2 [`models/router.py`](../src/probabilistic_modeling/models/router.py)
+
+| Symbol | What It Does | Where It Is Used | Why It Is Needed |
+| :--- | :--- | :--- | :--- |
+| [`RegimeRouterForecaster`](../src/probabilistic_modeling/models/router.py) | Fits a primary forecaster on non-intermittent SBC regimes and an intermittent forecaster (e.g. hurdle GLM or empirical) on the rest; merges predictions in original row order and supports mixed-branch DDLT and persistence. | `router_*` models in `scripts/run_m5_experiments.py`. | Cuts primary-model training rows by 2–4× and lets each regime use the model family that suits it. |
+
+---
+
+### 4.6.3 [`models/legacy.py`](../src/probabilistic_modeling/models/legacy.py)
+
+| Symbol | What It Does | Where It Is Used | Why It Is Needed |
+| :--- | :--- | :--- | :--- |
+| [`LegacyPerHorizonCatBoostForecaster`](../src/probabilistic_modeling/models/legacy.py) (alias `LegacyCatBoostQuantileForecaster`) | The original CatBoost `MultiQuantile` forecaster with one model per `(group, horizon)`. | `legacy_catboost` in `scripts/run_m5_experiments.py`; `load_forecaster` for old `catboost_meta.json` bundles. | Reproducibility, ablations, and loading models saved before the global multi-horizon upgrade. |
 
 ---
 

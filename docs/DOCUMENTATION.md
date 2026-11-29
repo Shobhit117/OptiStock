@@ -26,7 +26,7 @@ Most forecasting projects stop at a point forecast. Inventory decisions, however
 ```mermaid
 flowchart LR
     A["Raw sales panel + calendar / price / promo tables"] --> B["DiscreteTimeSeries: leak-free feature engineering"]
-    B --> C["Forecaster: GLM or CatBoost multi-quantile"]
+    B --> C["Forecaster: GLM / hurdle GLM, global CatBoost multi-quantile, or CatBoost count model"]
     C --> D["Daily predictive distributions"]
     D --> E["DDLT: demand during lead time + review period"]
     E --> F["Target inventory: service-level quantile or budgeted newsvendor"]
@@ -50,17 +50,26 @@ Every stage has a clear input/output contract, so you can enter or leave the pip
 │   │   ├── quantile.py              # quantile grid -> distribution, CRPS, pinball loss
 │   │   └── probability_utils.py     # parametric fitting helpers (Poisson, NB, ...)
 │   ├── ddlt.py                      # Numba kernels + DDLTCalculator
-│   ├── time_series.py               # DiscreteTimeSeries + TimeSeriesFeatureSpec
+│   ├── time_series.py               # DiscreteTimeSeries + TimeSeriesFeatureSpec + SBC demand regimes
 │   ├── models/
-│   │   ├── forecasters.py           # ProbabilisticForecaster, GLMForecaster, CatBoostQuantileForecaster
-│   │   └── catboost_quantile.py     # CatBoost MultiQuantile training & persistence
+│   │   ├── forecasters.py           # ProbabilisticForecaster, GLMForecaster, CatBoostQuantileForecaster, load_forecaster
+│   │   ├── catboost_quantile.py     # horizon stacking (HorizonStackSpec) + CatBoost MultiQuantile helpers & persistence
+│   │   ├── catboost_count.py        # CatBoostCountForecaster (Poisson / NB2 / zero-hurdle count GBT)
+│   │   ├── router.py                # RegimeRouterForecaster (route SBC regimes to different models)
+│   │   ├── baseline.py              # EmpiricalQuantileForecaster (trailing / seasonal)
+│   │   └── legacy.py                # LegacyPerHorizonCatBoostForecaster (one CatBoost per horizon)
+│   ├── evaluation/
+│   │   ├── forecast_evaluation.py   # M5 sections, quantile WMAPE, forecast PIT, WSPL
+│   │   └── ddlt_calibration.py      # DDLT PIT / coverage / CRPS report
 │   ├── inventory/
 │   │   ├── newsvendor.py            # budget-constrained multi-product newsvendor
 │   │   └── simulation.py            # multi-period replenishment simulator + KPIs
 │   └── logging_utils.py
-├── scripts/                         # runnable end-to-end M5 example
+├── scripts/                         # runnable end-to-end M5 example + benchmarks
 │   ├── process_m5_dataset.py
-│   └── run_m5_pipeline.py
+│   ├── run_m5_pipeline.py
+│   ├── run_m5_experiments.py        # multi-section forecasting / calibration benchmark
+│   └── run_kings_vs_ddlt_experiment.py
 ├── tests/                           # pytest suite (+ benchmarks against a legacy implementation)
 ├── docs/
 │   ├── DOCUMENTATION.md             # this file
@@ -81,7 +90,7 @@ flowchart TD
     subgraph L3["Forecasting layer"]
         TS["time_series"]
         FC["models.forecasters"]
-        CB["models.catboost_quantile"]
+        CB["models.catboost_quantile / catboost_count / router"]
     end
     subgraph L2["Uncertainty propagation"]
         DDLT["ddlt (DDLTCalculator + Numba kernels)"]
@@ -105,7 +114,7 @@ flowchart TD
 |---|---|---|
 | Distribution algebra | Represent, combine and score discrete demand distributions | `DiscreteDistribution`, `ContinuousQuantileDistribution`, `quantiles_to_distribution` |
 | Uncertainty propagation | Turn per-day forecasts + stochastic lead time into lead-time demand | `DDLTCalculator`, `DiscreteDistribution.random_sum` |
-| Forecasting | Feature engineering, model training, prediction, persistence | `DiscreteTimeSeries`, `TimeSeriesFeatureSpec`, `GLMForecaster`, `CatBoostQuantileForecaster`, `load_forecaster` |
+| Forecasting | Feature engineering, model training, prediction, persistence | `DiscreteTimeSeries`, `TimeSeriesFeatureSpec`, `GLMForecaster`, `CatBoostQuantileForecaster`, `CatBoostCountForecaster`, `RegimeRouterForecaster`, `load_forecaster` |
 | Decision | Turn lead-time demand into stock targets and evaluate them over time | `solve_multi_product_newsvendor`, `resolve_target_inventory`, `InventorySimulator` |
 
 ### 2.3 Import conventions
@@ -139,7 +148,7 @@ Forecasts are made for `num_future_targets` horizons. The target for horizon *h*
 
 - `target_t_plus_<h>_mu` — predicted mean;
 - `target_t_plus_<h>_q<τ>` — predicted quantile at level τ (quantile models);
-- GLM parameters (mean and dispersion) for count models.
+- GLM / count-GBT parameters (`_mu`, `_alpha`, and for hurdle models `_pi`, `_lambda`).
 
 ### 3.3 Train / test / production modes
 
@@ -187,17 +196,34 @@ For each training group (e.g. store × category × overdispersion flag) and each
 
 - **Poisson GLM** when the historical variance does not exceed the mean;
 - **Negative-binomial GLM** when the series is overdispersed (dispersion α estimated separately).
+- **Zero-hurdle GLM** (`hurdle=True`): a logit for P(Y > 0) plus a zero-truncated Poisson / NB2 for the positive counts, partitioned by SBC demand regime (`velocity_tiers="demand_regime"`). Small subgroups are pooled automatically into their parent group (`min_tier_pos_rows`, `min_tier_series`), and slope-explosion guards fall back to ridge-regularized fits.
 
 Strengths: fast, interpretable coefficients, naturally produces discrete distributions. Weaknesses: limited non-linearity and interactions.
 
 ### 4.3 CatBoost multi-quantile regression (`CatBoostQuantileForecaster`)
 
-- One gradient-boosted model per horizon trained with the **`MultiQuantile` loss** — the sum of pinball losses over the full quantile grid — so all quantiles come from a single model.
-- Native categorical handling (item, department, category, weekday, event type).
-- Temporal validation split for early stopping; optional rolling training window.
+- **One global model across all horizons.** The *H* horizons are stacked into one long panel of `(origin row, horizon)` pairs, and a single CatBoost model is trained with the **`MultiQuantile` loss** (sum of pinball losses over the full quantile grid) on all of them per partition group.
+- **Target-day covariate alignment** (`HorizonStackSpec`): future-known feature families (`sell_price`, `is_event`, `snap`, `event_type`, `day_of_month` and their `_lag_minus_<h>` leads) collapse into a single column holding the value on day *t + h*; relative price deviations (`sell_price_rel_28`) and integer weekdays are shifted to the target day; `horizon` and `horizon_mod_7` are added as features.
+- **Staggered zero-target thinning** (`stacked_zero_subsample_frac`, default 0.25): all positive targets are kept, zero targets are strided with a horizon-dependent offset and reweighted so the total zero weight is unchanged.
+- Native categorical handling (item, department, category, weekday, event type), leak-free temporal validation split for early stopping, optional rolling training window.
 - Predicted quantile grids are post-processed into proper distributions (next section).
+- On the 100-SKU M5 benchmark this is ~3× faster to train than one model per horizon with equal or better accuracy; the original per-horizon model is kept as `LegacyPerHorizonCatBoostForecaster` (`models.legacy`).
 
-Strengths: captures non-linear effects and interactions, no distributional assumption. Weaknesses: heavier to train, requires quantile-to-distribution reconstruction.
+Strengths: captures non-linear effects and interactions, no distributional assumption. Weaknesses: heavier to train than GLMs, requires quantile-to-distribution reconstruction.
+
+#### 4.3.1 Parametric count GBTs (`CatBoostCountForecaster`)
+
+Uses the same stacked multi-horizon panel but outputs an exact count distribution instead of a quantile grid:
+
+- `distribution="poisson"`: CatBoost `Poisson` loss for the mean μ(x, h).
+- `distribution="nbinom"`: the same mean model plus an NB2 dispersion α fitted by 1-D maximum likelihood **on the held-out validation window** (in-sample residuals of a boosted model are too small) per demand regime × horizon bucket.
+- `hurdle=True`: a `Logloss` model for π = P(Y > 0) and a `Poisson` model for E[Y | Y > 0] on positive rows; the untruncated rate λ of the zero-truncated part is solved from λ / (1 − p₀(λ, α)) = E[Y | Y > 0].
+
+Predictions use the GLM column contract (`_mu`, `_alpha`, `_pi`, `_lambda`), so DDLT, quantiles and PIT reuse the exact GLM Numba kernels. On the 100-SKU benchmark the hurdle-NB variant is the best count GBT (WSPL 0.512 vs 0.509 for the multi-quantile model) with well-calibrated DDLT; plain Poisson is too narrow and not recommended.
+
+#### 4.3.2 Demand regimes and routing
+
+`classify_demand_regimes` labels each series with its Syntetos–Boylan–Croston regime (smooth, erratic, intermittent, lumpy) from the training window (ADI ≥ 1.32 → intermittent side, CV² ≥ 0.49 → erratic side). Regimes are attached to `series_metadata`, used for regime-stratified WMAPE / PIT / WSPL, as GLM partitions, and by `RegimeRouterForecaster`, which fits a primary model on non-intermittent series and routes intermittent series to a cheaper model (e.g. hurdle GLM or empirical quantiles).
 
 ### 4.4 From quantiles to a discrete distribution
 
