@@ -4,6 +4,7 @@ import pytest
 
 from probabilistic_modeling import (
     DiscreteDistribution,
+    InventorySimulator,
     compute_forecast_kings_target_inventory,
     compute_kings_target_inventory,
     resolve_target_inventory,
@@ -223,4 +224,174 @@ def test_forecast_kings_matches_pure_kings_when_forecast_equals_trailing_mean():
             history=history_df,
             ts_id_cols=["store_id", "item_id"],
             window=56,
+        )
+
+
+def test_warmup_days_eliminates_initial_burn_in_and_excludes_warmup_from_kpis():
+    # Deterministic L = 7 days, constant demand = 5/day across 24 days (14 warm-up + 10 eval).
+    # Starting from zero initial inventory:
+    # - Without warm-up over 10 days, days 1..7 stock out completely regardless of target S.
+    # - With warmup_days=14, S = 50 populates the 7-day pipeline during days 1..14 and achieves
+    #   100% fill rate over scored days 15..24, while warm-up days are excluded from all KPIs.
+    rows = []
+    for item_id, cat_id in [("SKU_1", "FOODS"), ("SKU_2", "HOBBIES")]:
+        for day in range(1, 25):
+            rows.append(
+                {
+                    "store_id": "CA_1",
+                    "cat_id": cat_id,
+                    "item_id": item_id,
+                    "day": day,
+                    "target_t_plus_0": 5,
+                    "sell_price": 10.0,
+                    "purchase_cost": 4.0,
+                    "shortage_penalty": 2.0,
+                }
+            )
+    panel_df = pd.DataFrame(rows)
+
+    high_df = panel_df.assign(target_inventory=50)
+    low_df = panel_df.assign(target_inventory=10)
+
+    # Cold start without warm-up on just the 10 evaluation days:
+    eval_only_high = high_df[high_df["day"] >= 15].copy()
+    cold_res = simulate_inventory(
+        eval_only_high,
+        lead_time=7,
+        cycle_time=1,
+        policy="precomputed",
+        initial_inventory="zero",
+        warmup_days=0,
+    )
+    assert float(cold_res.summary_df["fill_rate"].iloc[0]) < 0.35
+
+    # Warm-started with 14-day burn-in:
+    warm_high = simulate_inventory(
+        high_df,
+        lead_time=7,
+        cycle_time=1,
+        policy="precomputed",
+        initial_inventory="zero",
+        warmup_days=14,
+        group_cols=["cat_id"],
+        n_mc_simulations=4,
+    )
+    warm_low = simulate_inventory(
+        low_df,
+        lead_time=7,
+        cycle_time=1,
+        policy="precomputed",
+        initial_inventory="zero",
+        warmup_days=14,
+        group_cols=["cat_id"],
+    )
+
+    assert warm_high.warmup_trajectory_df is not None
+    assert len(warm_high.warmup_trajectory_df) == 2 * 14
+    assert warm_high.warmup_trajectory_df["day"].max() == 14
+    assert len(warm_high.trajectory_df) == 2 * 10
+    assert warm_high.trajectory_df["day"].min() == 15
+    assert int(warm_high.summary_df["n_days"].iloc[0]) == 10
+    assert int(warm_high.summary_df["n_item_days"].iloc[0]) == 20
+    assert int(warm_high.summary_df["total_demand"].iloc[0]) == 2 * 10 * 5
+    assert float(warm_high.summary_df["fill_rate"].iloc[0]) == 1.0
+    assert int(warm_high.summary_df["total_lost_sales"].iloc[0]) == 0
+    assert np.all(warm_high.item_summary_df["n_days"].to_numpy() == 10)
+    assert np.all(warm_high.group_summary_df["n_days"].to_numpy() == 10)
+    assert int(warm_high.summarize()["n_days"].iloc[0]) == 10
+    assert warm_high.mc_summary_df is not None
+    mc_fr = float(warm_high.mc_summary_df.loc[warm_high.mc_summary_df["metric"] == "fill_rate", "mean"].iloc[0])
+    assert mc_fr == pytest.approx(1.0)
+    assert float(warm_low.summary_df["fill_rate"].iloc[0]) < float(warm_high.summary_df["fill_rate"].iloc[0])
+
+    with pytest.raises(ValueError, match="warmup_days"):
+        simulate_inventory(high_df, lead_time=7, policy="precomputed", warmup_days=-1)
+    with pytest.raises(ValueError, match="strictly less"):
+        simulate_inventory(high_df, lead_time=7, policy="precomputed", warmup_days=24)
+
+
+def test_shared_lead_times_identical_across_policies_and_shuffled_categorical_order():
+    rng = np.random.default_rng(2026)
+    rows = []
+    for item_id, cat_id, rate in [("ITEM_C", "HOBBIES", 1.2), ("ITEM_A", "FOODS", 3.5), ("ITEM_B", "FOODS", 0.6)]:
+        demands = rng.poisson(rate, size=80)
+        for day, dem in enumerate(demands, start=1):
+            rows.append(
+                {
+                    "store_id": "WI_1",
+                    "cat_id": cat_id,
+                    "item_id": item_id,
+                    "day": day,
+                    "demand": int(dem),
+                }
+            )
+    history_df = pd.DataFrame(rows)
+    sim_df = history_df[history_df["day"] > 60].rename(columns={"demand": "target_t_plus_0"}).copy()
+
+    lt_map = {
+        ("WI_1", "FOODS"): DiscreteDistribution(np.array([0.30, 0.40, 0.05, 0.0, 0.0, 0.0, 0.0, 0.05, 0.12, 0.08]), 1, 1),
+        ("WI_1", "HOBBIES"): DiscreteDistribution(np.array([0.40, 0.25, 0.15, 0.10, 0.05, 0.03, 0.02]), 1, 1),
+    }
+
+    lt_sampler = InventorySimulator(
+        lead_time=lt_map,
+        lead_time_keys=["store_id", "cat_id"],
+        lead_time_mode="sample",
+        random_seed=77,
+    )
+    shared_lt = lt_sampler.sample_lead_times(sim_df, n_days=20, item_id_cols=["store_id", "item_id"])
+    assert shared_lt.shape == (3, 20)
+
+    # Policy 1: King's formula on original order
+    res_kings = simulate_inventory(
+        sim_df,
+        lead_time=lt_map,
+        lead_time_keys=["store_id", "cat_id"],
+        policy="kings",
+        service_level=0.95,
+        history=history_df,
+        kings_window=56,
+        warmup_days=6,
+        lead_times=shared_lt,
+    )
+
+    # Policy 2: DDLT quantile policy on shuffled DataFrame with reversed Categorical item_id dtype
+    shuffled_df = sim_df.sample(frac=1.0, random_state=9).reset_index(drop=True)
+    shuffled_df["item_id"] = pd.Categorical(
+        shuffled_df["item_id"],
+        categories=["ITEM_C", "ITEM_B", "ITEM_A"],
+        ordered=True,
+    )
+    shuffled_df["demand_distribution"] = [
+        DiscreteDistribution.from_parametric("poisson", (4.0, 0)) for _ in range(len(shuffled_df))
+    ]
+    res_ddlt = simulate_inventory(
+        shuffled_df,
+        lead_time=lt_map,
+        lead_time_keys=["store_id", "cat_id"],
+        policy="quantile",
+        service_level=0.95,
+        warmup_days=6,
+        lead_times=shared_lt,
+    )
+
+    pd.testing.assert_frame_equal(
+        res_kings.trajectory_df[["store_id", "item_id", "day", "lead_time_drawn"]].reset_index(drop=True),
+        res_ddlt.trajectory_df[["store_id", "item_id", "day", "lead_time_drawn"]].reset_index(drop=True),
+        check_categorical=False,
+    )
+    pd.testing.assert_frame_equal(
+        res_kings.warmup_trajectory_df[["store_id", "item_id", "day", "lead_time_drawn"]].reset_index(drop=True),
+        res_ddlt.warmup_trajectory_df[["store_id", "item_id", "day", "lead_time_drawn"]].reset_index(drop=True),
+        check_categorical=False,
+    )
+
+    with pytest.raises(ValueError, match="lead_times"):
+        simulate_inventory(
+            sim_df,
+            lead_time=lt_map,
+            lead_time_keys=["store_id", "cat_id"],
+            policy="kings",
+            history=history_df,
+            lead_times=shared_lt[:, :5],
         )

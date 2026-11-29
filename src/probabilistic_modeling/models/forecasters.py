@@ -2407,8 +2407,10 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         train_pos = period_pos[mask]
 
         groups = list(train_df.groupby(partition_cols, observed=True)) if partition_cols else [((), train_df)]
+        task_type_label = str((self.catboost_params or {}).get("task_type", "CPU")).upper()
         logger.info(
-            "Starting Global Multi-Horizon CatBoost training (%d quantiles, %d group(s), %d stacked horizon(s), %d stacked num features, %d stacked cat features, zero_subsample=%.2f)...",
+            "Starting Global Multi-Horizon CatBoost training (task_type=%s, %d quantiles, %d group(s), %d stacked horizon(s), %d stacked num features, %d stacked cat features, zero_subsample=%.2f)...",
+            task_type_label,
             len(self.quantiles),
             len(groups),
             len(ts.target_cols),

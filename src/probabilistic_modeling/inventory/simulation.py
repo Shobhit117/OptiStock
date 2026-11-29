@@ -258,6 +258,7 @@ def _simulate_inventory_mc_numba(
     u_cube: np.ndarray,
     cycle_time: int = 1,
     allow_backlog: bool = False,
+    warmup_days: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Parallel Monte Carlo kernel simulating `n_sims` independent stochastic lead-time
@@ -268,7 +269,7 @@ def _simulate_inventory_mc_numba(
     Executes the exact same daily order-up-to replenishment logic as
     `_simulate_inventory_trajectory_numba` across `prange(n_sims)`, drawing lead times
     on the fly from `u_cube[sim, i, t]` via `_pmf_quantile_scalar_numba`, and accumulates
-    only per-`(sim, item)` summary totals:
+    only per-`(sim, item)` summary totals over the post-warm-up window `t >= warmup_days`:
     `(tot_sold, tot_lost, tot_ordered, sum_closing_inv, stockout_days)`.
 
     Why it is needed
@@ -327,7 +328,8 @@ def _simulate_inventory_mc_numba(
                         q = 0
                 else:
                     q = 0
-                o_acc += q
+                if t >= warmup_days:
+                    o_acc += q
 
                 if q > 0:
                     lt = _pmf_quantile_scalar_numba(pmf, mn, bs, float(u_cube[sim, i, t]))
@@ -353,11 +355,12 @@ def _simulate_inventory_mc_numba(
                     if allow_backlog:
                         backlog = unfulfilled
 
-                s_acc += s
-                l_acc += unfulfilled
-                c_acc += on_hand
-                if unfulfilled > 0:
-                    so_acc += 1
+                if t >= warmup_days:
+                    s_acc += s
+                    l_acc += unfulfilled
+                    c_acc += on_hand
+                    if unfulfilled > 0:
+                        so_acc += 1
 
             tot_sold[sim, i] = s_acc
             tot_lost[sim, i] = l_acc
@@ -1184,19 +1187,22 @@ class InventorySimulationResult:
     Attributes
     ----------
     trajectory_df : pd.DataFrame
-        Item-by-day simulation log with columns `opening_inv`, `arrivals`,
+        Item-by-day simulation log over the scored evaluation window (excluding any
+        `warmup_days` prefix) with columns `opening_inv`, `arrivals`,
         `on_hand_before_demand`, `in_transit_before_order`, `inventory_position`,
         `target_inventory`, `order_placed`, `lead_time_drawn`, `demand`, `sold`,
         `lost_sales`, `closing_inv`, `in_transit_end` (and financial columns when
         prices/costs are provided).
     summary_df : pd.DataFrame
-        Single-row overall KPI summary across all simulated items and days.
+        Single-row overall KPI summary across all simulated items and scored evaluation days.
     item_summary_df : pd.DataFrame
-        Per-item KPI breakdown grouped by `item_id_cols`.
+        Per-item KPI breakdown grouped by `item_id_cols` over the scored evaluation days.
     group_summary_df : pd.DataFrame | None
         Optional KPI breakdown grouped by user-specified `group_cols` (e.g., `store_id` or `cat_id`).
     mc_summary_df : pd.DataFrame | None
         Optional Monte Carlo summary table (`mean`, `std`, `p05`, `p95`) when `n_mc_simulations > 1`.
+    warmup_trajectory_df : pd.DataFrame | None
+        Optional item-by-day simulation log for the excluded burn-in window when `warmup_days > 0`.
     """
     trajectory_df: pd.DataFrame
     summary_df: pd.DataFrame
@@ -1205,6 +1211,7 @@ class InventorySimulationResult:
     mc_summary_df: pd.DataFrame | None = None
     item_id_cols: list[str] | None = None
     period_col: str = "day"
+    warmup_trajectory_df: pd.DataFrame | None = None
 
     def summarize(self, group_cols: list[str] | None = None) -> pd.DataFrame:
         """Computes simulation KPIs grouped by any subset of columns on `trajectory_df`."""
@@ -1234,10 +1241,17 @@ class InventorySimulator:
         - `"mean"`: deterministic rounded expected value `round(E[L])`.
         - `"median"`: deterministic median `L.quantile(0.5)`.
     initial_inventory : str | int | np.ndarray, default "target_day_0"
-        Initial on-hand stock at the start of the first test day:
+        Initial on-hand stock at the start of the first simulated day (day 0 of warm-up
+        when `warmup_days > 0`):
         - `"target_day_0"`: starts at day 0's `target_inventory` (steady-state backtest).
         - `"zero"` or `int` (e.g. `0`): starts every item at that fixed integer quantity.
         - 1D `np.ndarray`: custom initial inventory per item.
+    warmup_days : int, default 0
+        Number of leading simulated days used purely to populate the in-transit pipeline
+        and steady-state on-hand inventory before scoring KPIs. Warm-up days are simulated
+        with full replenishment physics and excluded from `trajectory_df`, `summary_df`,
+        `item_summary_df`, `group_summary_df`, and `mc_summary_df` (saved separately on
+        `warmup_trajectory_df`).
     allow_backlog : bool, default False
         If `False`, unfulfilled demand is lost (standard retail lost-sales assumption).
         If `True`, unfulfilled demand is backordered and fulfilled from future arrivals.
@@ -1258,6 +1272,7 @@ class InventorySimulator:
         cycle_time: int = 1,
         lead_time_mode: str = "sample",
         initial_inventory: str | int | float | np.ndarray = "target_day_0",
+        warmup_days: int = 0,
         allow_backlog: bool = False,
         holding_cost_per_unit: float = 0.0,
         holding_cost_rate: float = 0.0,
@@ -1277,11 +1292,14 @@ class InventorySimulator:
             raise ValueError("'cycle_time' must be >= 1.")
         if lead_time_mode not in ("sample", "mean", "median"):
             raise ValueError("'lead_time_mode' must be 'sample', 'mean', or 'median'.")
+        if int(warmup_days) < 0:
+            raise ValueError("'warmup_days' must be >= 0.")
         self.lead_time = lead_time
         self.lead_time_keys = list(lead_time_keys) if lead_time_keys else []
         self.cycle_time = int(cycle_time)
         self.lead_time_mode = lead_time_mode
         self.initial_inventory = initial_inventory
+        self.warmup_days = int(warmup_days)
         self.allow_backlog = bool(allow_backlog)
         self.holding_cost_per_unit = float(holding_cost_per_unit)
         self.holding_cost_rate = float(holding_cost_rate)
@@ -1356,6 +1374,63 @@ class InventorySimulator:
             item_lt_idx,
         )
 
+    def _generate_lead_times_matrix(
+        self,
+        pmfs: NumbaList,
+        mins: np.ndarray,
+        bin_sizes: np.ndarray,
+        item_lt_idx: np.ndarray,
+        n_days: int,
+        rng: np.random.Generator,
+    ) -> np.ndarray:
+        """Generates a ``(n_items, n_days)`` integer lead-time matrix according to ``lead_time_mode``."""
+        n_items = len(item_lt_idx)
+        if self.lead_time_mode == "sample":
+            u_mat = rng.random((n_items, n_days), dtype=np.float64)
+            return _sample_lead_times_numba(pmfs, mins, bin_sizes, item_lt_idx, u_mat)
+        if self.lead_time_mode == "median":
+            u_mat = np.full((n_items, n_days), 0.5, dtype=np.float64)
+            return _sample_lead_times_numba(pmfs, mins, bin_sizes, item_lt_idx, u_mat)
+        lt_means = np.empty(len(pmfs), dtype=np.int64)
+        for k in range(len(pmfs)):
+            p = pmfs[k]
+            sup = mins[k] + bin_sizes[k] * np.arange(len(p))
+            lt_means[k] = int(np.round(np.dot(sup, p)))
+        return np.repeat(lt_means[item_lt_idx][:, None], n_days, axis=1)
+
+    def sample_lead_times(
+        self,
+        items_or_panel_df: pd.DataFrame,
+        n_days: int,
+        item_id_cols: list[str] | None = None,
+    ) -> np.ndarray:
+        """
+        Pre-samples a canonical ``(n_items, n_days)`` integer lead-time matrix sorted by
+        ``item_id_cols`` so multiple policies can be simulated under identical item-by-day
+        lead-time realizations via ``lead_times=...``.
+        """
+        if int(n_days) < 1:
+            raise ValueError("'n_days' must be >= 1.")
+        id_cols = item_id_cols or self.default_item_id_cols
+        if id_cols is None:
+            id_cols = [c for c in ("store_id", "item_id") if c in items_or_panel_df.columns]
+            if not id_cols and "id" in items_or_panel_df.columns:
+                id_cols = ["id"]
+            if not id_cols:
+                raise ValueError("Could not infer 'item_id_cols'; please specify explicitly.")
+        meta_cols = list(id_cols)
+        for k_col in self.lead_time_keys:
+            if k_col not in meta_cols and k_col in items_or_panel_df.columns:
+                meta_cols.append(k_col)
+        items_df = items_or_panel_df[meta_cols].drop_duplicates(subset=id_cols).copy()
+        for c in id_cols:
+            if isinstance(items_df[c].dtype, pd.CategoricalDtype):
+                items_df[c] = items_df[c].astype(items_df[c].cat.categories.dtype)
+        items_df.sort_values(by=list(id_cols), inplace=True, ignore_index=True)
+        pmfs, mins, bin_sizes, item_lt_idx = self._prepare_lead_time_Lookup(items_df)
+        rng = np.random.default_rng(self.random_seed)
+        return self._generate_lead_times_matrix(pmfs, mins, bin_sizes, item_lt_idx, int(n_days), rng)
+
     def run(
         self,
         predictions_df: pd.DataFrame,
@@ -1377,6 +1452,8 @@ class InventorySimulator:
         forecast_cols: list[str] | tuple[str, ...] | None = None,
         forecast_prefix: str = "target_t_plus_",
         forecast_suffix: str = "_mu",
+        warmup_days: int | None = None,
+        lead_times: np.ndarray | None = None,
     ) -> InventorySimulationResult:
         """
         Runs the multi-period inventory simulation over `predictions_df`.
@@ -1389,12 +1466,12 @@ class InventorySimulator:
            a balanced `n_items x n_days` grid if any item-day pairs are missing) and reshapes
            `demand_mat` and `target_mat` into contiguous `(n_items, n_days)` `int64` matrices.
         3. Initializes `init_oh` (`"target_day_0"`, `"zero"`, scalar `int`, or custom 1D array).
-        4. Generates the `(n_items, n_days)` matrix of lead times according to `lead_time_mode`
-           (`"sample"`, `"median"`, or `"mean"`).
-        5. Executes `_simulate_inventory_trajectory_numba` and attaches all 10 trajectory
-           state columns to `df` (plus daily financial P&L columns when price/cost exist).
-        6. Computes `summary_df`, `item_summary_df`, `group_summary_df`, and optional
-           Monte Carlo `mc_summary_df` (via `_simulate_inventory_mc_numba`).
+        4. Uses explicit `lead_times` if supplied, or generates the `(n_items, n_days)` matrix
+           of lead times according to `lead_time_mode` (`"sample"`, `"median"`, or `"mean"`).
+        5. Executes `_simulate_inventory_trajectory_numba` across all `n_days` (warm-up +
+           evaluation) and attaches all trajectory state and financial columns.
+        6. Slices off any leading `warmup_days` burn-in periods before computing `summary_df`,
+           `item_summary_df`, `group_summary_df`, and optional `mc_summary_df`.
         """
         t0 = time.perf_counter()
         item_id_cols = item_id_cols or ts_id_cols or self.default_item_id_cols
@@ -1405,6 +1482,9 @@ class InventorySimulator:
         service_level = self.default_service_level if service_level is None else service_level
         budget = self.default_budget if budget is None else budget
         group_cols = group_cols or self.default_group_cols
+        w_days = self.warmup_days if warmup_days is None else int(warmup_days)
+        if w_days < 0:
+            raise ValueError("'warmup_days' must be >= 0.")
         if item_id_cols is None:
             item_id_cols = [c for c in ("store_id", "item_id") if c in predictions_df.columns]
             if not item_id_cols and "id" in predictions_df.columns:
@@ -1447,14 +1527,19 @@ class InventorySimulator:
             else:
                 raise ValueError(f"Demand column '{demand_col}' not found in DataFrame.")
 
-        # Sort panel in deterministic (item_id_cols, period_col) order:
+        # Sort panel in deterministic canonical (item_id_cols, period_col) order:
         df = df.copy()
-        if isinstance(df[period_col].dtype, pd.CategoricalDtype):
-            df[period_col] = df[period_col].astype(df[period_col].cat.categories.dtype)
+        for c in [*item_id_cols, period_col]:
+            if isinstance(df[c].dtype, pd.CategoricalDtype):
+                df[c] = df[c].astype(df[c].cat.categories.dtype)
         df.sort_values(by=item_id_cols + [period_col], inplace=True, ignore_index=True)
 
         periods = sorted(df[period_col].unique())
         n_days = len(periods)
+        if n_days > 0 and w_days >= n_days:
+            raise ValueError(
+                f"'warmup_days' ({w_days}) must be strictly less than total simulated periods ({n_days})."
+            )
         item_meta_cols = list(item_id_cols)
         if self.lead_time_keys is not None:
             for k_col in self.lead_time_keys:
@@ -1500,27 +1585,28 @@ class InventorySimulator:
         pmfs, mins, bin_sizes, item_lt_idx = self._prepare_lead_time_Lookup(items_df)
         rng = np.random.default_rng(self.random_seed)
 
-        if self.lead_time_mode == "sample":
-            u_mat = rng.random((n_items, n_days), dtype=np.float64)
-            lead_times_mat = _sample_lead_times_numba(pmfs, mins, bin_sizes, item_lt_idx, u_mat)
-        elif self.lead_time_mode == "median":
-            u_mat = np.full((n_items, n_days), 0.5, dtype=np.float64)
-            lead_times_mat = _sample_lead_times_numba(pmfs, mins, bin_sizes, item_lt_idx, u_mat)
+        if lead_times is not None:
+            lead_times_mat = np.ascontiguousarray(lead_times, dtype=np.int64)
+            if lead_times_mat.shape != (n_items, n_days):
+                raise ValueError(
+                    f"Expected 'lead_times' of shape ({n_items}, {n_days}), got {lead_times_mat.shape}."
+                )
+            # Advance rng identically if n_mc_simulations > 1 is also requested:
+            if n_mc_simulations > 1 and self.lead_time_mode == "sample":
+                _ = rng.random((n_items, n_days), dtype=np.float64)
         else:
-            # Deterministic expected lead time per distribution:
-            lt_means = np.empty(len(pmfs), dtype=np.int64)
-            for k in range(len(pmfs)):
-                p = pmfs[k]
-                sup = mins[k] + bin_sizes[k] * np.arange(len(p))
-                lt_means[k] = int(np.round(np.dot(sup, p)))
-            lead_times_mat = np.repeat(lt_means[item_lt_idx][:, None], n_days, axis=1)
+            lead_times_mat = self._generate_lead_times_matrix(
+                pmfs, mins, bin_sizes, item_lt_idx, n_days, rng
+            )
 
         logger.info(
-            "Running Numba inventory simulation for %d items across %d days (cycle_time=%d, mode=%s, init=%s)...",
+            "Running Numba inventory simulation for %d items across %d days (warmup=%d, eval=%d, cycle_time=%d, mode=%s, init=%s)...",
             n_items,
             n_days,
+            w_days,
+            n_days - w_days,
             self.cycle_time,
-            self.lead_time_mode,
+            "shared_array" if lead_times is not None else self.lead_time_mode,
             self.initial_inventory if not isinstance(self.initial_inventory, np.ndarray) else "custom_array",
         )
 
@@ -1584,26 +1670,55 @@ class InventorySimulator:
                 df["revenue"] - df["purchase_spend"] - df["holding_cost"] - df["shortage_cost"], 4
             )
 
+        if w_days > 0 and n_days > 0:
+            eval_start_period = periods[w_days]
+            is_warmup_row = (df[period_col] < eval_start_period).to_numpy()
+            warmup_df: pd.DataFrame | None = df.loc[is_warmup_row].reset_index(drop=True)
+            eval_df = df.loc[~is_warmup_row].reset_index(drop=True)
+            d_eval = demand_mat[:, w_days:]
+            s_eval = sold[:, w_days:]
+            l_eval = lost_sales[:, w_days:]
+            o_eval = order_placed[:, w_days:]
+            a_eval = arrivals_out[:, w_days:]
+            t_eval = target_mat[:, w_days:]
+            c_eval = closing_inv[:, w_days:]
+            oh_eval = on_hand_before_demand[:, w_days:]
+            it_eval = in_transit_end[:, w_days:]
+            n_eval_days = n_days - w_days
+        else:
+            warmup_df = None
+            eval_df = df
+            d_eval = demand_mat
+            s_eval = sold
+            l_eval = lost_sales
+            o_eval = order_placed
+            a_eval = arrivals_out
+            t_eval = target_mat
+            c_eval = closing_inv
+            oh_eval = on_hand_before_demand
+            it_eval = in_transit_end
+            n_eval_days = n_days
+
         summary_df = compute_simulation_kpis(
-            df, group_cols=None, item_id_cols=item_id_cols, period_col=period_col
+            eval_df, group_cols=None, item_id_cols=item_id_cols, period_col=period_col
         )
-        # Fast vectorized per-item KPI summary directly from the (n_items, n_days) trajectory matrices:
+        # Fast vectorized per-item KPI summary directly from the (n_items, n_eval_days) trajectory matrices:
         has_econ = all(
-            c in df.columns
+            c in eval_df.columns
             for c in ("revenue", "purchase_spend", "holding_cost", "shortage_cost", "net_profit")
         )
-        tot_d_item = demand_mat.sum(axis=1)
-        tot_s_item = sold.sum(axis=1)
-        tot_l_item = lost_sales.sum(axis=1)
-        tot_o_item = order_placed.sum(axis=1)
-        tot_a_item = arrivals_out.sum(axis=1)
+        tot_d_item = d_eval.sum(axis=1)
+        tot_s_item = s_eval.sum(axis=1)
+        tot_l_item = l_eval.sum(axis=1)
+        tot_o_item = o_eval.sum(axis=1)
+        tot_a_item = a_eval.sum(axis=1)
         fr_item = np.where(tot_d_item > 0, tot_s_item / np.maximum(tot_d_item, 1), 1.0)
-        so_item = (lost_sales > 0).mean(axis=1) if n_days > 0 else np.zeros(n_items, dtype=np.float64)
+        so_item = (l_eval > 0).mean(axis=1) if n_eval_days > 0 else np.zeros(n_items, dtype=np.float64)
         csl_item = 1.0 - so_item
-        avg_t_item = target_mat.mean(axis=1) if n_days > 0 else np.zeros(n_items, dtype=np.float64)
-        avg_c_item = closing_inv.mean(axis=1) if n_days > 0 else np.zeros(n_items, dtype=np.float64)
-        avg_oh_item = on_hand_before_demand.mean(axis=1) if n_days > 0 else np.zeros(n_items, dtype=np.float64)
-        avg_it_item = in_transit_end.mean(axis=1) if n_days > 0 else np.zeros(n_items, dtype=np.float64)
+        avg_t_item = t_eval.mean(axis=1) if n_eval_days > 0 else np.zeros(n_items, dtype=np.float64)
+        avg_c_item = c_eval.mean(axis=1) if n_eval_days > 0 else np.zeros(n_items, dtype=np.float64)
+        avg_oh_item = oh_eval.mean(axis=1) if n_eval_days > 0 else np.zeros(n_items, dtype=np.float64)
+        avg_it_item = it_eval.mean(axis=1) if n_eval_days > 0 else np.zeros(n_items, dtype=np.float64)
         turn_item = np.where(avg_c_item > 0.0, tot_s_item / np.where(avg_c_item > 0.0, avg_c_item, 1.0), np.nan)
 
         summary_cols_keep = list(
@@ -1620,8 +1735,8 @@ class InventorySimulator:
         )
         item_summary_df = items_df[summary_cols_keep].copy()
         item_summary_df["n_items"] = 1
-        item_summary_df["n_days"] = int(n_days)
-        item_summary_df["n_item_days"] = int(n_days)
+        item_summary_df["n_days"] = int(n_eval_days)
+        item_summary_df["n_item_days"] = int(n_eval_days)
         item_summary_df["total_demand"] = tot_d_item.astype(np.int64)
         item_summary_df["total_sold"] = tot_s_item.astype(np.int64)
         item_summary_df["total_lost_sales"] = tot_l_item.astype(np.int64)
@@ -1636,11 +1751,11 @@ class InventorySimulator:
         item_summary_df["avg_in_transit"] = np.round(avg_it_item, 2)
         item_summary_df["inventory_turnover"] = np.round(turn_item, 4)
         if has_econ:
-            rev_item = df["revenue"].to_numpy(dtype=np.float64).reshape(n_items, n_days).sum(axis=1)
-            pur_item = df["purchase_spend"].to_numpy(dtype=np.float64).reshape(n_items, n_days).sum(axis=1)
-            hld_item = df["holding_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_days).sum(axis=1)
-            sht_item = df["shortage_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_days).sum(axis=1)
-            prf_item = df["net_profit"].to_numpy(dtype=np.float64).reshape(n_items, n_days).sum(axis=1)
+            rev_item = eval_df["revenue"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+            pur_item = eval_df["purchase_spend"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+            hld_item = eval_df["holding_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+            sht_item = eval_df["shortage_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+            prf_item = eval_df["net_profit"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
             item_summary_df["total_revenue"] = np.round(rev_item, 2)
             item_summary_df["total_purchase_cost"] = np.round(pur_item, 2)
             item_summary_df["total_holding_cost"] = np.round(hld_item, 2)
@@ -1650,7 +1765,7 @@ class InventorySimulator:
                 np.where(rev_item > 0.0, 100.0 * prf_item / np.where(rev_item > 0.0, rev_item, 1.0), np.nan), 2
             )
         group_summary_df = (
-            compute_simulation_kpis(df, group_cols=group_cols, item_id_cols=item_id_cols, period_col=period_col)
+            compute_simulation_kpis(eval_df, group_cols=group_cols, item_id_cols=item_id_cols, period_col=period_col)
             if group_cols
             else None
         )
@@ -1669,11 +1784,12 @@ class InventorySimulator:
                 u_cube,
                 cycle_time=self.cycle_time,
                 allow_backlog=self.allow_backlog,
+                warmup_days=w_days,
             )
-            total_dem_all = float(demand_mat.sum())
+            total_dem_all = float(d_eval.sum())
             sim_fill_rates = tot_s.sum(axis=1) / max(1.0, total_dem_all)
-            sim_stockout_freq = so_days.sum(axis=1) / float(n_items * n_days)
-            sim_avg_inv = sum_c.sum(axis=1) / float(n_items * n_days)
+            sim_stockout_freq = so_days.sum(axis=1) / float(max(1, n_items * n_eval_days))
+            sim_avg_inv = sum_c.sum(axis=1) / float(max(1, n_items * n_eval_days))
             sim_tot_ordered = tot_o.sum(axis=1)
             mc_summary_df = pd.DataFrame({
                 "metric": ["fill_rate", "cycle_service_level", "stockout_frequency", "avg_closing_inv", "total_ordered"],
@@ -1715,13 +1831,14 @@ class InventorySimulator:
             float(summary_df["avg_closing_inv"].iloc[0]),
         )
         return InventorySimulationResult(
-            trajectory_df=df,
+            trajectory_df=eval_df,
             summary_df=summary_df,
             item_summary_df=item_summary_df,
             group_summary_df=group_summary_df,
             mc_summary_df=mc_summary_df,
             item_id_cols=item_id_cols,
             period_col=period_col,
+            warmup_trajectory_df=warmup_df,
         )
 
 
@@ -1734,6 +1851,8 @@ def simulate_inventory(
     service_level: float = 0.95,
     budget: float | None = None,
     initial_inventory: str | int | float | np.ndarray = "target_day_0",
+    warmup_days: int = 0,
+    lead_times: np.ndarray | None = None,
     lead_time_mode: str = "sample",
     allow_backlog: bool = False,
     holding_cost_per_unit: float = 0.0,
@@ -1770,6 +1889,7 @@ def simulate_inventory(
         cycle_time=cycle_time,
         lead_time_mode=lead_time_mode,
         initial_inventory=initial_inventory,
+        warmup_days=warmup_days,
         allow_backlog=allow_backlog,
         holding_cost_per_unit=holding_cost_per_unit,
         holding_cost_rate=holding_cost_rate,
@@ -1795,4 +1915,6 @@ def simulate_inventory(
         forecast_cols=forecast_cols,
         forecast_prefix=forecast_prefix,
         forecast_suffix=forecast_suffix,
+        warmup_days=warmup_days,
+        lead_times=lead_times,
     )

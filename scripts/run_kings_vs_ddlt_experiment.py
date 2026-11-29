@@ -69,6 +69,7 @@ from probabilistic_modeling import (
     DEFAULT_QUANTILES,
     EmpiricalQuantileForecaster,
     GLMForecaster,
+    InventorySimulator,
     build_m5_sections,
     compute_forecast_kings_target_inventory,
     compute_kings_target_inventory,
@@ -326,7 +327,17 @@ def parse_args() -> argparse.Namespace:
         "--test-days",
         type=int,
         default=28,
-        help="Simulation test window length in days per section (default: 28).",
+        help="Scored simulation evaluation window length in days per section (default: 28).",
+    )
+    parser.add_argument(
+        "--warmup-days",
+        type=int,
+        default=14,
+        help=(
+            "Out-of-sample burn-in days simulated immediately before the scored --test-days "
+            "window to populate on-hand and in-transit inventory without counting toward KPIs "
+            "(default: 14; set 0 to disable)."
+        ),
     )
     parser.add_argument(
         "--step-days",
@@ -393,6 +404,16 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=500,
         help="Boosting iterations for CatBoostQuantileForecaster (default: 500).",
+    )
+    parser.add_argument(
+        "--catboost-task-type",
+        type=str,
+        default="auto",
+        choices=["auto", "GPU", "CPU"],
+        help=(
+            "Device backend for CatBoostQuantileForecaster ('GPU', 'CPU', or 'auto' which selects GPU "
+            "when a CUDA device is available; default: auto)."
+        ),
     )
     parser.add_argument(
         "--n-jobs",
@@ -480,21 +501,35 @@ def main() -> None:
     quantiles = tuple(sorted(set(DEFAULT_QUANTILES) | set(service_levels)))
     data_dir = Path(args.data_dir)
 
+    if int(args.warmup_days) < 0:
+        raise ValueError("--warmup-days must be >= 0.")
+    warmup_days = int(args.warmup_days)
+    sim_total_days = warmup_days + int(args.test_days)
+
+    resolved_cb_task_type = str(args.catboost_task_type)
+    if resolved_cb_task_type == "auto" and "catboost" in models_to_run:
+        from catboost.utils import get_gpu_device_count
+
+        resolved_cb_task_type = "GPU" if get_gpu_device_count() > 0 else "CPU"
+
     logger.info("=====================================================================")
     logger.info("Inventory Simulation Benchmark: King's Formula vs. DDLT Convolution")
     logger.info("  Stores                 : %s", stores_to_run)
     logger.info("  DDLT Models            : %s", models_to_run)
+    if "catboost" in models_to_run:
+        logger.info("  CatBoost Task Type     : %s (requested=%s)", resolved_cb_task_type, args.catboost_task_type)
     logger.info("  Target Quantiles       : %s", list(service_levels))
     logger.info("  Lead-Time Profiles     : %s", lt_profiles_to_run)
     logger.info(
-        "  Sectioning             : train_days=%d, test_days=%d, step_days=%d, max_sections=%s",
+        "  Sectioning             : train_days=%d, warmup_days=%d, eval_days=%d, step_days=%d, max_sections=%s",
         args.train_days,
+        warmup_days,
         args.test_days,
         args.step_days,
         args.max_sections,
     )
     logger.info(
-        "  Replenishment          : cycle_time=%d, kings_window=%d, init_mode=%s",
+        "  Replenishment          : cycle_time=%d, kings_window=%d, init_mode=%s, shared_lead_times=True",
         args.cycle_time,
         args.kings_window,
         args.initial_inventory_mode,
@@ -554,24 +589,41 @@ def main() -> None:
             min_day=min_day,
             max_day=max_day,
             train_days=args.train_days,
-            test_days=args.test_days,
+            test_days=sim_total_days,
             step_days=args.step_days,
             max_sections=args.max_sections,
         )
 
         for sec in sections:
             sec_t0 = time.perf_counter()
-            logger.info(
-                "--- [%s | %s] train=[%d..%d] (%dd), test=[%d..%d] (%dd) ---",
-                store_id,
-                sec.name,
-                sec.train_start_day,
-                sec.train_end_day,
-                sec.train_days,
-                sec.test_start_day,
-                sec.test_end_day,
-                sec.test_days,
-            )
+            eval_start_day = sec.test_start_day + warmup_days
+            if warmup_days > 0:
+                logger.info(
+                    "--- [%s | %s] train=[%d..%d] (%dd), warmup=[%d..%d] (%dd), eval=[%d..%d] (%dd) ---",
+                    store_id,
+                    sec.name,
+                    sec.train_start_day,
+                    sec.train_end_day,
+                    sec.train_days,
+                    sec.test_start_day,
+                    eval_start_day - 1,
+                    warmup_days,
+                    eval_start_day,
+                    sec.test_end_day,
+                    args.test_days,
+                )
+            else:
+                logger.info(
+                    "--- [%s | %s] train=[%d..%d] (%dd), test=[%d..%d] (%dd) ---",
+                    store_id,
+                    sec.name,
+                    sec.train_start_day,
+                    sec.train_end_day,
+                    sec.train_days,
+                    sec.test_start_day,
+                    sec.test_end_day,
+                    sec.test_days,
+                )
 
             ckpt_prefix = ckpt_dir / f"{store_id}_{sec.name}"
             if args.resume and ckpt_prefix.with_name(f"{ckpt_prefix.name}_done.flag").exists():
@@ -663,12 +715,12 @@ def main() -> None:
                     return "target_day_0"
                 if args.initial_inventory_mode == "zero":
                     return "zero"
-                # Common initial inventory across all policies on day 0: expected cycle stock round((E[L]+R)*mu_D)
-                day0_df = (
-                    base_df[base_df["day"] == sec.test_start_day]
-                    .sort_values(["store_id", "item_id"])
-                    .reset_index(drop=True)
-                )
+                # Common initial inventory across all policies on simulation day 0: expected cycle stock round((E[L]+R)*mu_D)
+                day0_df = base_df[base_df["day"] == sec.test_start_day].copy()
+                for c_id in ("store_id", "item_id"):
+                    if isinstance(day0_df[c_id].dtype, pd.CategoricalDtype):
+                        day0_df[c_id] = day0_df[c_id].astype(day0_df[c_id].cat.categories.dtype)
+                day0_df = day0_df.sort_values(["store_id", "item_id"]).reset_index(drop=True)
                 k_day0 = compute_kings_target_inventory(
                     day0_df,
                     lead_time=lt_map,
@@ -684,6 +736,8 @@ def main() -> None:
                     rounding="round",
                 )
                 return k_day0["target_inventory"].to_numpy(dtype=np.int64)
+
+            shared_lt_by_profile: dict[str, np.ndarray] = {}
 
             def _record_simulation(
                 decided_df: pd.DataFrame,
@@ -701,14 +755,16 @@ def main() -> None:
                     cycle_time=args.cycle_time,
                     policy="precomputed",
                     initial_inventory=init_inv,
+                    warmup_days=warmup_days,
+                    lead_times=shared_lt_by_profile[lt_prof_name],
                     group_cols=["cat_id"],
                     random_seed=args.random_seed,
                 )
-                day0_init_sum = int(
-                    sim_res.trajectory_df.loc[
-                        sim_res.trajectory_df["day"] == sec.test_start_day, "opening_inv"
-                    ].sum()
-                )
+                eval_day0_rows = sim_res.trajectory_df.loc[
+                    sim_res.trajectory_df["day"] == eval_start_day
+                ]
+                # Total system stock (on-hand + in-transit pipeline) entering the scored evaluation window:
+                day0_init_sum = int(eval_day0_rows["inventory_position"].sum())
                 s_df = sim_res.summary_df.copy()
                 s_df["initial_inventory_total"] = day0_init_sum
                 s_df["total_stock_deployed"] = day0_init_sum + int(s_df["total_ordered"].iloc[0])
@@ -725,8 +781,7 @@ def main() -> None:
                 if sim_res.group_summary_df is not None:
                     c_df = sim_res.group_summary_df.copy()
                     cat_init = (
-                        sim_res.trajectory_df[sim_res.trajectory_df["day"] == sec.test_start_day]
-                        .groupby("cat_id", observed=True)["opening_inv"]
+                        eval_day0_rows.groupby("cat_id", observed=True)["inventory_position"]
                         .sum()
                         .to_dict()
                     )
@@ -774,6 +829,13 @@ def main() -> None:
                         f"SKU count mismatch when merging section {store_id}/{sec.name}: "
                         f"existing checkpoint has n_items={prev_n_items}, current run has {curr_n_items}."
                     )
+                if "n_days" in prev_overall_df.columns:
+                    prev_n_days = int(prev_overall_df["n_days"].iloc[0])
+                    if prev_n_days != int(args.test_days):
+                        raise ValueError(
+                            f"Evaluation window length mismatch when merging section {store_id}/{sec.name}: "
+                            f"existing checkpoint has n_days={prev_n_days}, current run has {args.test_days}."
+                        )
 
             kings_already_merged = (
                 prev_overall_df is not None
@@ -790,11 +852,23 @@ def main() -> None:
                     sec.name,
                 )
 
-            # 1. Resolve day-0 initial inventory (and evaluate King's baselines if not already merged)
+            # 1. Resolve day-0 initial inventory & pre-sample shared lead times per profile
             init_inv_by_profile: dict[str, str | np.ndarray] = {}
             for lt_prof_name, lt_map in lead_time_maps.items():
                 init_inv = _resolve_initial_inventory(base_test_df, lt_map)
                 init_inv_by_profile[lt_prof_name] = init_inv
+                lt_sampler = InventorySimulator(
+                    lead_time=lt_map,
+                    lead_time_keys=["store_id", "cat_id"],
+                    cycle_time=args.cycle_time,
+                    lead_time_mode="sample",
+                    random_seed=args.random_seed,
+                )
+                shared_lt_by_profile[lt_prof_name] = lt_sampler.sample_lead_times(
+                    base_test_df,
+                    n_days=len(eval_period),
+                    item_id_cols=["store_id", "item_id"],
+                )
                 if not run_kings_now:
                     continue
 
@@ -882,6 +956,7 @@ def main() -> None:
                                 "iterations": args.catboost_iterations,
                                 "learning_rate": 0.08,
                                 "depth": 6,
+                                "task_type": resolved_cb_task_type,
                                 "thread_count": args.n_jobs,
                                 "verbose": 50,
                             },
