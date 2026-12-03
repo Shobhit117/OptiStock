@@ -1,0 +1,265 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from probabilistic_modeling import (
+    DEFAULT_BUDGET_TIGHTNESS_GRID,
+    ECONOMIC_SCENARIOS,
+    DiscreteDistribution,
+    attach_dynamic_economics,
+    generate_economic_scenario,
+    generate_economic_scenario_suite,
+    resolve_target_inventory,
+    simulate_inventory,
+    solve_multi_product_newsvendor,
+    validate_economic_dataframe,
+)
+
+
+def _make_synthetic_m5_panel(seed: int = 123) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Build a multi-store, multi-department synthetic panel mimicking M5 hierarchy and dynamic prices."""
+    rng = np.random.default_rng(seed)
+    stores = [("CA_1", "CA"), ("TX_1", "TX")]
+    sku_specs = [
+        ("FOODS_3_001", "FOODS_3", "FOODS", 4.5, 2.50),
+        ("FOODS_3_002", "FOODS_3", "FOODS", 2.2, 1.98),
+        ("FOODS_1_001", "FOODS_1", "FOODS", 1.1, 3.48),
+        ("HOUSEHOLD_1_001", "HOUSEHOLD_1", "HOUSEHOLD", 3.0, 4.97),
+        ("HOUSEHOLD_2_001", "HOUSEHOLD_2", "HOUSEHOLD", 0.35, 7.97),
+        ("HOBBIES_1_001", "HOBBIES_1", "HOBBIES", 0.60, 12.98),
+        ("HOBBIES_2_001", "HOBBIES_2", "HOBBIES", 0.12, 2.47),
+        ("HOBBIES_2_002", "HOBBIES_2", "HOBBIES", 0.08, 3.97),
+    ]
+    n_days = 90
+    sales_rows = []
+    price_rows = []
+    for store_id, state_id in stores:
+        store_scale = 1.3 if store_id == "CA_1" else 0.8
+        for item_id, dept_id, cat_id, base_rate, base_price in sku_specs:
+            demands = rng.poisson(base_rate * store_scale, size=n_days)
+            for day in range(1, n_days + 1):
+                # Dynamic M5-like weekly promotional rollbacks on days 45..58 and 75..82:
+                promo_mult = 0.85 if (45 <= day <= 58 or 75 <= day <= 82) else 1.0
+                dyn_price = round(base_price * promo_mult, 2)
+                sales_rows.append(
+                    {
+                        "store_id": store_id,
+                        "state_id": state_id,
+                        "item_id": item_id,
+                        "dept_id": dept_id,
+                        "cat_id": cat_id,
+                        "day": day,
+                        "demand": int(demands[day - 1]),
+                    }
+                )
+                price_rows.append(
+                    {
+                        "store_id": store_id,
+                        "item_id": item_id,
+                        "day": day,
+                        "sell_price": dyn_price,
+                    }
+                )
+    return pd.DataFrame(sales_rows), pd.DataFrame(price_rows)
+
+
+def test_all_five_scenarios_validate_and_order_critical_fractiles():
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=10)
+    suite = generate_economic_scenario_suite(
+        sales_df=sales_df,
+        prices_df=prices_df,
+        scenarios=ECONOMIC_SCENARIOS,
+        seeds=[42],
+        train_end_day=70,
+        cycle_time=1,
+        lead_time=DiscreteDistribution(np.array([0.2, 0.5, 0.3]), 1, 1),
+    )
+    assert len(suite) == len(ECONOMIC_SCENARIOS)
+
+    medians = {}
+    spreads = {}
+    for scen in ECONOMIC_SCENARIOS:
+        bundle = suite[(scen, 42)]
+        info = validate_economic_dataframe(bundle.sku_economics_df)
+        assert info["valid"] is True
+        cf = bundle.sku_economics_df["unconstrained_crit_fractile"].to_numpy()
+        medians[scen] = float(np.median(cf))
+        spreads[scen] = float(np.quantile(cf, 0.95) - np.quantile(cf, 0.05))
+        assert set(bundle.store_budgets_df["store_id"]) == {"CA_1", "TX_1"}
+        assert len(bundle.store_budgets_df) == 2 * len(DEFAULT_BUDGET_TIGHTNESS_GRID)
+
+    # Homogeneous control has exact 0.90 reference critical fractile on every SKU-store:
+    hc_cf = suite[("homogeneous_control", 42)].sku_economics_df["unconstrained_crit_fractile"].to_numpy()
+    assert np.allclose(hc_cf, 0.90, atol=1e-10)
+
+    # Scenario ordering of critical fractiles: perishable < retail_realistic < service_critical
+    assert medians["perishable_high_holding"] < medians["retail_realistic"] < medians["service_critical_high_penalty"]
+    # High-contrast portfolio exhibits wide cross-SKU dispersion
+    assert spreads["high_contrast_portfolio"] > 0.15
+
+    # Higher-volume store CA_1 receives a strictly higher causal reference budget than TX_1
+    b_df = suite[("retail_realistic", 42)].store_budgets_df
+    b_ca = float(b_df.loc[b_df["store_id"] == "CA_1", "reference_budget"].iloc[0])
+    b_tx = float(b_df.loc[b_df["store_id"] == "TX_1", "reference_budget"].iloc[0])
+    assert b_ca > b_tx > 0.0
+
+
+def test_homogeneous_control_matches_fixed_quantile_ddlt_exactly():
+    """Scientific control check: at beta=inf and reference prices, Newsvendor == fixed-quantile DDLT."""
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=21)
+    # Keep prices constant at reference so dynamic_crit_fractile == 0.90 everywhere
+    const_prices = prices_df.copy()
+    const_prices["sell_price"] = const_prices.groupby(["store_id", "item_id"])["sell_price"].transform("max")
+
+    bundle = generate_economic_scenario(
+        sales_df=sales_df,
+        prices_df=const_prices,
+        scenario="homogeneous_control",
+        seed=42,
+        train_end_day=70,
+        cycle_time=1,
+        homogeneous_fractile=0.90,
+    )
+
+    test_rows = sales_df[sales_df["day"] == 71][["store_id", "item_id", "day", "demand"]].copy()
+    test_rows = test_rows.rename(columns={"demand": "target_t_plus_0"})
+    test_rows = bundle.attach_to_panel(test_rows, prices_df=const_prices)
+    test_rows["demand_distribution"] = [
+        DiscreteDistribution.from_parametric("poisson", (float(idx + 1), 0))
+        for idx in range(len(test_rows))
+    ]
+
+    nv_df = resolve_target_inventory(
+        test_rows,
+        policy="newsvendor",
+        budget=float("inf"),
+        group_cols=["store_id", "day"],
+    )
+    qt_df = resolve_target_inventory(
+        test_rows,
+        policy="quantile",
+        service_level=0.90,
+        quantile_rounding="ceil",
+    )
+    assert np.array_equal(nv_df["target_inventory"].to_numpy(), qt_df["target_inventory"].to_numpy())
+
+
+def test_causal_no_leakage_from_future_demand_or_future_prices():
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=99)
+    b1 = generate_economic_scenario(sales_df, prices_df, scenario="retail_realistic", seed=7, train_end_day=60)
+
+    # Corrupt all post-cutoff (day > 60) demand and prices massively:
+    sales_mut = sales_df.copy()
+    prices_mut = prices_df.copy()
+    sales_mut.loc[sales_mut["day"] > 60, "demand"] = 9999
+    prices_mut.loc[prices_mut["day"] > 60, "sell_price"] = 0.01
+
+    b2 = generate_economic_scenario(sales_mut, prices_mut, scenario="retail_realistic", seed=7, train_end_day=60)
+    pd.testing.assert_frame_equal(b1.sku_economics_df, b2.sku_economics_df)
+    pd.testing.assert_frame_equal(b1.store_budgets_df, b2.store_budgets_df)
+
+
+def test_dynamic_prices_clearance_guard_and_accrual_cost_simulation():
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=55)
+    bundle = generate_economic_scenario(
+        sales_df=sales_df,
+        prices_df=prices_df,
+        scenario="retail_realistic",
+        seed=42,
+        train_end_day=70,
+        cycle_time=1,
+    )
+
+    eval_df = sales_df[sales_df["day"] > 70].rename(columns={"demand": "target_t_plus_0"}).copy()
+    # Inject an extreme unseen out-of-sample clearance markdown on one SKU on day 80 (sell_price = $0.02 < cost):
+    prices_dyn = prices_df.copy()
+    prices_dyn.loc[
+        (prices_dyn["store_id"] == "CA_1") & (prices_dyn["item_id"] == "HOBBIES_1_001") & (prices_dyn["day"] == 80),
+        "sell_price",
+    ] = 0.02
+
+    # Also verify log1p price decoding works seamlessly:
+    prices_log = prices_dyn.copy()
+    prices_log["sell_price"] = np.log1p(prices_log["sell_price"])
+
+    enriched = bundle.attach_to_panel(eval_df, prices_df=prices_log, price_is_log1p=True)
+    enriched["demand_distribution"] = [
+        DiscreteDistribution.from_parametric("poisson", (2.5, 0)) for _ in range(len(enriched))
+    ]
+
+    # On the extreme clearance row, dynamic_crit_fractile must be 0.0 (no negative/negative sign flip!):
+    clearance_row = enriched[
+        (enriched["store_id"] == "CA_1") & (enriched["item_id"] == "HOBBIES_1_001") & (enriched["day"] == 80)
+    ]
+    assert float(clearance_row["dynamic_crit_fractile"].iloc[0]) == 0.0
+
+    # Verify solver directly assigns 0 units to the loss-leader SKU even under infinite budget:
+    day80_ca = enriched[(enriched["store_id"] == "CA_1") & (enriched["day"] == 80)].reset_index(drop=True)
+    q_opt = solve_multi_product_newsvendor(
+        day80_ca["demand_distribution"],
+        day80_ca["sell_price"].to_numpy(),
+        day80_ca["purchase_cost"].to_numpy(),
+        day80_ca["shortage_penalty"].to_numpy(),
+        available_budget=float("inf"),
+        salvage_value=day80_ca["salvage_value"].to_numpy(),
+    )
+    ll_idx = day80_ca.index[day80_ca["item_id"] == "HOBBIES_1_001"][0]
+    assert int(q_opt[ll_idx]) == 0
+
+    # Simulate end-to-end with per-store tight budgets (beta = 0.65) vs unconstrained (beta = inf):
+    tight_budgets = {
+        st: bundle.get_store_budget(st, 0.65) for st in ("CA_1", "TX_1")
+    }
+    sim_unc = simulate_inventory(
+        enriched,
+        lead_time=2,
+        cycle_time=1,
+        policy="newsvendor",
+        budget=float("inf"),
+        group_cols=["store_id", "day"],
+    )
+    sim_tight = simulate_inventory(
+        enriched,
+        lead_time=2,
+        cycle_time=1,
+        policy="newsvendor",
+        budget=tight_budgets,
+        group_cols=["store_id", "day"],
+    )
+
+    # Tight budget strictly reduces average target inventory and respects per-store daily target spend cap:
+    assert float(sim_tight.summary_df["avg_target_inventory"].iloc[0]) < float(
+        sim_unc.summary_df["avg_target_inventory"].iloc[0]
+    )
+    tr_tight = sim_tight.trajectory_df
+    for (st, _day), g in tr_tight.groupby(["store_id", "day"], observed=True):
+        target_spend = float(np.sum(g["target_inventory"].to_numpy() * g["purchase_cost"].to_numpy()))
+        assert target_spend <= tight_budgets[st] + 1e-6
+
+    # Verify exact accrual and operational cost accounting identities:
+    summ = sim_tight.summary_df.iloc[0]
+    for col in (
+        "total_cogs_sold",
+        "total_lost_margin_cost",
+        "total_underage_cost",
+        "total_operational_cost",
+        "total_accrual_profit",
+        "operational_cost_pct_rev",
+    ):
+        assert col in sim_tight.summary_df.columns
+
+    assert np.isclose(
+        summ["total_underage_cost"],
+        summ["total_lost_margin_cost"] + summ["total_shortage_cost"],
+        atol=0.05,
+    )
+    assert np.isclose(
+        summ["total_operational_cost"],
+        summ["total_holding_cost"] + summ["total_underage_cost"],
+        atol=0.05,
+    )
+    assert np.isclose(
+        summ["total_accrual_profit"],
+        summ["total_revenue"] - summ["total_cogs_sold"] - summ["total_holding_cost"] - summ["total_shortage_cost"],
+        atol=0.05,
+    )

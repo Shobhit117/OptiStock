@@ -53,6 +53,7 @@ from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES
 
 if TYPE_CHECKING:
     from probabilistic_modeling.models.catboost_quantile import CatBoostQuantileModel
+    from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileModel
 
 logger = logging.getLogger(__name__)
 
@@ -304,6 +305,7 @@ class TimeSeriesFeatureSpec:
     trim_leading_zeros: bool = False
     calendar_specs: list[CalendarFeatureSpec] = field(default_factory=list)
     external_specs: list[ExternalFeatureSpec] = field(default_factory=list)
+    block_specs: list[dict[str, Any]] = field(default_factory=list)
     feature_cols: list[str] = field(default_factory=list)
     categorical_feature_cols: list[str] = field(default_factory=list)
     target_cols: list[str] = field(default_factory=list)
@@ -347,6 +349,7 @@ class TimeSeriesFeatureSpec:
             trim_leading_zeros=bool(data.get("trim_leading_zeros", False)),
             calendar_specs=cal_specs,
             external_specs=ext_specs,
+            block_specs=[dict(b) for b in data.get("block_specs", [])],
             feature_cols=list(data.get("feature_cols", [])),
             categorical_feature_cols=list(data.get("categorical_feature_cols", [])),
             target_cols=list(data.get("target_cols", [])),
@@ -497,6 +500,11 @@ class TimeSeriesFeatureSpec:
                     ),
                     align_to_target_horizon=bool(ext_spec.align_to_target_horizon),
                 )
+        if self.block_specs:
+            from probabilistic_modeling.features.blocks import feature_block_from_config
+
+            for block_cfg in self.block_specs:
+                ts_new.add_feature_block(feature_block_from_config(block_cfg), calendar_df=calendar_df)
         # Ensure all expected training feature columns exist (e.g. missing one-hot dummy levels filled with 0):
         for col in self.feature_cols:
             if col not in ts_new.df.columns:
@@ -719,8 +727,14 @@ class DiscreteTimeSeries:
         unique_ts_id_period = pd.merge(
             unique_ts_id, pd.DataFrame({period_col: self.periods}), how="cross"
         )
+        right_df = self.df
+        period_categories = self.df[period_col].cat.categories
+        if pd.api.types.is_datetime64_any_dtype(period_categories.dtype):
+            # Pandas refuses to merge datetime64 keys with categorical keys: merge on the plain datetime values.
+            right_df = self.df.assign(**{period_col: self.df[period_col].astype(period_categories.dtype)})
+            unique_ts_id_period[period_col] = unique_ts_id_period[period_col].astype(period_categories.dtype)
         self.df = pd.merge(
-            unique_ts_id_period, self.df, on=self.ts_id_cols + [period_col], how="left"
+            unique_ts_id_period, right_df, on=self.ts_id_cols + [period_col], how="left"
         ).fillna({var_col: default_value})
         self.df.sort_values(by=self.ts_id_cols + [period_col], inplace=True, ignore_index=True)
 
@@ -1546,6 +1560,37 @@ class DiscreteTimeSeries:
         self.logger.info("Feature '%s' added in %.2fs", feature_name, time.perf_counter() - t0)
 
     # ------------------------------------------------------------------
+    # Pluggable feature blocks (calendar dimension, annual lags, event lifts, ...)
+    # ------------------------------------------------------------------
+    def add_feature_block(self, block: Any, calendar_df: pd.DataFrame | None = None) -> list[str]:
+        """
+        Applies a :class:`~probabilistic_modeling.features.blocks.FeatureBlock` to this panel and records
+        its configuration in ``feature_spec.block_specs`` so ``transform`` replays it at inference time.
+
+        Parameters
+        ----------
+        block : FeatureBlock
+            E.g. ``CalendarFeatureBlock``, ``AnnualLagBlock``, ``EventLiftBlock``, ``DemandStatsBlock``,
+            ``HierarchyBlock``.
+        calendar_df : pd.DataFrame, optional
+            Needed only on first application when ``period_col`` holds integers: a table with
+            ``period_col`` and a ``date`` column defining the period -> date mapping.
+
+        Returns
+        -------
+        list[str]
+            Names of the feature columns created.
+        """
+        t0 = time.perf_counter()
+        created = block.apply(self, calendar_df=calendar_df)
+        self.feature_spec.block_specs.append(block.to_config())
+        self._sync_feature_spec()
+        self.logger.info(
+            "Feature block '%s' added %d columns in %.2fs", getattr(block, "kind", type(block).__name__), len(created), time.perf_counter() - t0
+        )
+        return created
+
+    # ------------------------------------------------------------------
     # Delegation methods to GLMForecaster, CatBoostQuantileForecaster, and DDLTCalculator
     # ------------------------------------------------------------------
     def _period_positions(self, df: pd.DataFrame) -> pd.Series:
@@ -1633,6 +1678,34 @@ class DiscreteTimeSeries:
     def predict_catboost(self, model: "CatBoostQuantileModel", tol: float = 1e-4) -> pd.DataFrame:
         """Convenience method delegating to `CatBoostQuantileForecaster(...).predict(self, model=model)`."""
         return CatBoostQuantileForecaster(quantiles=model.quantiles, tol=tol).predict(self, model=model)
+
+    def train_xgboost(
+        self,
+        quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
+        train_groups: tuple[str, ...] | None = None,
+        extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
+        num_valid_days: int = 28,
+        max_train_days: int | None = None,
+        xgboost_params: dict[str, Any] | None = None,
+    ) -> "XGBoostQuantileModel":
+        """Convenience method delegating to `XGBoostQuantileForecaster(...).fit(self)`."""
+        from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
+
+        forecaster = XGBoostQuantileForecaster(
+            quantiles=quantiles,
+            train_groups=train_groups,
+            extra_cat_cols=extra_cat_cols,
+            num_valid_days=num_valid_days,
+            max_train_days=max_train_days,
+            xgboost_params=xgboost_params,
+        )
+        return forecaster.fit(self)
+
+    def predict_xgboost(self, model: "XGBoostQuantileModel", tol: float = 1e-4) -> pd.DataFrame:
+        """Convenience method delegating to `XGBoostQuantileForecaster(...).predict(self, model=model)`."""
+        from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
+
+        return XGBoostQuantileForecaster(quantiles=model.quantiles, tol=tol).predict(self, model=model)
 
     def evaluate_quantile_forecasts(
         self,
@@ -1744,8 +1817,24 @@ def compute_lead_time_demand(
             model=model_data,
             max_service_level=max_service_level,
         )
+    if model_type == "xgboost":
+        from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
+
+        return XGBoostQuantileForecaster(quantiles=model_data.quantiles).compute_ddlt(
+            ts,
+            lead_time=lead_time,
+            lead_time_keys=lead_time_keys,
+            cycle_time=cycle_time,
+            service_levels=service_levels,
+            return_distribution=service_levels is None if return_distribution else return_distribution,
+            pred_first_day=pred_first_day,
+            df=df,
+            period=period,
+            model=model_data,
+            max_service_level=max_service_level,
+        )
     raise ValueError(
-        f"Unsupported model type: '{model_type}'. Supported options are 'glm', 'glm_hurdle', 'catboost'."
+        f"Unsupported model type: '{model_type}'. Supported options are 'glm', 'glm_hurdle', 'catboost', 'xgboost'."
     )
 
 

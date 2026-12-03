@@ -62,6 +62,7 @@ from probabilistic_modeling import (
     LegacyPerHorizonCatBoostForecaster,
     M5Section,
     RegimeRouterForecaster,
+    XGBoostQuantileForecaster,
     build_m5_sections,
     compute_pit_uniformity_metrics,
     evaluate_ddlt_calibration,
@@ -77,6 +78,7 @@ ALL_MODELS = (
     "glm",
     "glm_hurdle",
     "catboost",
+    "xgboost",
     "empirical_trailing",
     "empirical_seasonal",
 )
@@ -601,6 +603,19 @@ def parse_args() -> argparse.Namespace:
         help="Number of boosting trees for CatBoostQuantileForecaster (default: 500).",
     )
     parser.add_argument(
+        "--xgboost-iterations",
+        type=int,
+        default=500,
+        help="Number of boosting trees for XGBoostQuantileForecaster (default: 500).",
+    )
+    parser.add_argument(
+        "--xgboost-device",
+        type=str,
+        default="auto",
+        choices=["auto", "cuda", "gpu", "cpu"],
+        help="Device backend for XGBoostQuantileForecaster ('cuda', 'cpu', or 'auto'; default: auto).",
+    )
+    parser.add_argument(
         "--n-jobs",
         type=int,
         default=-1,
@@ -750,7 +765,7 @@ def main() -> None:
     cb_models_ordered = [
         m
         for m in models_to_run
-        if m in ("catboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp", *CB_COUNT_MODELS)
+        if m in ("catboost", "xgboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp", *CB_COUNT_MODELS)
     ]
 
     for store_id in stores_to_run:
@@ -989,6 +1004,22 @@ def main() -> None:
                                 "depth": 6,
                                 "thread_count": args.n_jobs,
                                 "verbose": False,
+                            },
+                        )
+                        forecaster.fit(ts_cb)
+                        active_ts = ts_cb
+                    elif model_name == "xgboost":
+                        assert ts_cb is not None
+                        forecaster = XGBoostQuantileForecaster(
+                            quantiles=quantiles,
+                            xgboost_params={
+                                "n_estimators": args.xgboost_iterations,
+                                "learning_rate": 0.08,
+                                "max_depth": 6,
+                                "reg_lambda": 3.0,
+                                "device": args.xgboost_device,
+                                "nthread": args.n_jobs,
+                                "verbose_eval": False,
                             },
                         )
                         forecaster.fit(ts_cb)

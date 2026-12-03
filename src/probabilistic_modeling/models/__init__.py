@@ -14,6 +14,10 @@ from probabilistic_modeling.models.legacy import (
     LegacyPerHorizonCatBoostForecaster,
 )
 from probabilistic_modeling.models.router import RegimeRouterForecaster
+from probabilistic_modeling.models.xgboost_quantile import (
+    XGBoostQuantileForecaster,
+    XGBoostQuantileModel,
+)
 
 __all__ = [
     "CatBoostCountForecaster",
@@ -24,6 +28,8 @@ __all__ = [
     "LegacyPerHorizonCatBoostForecaster",
     "ProbabilisticForecaster",
     "RegimeRouterForecaster",
+    "XGBoostQuantileForecaster",
+    "XGBoostQuantileModel",
     "compute_forecasting_metrics",
     "evaluate_quantile_forecasts",
     "load_forecaster",

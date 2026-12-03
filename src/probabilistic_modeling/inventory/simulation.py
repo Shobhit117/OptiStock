@@ -1073,8 +1073,9 @@ def resolve_target_inventory(
     # policy_norm == "newsvendor":
     if budget is None:
         raise ValueError("'budget' must be provided when policy='newsvendor'.")
+    nv_budget = budget if isinstance(budget, dict) else float(budget)
     return _solve_multi_product_newsvendor(
-        out, total_budget=float(budget), out_col_name=target_col, group_cols=group_cols
+        out, total_budget=nv_budget, out_col_name=target_col, group_cols=group_cols
     )
 
 
@@ -1174,6 +1175,20 @@ def compute_simulation_kpis(
                 "total_profit": round(prf, 2),
                 "profit_margin_pct": round(100.0 * prf / rev, 2) if rev > 0.0 else np.nan,
             })
+            if "operational_cost" in gdf.columns:
+                cogs = float(gdf["cogs_sold"].sum())
+                lmc = float(gdf["lost_margin_cost"].sum())
+                und = float(gdf["underage_cost"].sum())
+                opc = float(gdf["operational_cost"].sum())
+                aprf = float(gdf["accrual_profit"].sum())
+                row.update({
+                    "total_cogs_sold": round(cogs, 2),
+                    "total_lost_margin_cost": round(lmc, 2),
+                    "total_underage_cost": round(und, 2),
+                    "total_operational_cost": round(opc, 2),
+                    "total_accrual_profit": round(aprf, 2),
+                    "operational_cost_pct_rev": round(100.0 * opc / rev, 2) if rev > 0.0 else np.nan,
+                })
         rows.append(row)
 
     return pd.DataFrame(rows)
@@ -1655,19 +1670,41 @@ class InventorySimulator:
                 if "shortage_penalty" in df.columns
                 else np.zeros(len(df))
             )
-            if "holding_cost" in df.columns:
+            if "unit_holding_cost" in df.columns:
+                unit_hold = df["unit_holding_cost"].fillna(0.0).to_numpy(dtype=np.float64)
+            elif "holding_cost" in df.columns:
                 unit_hold = df["holding_cost"].fillna(0.0).to_numpy(dtype=np.float64)
             elif self.holding_cost_rate > 0.0 and has_cost:
                 unit_hold = self.holding_cost_rate * purch_c
             else:
                 unit_hold = np.full(len(df), self.holding_cost_per_unit, dtype=np.float64)
 
-            df["revenue"] = np.round(df["sold"].to_numpy(dtype=np.float64) * sell_p, 4)
-            df["purchase_spend"] = np.round(df["order_placed"].to_numpy(dtype=np.float64) * purch_c, 4)
-            df["holding_cost"] = np.round(df["closing_inv"].to_numpy(dtype=np.float64) * unit_hold, 4)
-            df["shortage_cost"] = np.round(df["lost_sales"].to_numpy(dtype=np.float64) * short_p, 4)
+            sold_f = df["sold"].to_numpy(dtype=np.float64)
+            lost_f = df["lost_sales"].to_numpy(dtype=np.float64)
+            ord_f = df["order_placed"].to_numpy(dtype=np.float64)
+            close_f = df["closing_inv"].to_numpy(dtype=np.float64)
+
+            df["unit_holding_cost"] = np.round(unit_hold, 6)
+            df["revenue"] = np.round(sold_f * sell_p, 4)
+            df["purchase_spend"] = np.round(ord_f * purch_c, 4)
+            df["cogs_sold"] = np.round(sold_f * purch_c, 4)
+            df["holding_cost"] = np.round(close_f * unit_hold, 4)
+            df["shortage_cost"] = np.round(lost_f * short_p, 4)
+            lost_margin = (
+                np.zeros(len(df), dtype=np.float64)
+                if self.allow_backlog
+                else np.round(lost_f * np.maximum(0.0, sell_p - purch_c), 4)
+            )
+            df["lost_margin_cost"] = lost_margin
+            df["underage_cost"] = np.round(lost_margin + df["shortage_cost"].to_numpy(dtype=np.float64), 4)
+            df["operational_cost"] = np.round(
+                df["holding_cost"].to_numpy(dtype=np.float64) + df["underage_cost"].to_numpy(dtype=np.float64), 4
+            )
             df["net_profit"] = np.round(
                 df["revenue"] - df["purchase_spend"] - df["holding_cost"] - df["shortage_cost"], 4
+            )
+            df["accrual_profit"] = np.round(
+                df["revenue"] - df["cogs_sold"] - df["holding_cost"] - df["shortage_cost"], 4
             )
 
         if w_days > 0 and n_days > 0:
@@ -1764,6 +1801,17 @@ class InventorySimulator:
             item_summary_df["profit_margin_pct"] = np.round(
                 np.where(rev_item > 0.0, 100.0 * prf_item / np.where(rev_item > 0.0, rev_item, 1.0), np.nan), 2
             )
+            if "operational_cost" in eval_df.columns:
+                cogs_item = eval_df["cogs_sold"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+                lmc_item = eval_df["lost_margin_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+                und_item = eval_df["underage_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+                opc_item = eval_df["operational_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+                aprf_item = eval_df["accrual_profit"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_days).sum(axis=1)
+                item_summary_df["total_cogs_sold"] = np.round(cogs_item, 2)
+                item_summary_df["total_lost_margin_cost"] = np.round(lmc_item, 2)
+                item_summary_df["total_underage_cost"] = np.round(und_item, 2)
+                item_summary_df["total_operational_cost"] = np.round(opc_item, 2)
+                item_summary_df["total_accrual_profit"] = np.round(aprf_item, 2)
         group_summary_df = (
             compute_simulation_kpis(eval_df, group_cols=group_cols, item_id_cols=item_id_cols, period_col=period_col)
             if group_cols

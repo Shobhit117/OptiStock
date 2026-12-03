@@ -33,8 +33,10 @@ Sales history + calendar / price / promo covariates
 
 - **Forecasting**
   - Panel feature engineering with lags, rolling stats, calendar and external features — no train/test leakage, and production mode with **future-known covariates** (planned promotions, holidays, prices).
+  - **Pluggable feature blocks** ([`docs/FEATURE_ENGINEERING.md`](docs/FEATURE_ENGINEERING.md)): Gregorian, **Hindu lunisolar** (tithi, masa, adhika masa, derived festival dates) and event calendars combined in a calendar dimension; weekday / Gregorian / Hindu / festival-aligned **annual lags** with historical event context (event this year vs. last year), event-excluded baselines, shrunk historical festival lifts, and hierarchy features.
   - Grouped **Poisson / negative-binomial GLMs** with automatic overdispersion detection, plus a **zero-hurdle GLM** for intermittent demand.
   - **Single global multi-horizon CatBoost `MultiQuantile`** model: all 14 horizons stacked into one model with target-day-aligned covariates and an explicit `horizon` feature (~3× faster than one model per horizon, with equal or better accuracy).
+  - **GPU-native multi-quantile XGBoost (`XGBoostQuantileForecaster`)**: vector-leaf `multi_output_tree` `reg:quantileerror` on CUDA with monotone-equivariant `log1p` scaling and two-regime `base_margin` anchoring — trains all 13 quantiles jointly in one GPU model (~46s per 3,049-SKU store on an 8 GB RTX 4060 Ti, with zero structural quantile crossovers).
   - **Parametric count GBTs** (`CatBoostCountForecaster`): CatBoost Poisson mean + NB dispersion fitted on held-out data, optionally as a zero-hurdle model, giving exact count PMFs.
   - **Syntetos–Boylan demand-regime classification** (smooth / erratic / intermittent / lumpy), used for stratified metrics, GLM partitioning, and a `RegimeRouterForecaster` that routes regimes to different models.
   - Quantile grid → proper discrete PMF (monotone rearrangement, interpolation, tail extrapolation).
@@ -195,16 +197,17 @@ python scripts/run_m5_experiments.py --stores CA_1 --max-sections 2 --sample-sku
 src/probabilistic_modeling/
 ├── distributions/   discrete.py · quantile.py · probability_utils.py
 ├── models/          forecasters.py (base, GLM, global CatBoost quantile, load_forecaster)
-│                    catboost_quantile.py (horizon stacking + CatBoost helpers) · catboost_count.py
+│                    catboost_quantile.py · xgboost_quantile.py (GPU multi-quantile) · catboost_count.py
 │                    router.py (SBC regime router) · baseline.py (empirical) · legacy.py
 ├── evaluation/      forecast_evaluation.py (WMAPE, PIT, WSPL, M5 sections) · ddlt_calibration.py
 ├── inventory/       newsvendor.py · simulation.py
 ├── ddlt.py          Numba kernels + DDLTCalculator
 ├── time_series.py   DiscreteTimeSeries + TimeSeriesFeatureSpec + demand-regime classification
+├── features/        calendars (Gregorian · Hindu · events) · CalendarDimension · feature blocks
 └── logging_utils.py
 scripts/             process_m5_dataset.py · run_m5_pipeline.py · run_m5_experiments.py · run_kings_vs_ddlt_experiment.py
 tests/               pytest suite + benchmarks vs. legacy implementation
-docs/                DOCUMENTATION.md · CODEBASE_GUIDE.md · BENCHMARK_RESULTS.md · slides/
+docs/                DOCUMENTATION.md · FEATURE_ENGINEERING.md · CODEBASE_GUIDE.md · BENCHMARK_RESULTS.md · slides/
 data/                (git-ignored) raw, processed and output data
 ```
 

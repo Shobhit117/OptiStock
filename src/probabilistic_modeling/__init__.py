@@ -11,6 +11,7 @@ Subpackages
 - ``probabilistic_modeling.models``        : GLM and CatBoost multi-quantile forecasters
 - ``probabilistic_modeling.inventory``     : multi-product newsvendor and inventory simulation
 - ``probabilistic_modeling.time_series``   : panel time-series feature engineering
+- ``probabilistic_modeling.features``      : calendar sources (Gregorian / Hindu / events), calendar dimension, feature blocks
 - ``probabilistic_modeling.ddlt``          : Numba kernels and demand-during-lead-time calculator
 
 The most commonly used objects are re-exported lazily at the top level, so
@@ -49,11 +50,23 @@ _LAZY_EXPORTS: dict[str, str] = {
     "DEMAND_REGIME_CODES": "time_series",
     "SBC_ADI_THRESHOLD": "time_series",
     "SBC_CV2_THRESHOLD": "time_series",
+    # feature engineering (calendars, calendar dimension, feature blocks)
+    "GregorianCalendar": "features.calendars.gregorian",
+    "HinduCalendar": "features.calendars.hindu",
+    "EventCalendar": "features.calendars.events",
+    "CalendarDimension": "features.calendar_dimension",
+    "CalendarFeatureBlock": "features.blocks",
+    "DemandStatsBlock": "features.blocks",
+    "AnnualLagBlock": "features.blocks",
+    "EventLiftBlock": "features.blocks",
+    "HierarchyBlock": "features.blocks",
     # models
     "ProbabilisticForecaster": "models.forecasters",
     "GLMForecaster": "models.forecasters",
     "CatBoostQuantileForecaster": "models.forecasters",
     "CatBoostCountForecaster": "models.catboost_count",
+    "XGBoostQuantileForecaster": "models.xgboost_quantile",
+    "XGBoostQuantileModel": "models.xgboost_quantile",
     "LegacyPerHorizonCatBoostForecaster": "models.legacy",
     "EmpiricalQuantileForecaster": "models.baseline",
     "RegimeRouterForecaster": "models.router",
@@ -80,6 +93,15 @@ _LAZY_EXPORTS: dict[str, str] = {
     "compute_forecast_kings_target_inventory": "inventory.simulation",
     "compute_simulation_kpis": "inventory.simulation",
     "REGIME_ADAPTIVE_ROUNDING": "inventory.simulation",
+    "solve_multi_product_newsvendor": "inventory.newsvendor",
+    "ECONOMIC_SCENARIOS": "inventory.economics",
+    "DEFAULT_BUDGET_TIGHTNESS_GRID": "inventory.economics",
+    "EconomicScenarioBundle": "inventory.economics",
+    "generate_economic_scenario": "inventory.economics",
+    "generate_economic_scenario_suite": "inventory.economics",
+    "attach_dynamic_economics": "inventory.economics",
+    "summarize_economic_scenario": "inventory.economics",
+    "validate_economic_dataframe": "inventory.economics",
     # utils
     "setup_logging": "logging_utils",
 }

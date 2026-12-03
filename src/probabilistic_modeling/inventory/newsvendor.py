@@ -129,14 +129,19 @@ def solve_multi_product_newsvendor(
     # Denominator of the critical fractile: C_u + C_o = (p - c + b) + (c - v) = p - v + b
     denom = selling_price - salvage_value + shortage_penalty
     base_num = selling_price + shortage_penalty
+    safe_denom = np.where(denom > 1e-12, denom, 1.0)
 
     def opt_inventory(k: float) -> np.ndarray:
-        # Evaluate shadow-price-adjusted critical fractiles and look up each product's quantile in O(1) memory:
-        alpha = np.clip((base_num - purchase_cost * (1.0 + k)) / denom, 0.0, 1.0)
+        # Evaluate shadow-price-adjusted critical fractiles and look up each product's quantile in O(1) memory.
+        # Guard dynamic promotional markdowns where num <= 0 or denom <= 0 so loss-leaders receive alpha = 0:
+        num = base_num - purchase_cost * (1.0 + k)
+        alpha = np.where((num <= 0.0) | (denom <= 0.0), 0.0, np.clip(num / safe_denom, 0.0, 1.0))
         return _batch_pmf_quantiles_numba(pmfs, mins, bin_sizes, alpha)
 
     # 1. Check whether the unconstrained newsvendor solution (k = 0) already fits within the budget:
     x = opt_inventory(0.0)
+    if np.isinf(available_budget):
+        return x
     unconstrained_spend = float(np.sum(x * purchase_cost))
     if unconstrained_spend <= available_budget:
         logger.debug(
@@ -149,7 +154,7 @@ def solve_multi_product_newsvendor(
 
     # 2. Bracket the shadow price k: at k_ub = max_i((p_i + b_i)/c_i - 1), every alpha_i(k_ub) == 0.
     k_lb = 0.0
-    k_ub = float(np.max(base_num / purchase_cost - 1.0))
+    k_ub = max(0.0, float(np.max(base_num / purchase_cost - 1.0)))
 
     # 3. Bisection search on k:
     for i in range(max_iters):
@@ -172,7 +177,7 @@ def solve_multi_product_newsvendor(
 
 def _solve_multi_product_newsvendor(
     df: pd.DataFrame,
-    total_budget: float,
+    total_budget: float | dict[object, float],
     out_col_name: str = 'target_inventory',
     group_cols: list[str] | None = None,
 ) -> pd.DataFrame:
@@ -182,8 +187,8 @@ def _solve_multi_product_newsvendor(
     What it does
     ------------
     - When ``group_cols`` is provided (e.g. ``['store_id', 'day']``), solves an independent
-      newsvendor problem with budget ``total_budget`` for each group (so each store gets
-      ``total_budget`` per decision day rather than sharing a single budget across 28 days).
+      newsvendor problem for each group using ``total_budget`` (either a scalar float or a
+      ``dict`` keyed by ``store_id`` / group key).
     - Drops the heavy ``demand_distribution`` object column from the returned copy and writes
       the integer solution into ``out_col_name`` (default ``'target_inventory'``).
 
@@ -193,46 +198,70 @@ def _solve_multi_product_newsvendor(
     """
     t0 = time.perf_counter()
     has_salvage = 'salvage_value' in df.columns
+
+    def _resolve_group_budget(group_key: object, sub_df: pd.DataFrame) -> float:
+        if not isinstance(total_budget, dict):
+            return float(total_budget)
+        if group_key in total_budget:
+            return float(total_budget[group_key])
+        if isinstance(group_key, tuple):
+            for elem in group_key:
+                if elem in total_budget:
+                    return float(total_budget[elem])
+        if "store_id" in sub_df.columns and len(sub_df) > 0:
+            st = sub_df["store_id"].iloc[0]
+            if st in total_budget:
+                return float(total_budget[st])
+            if str(st) in total_budget:
+                return float(total_budget[str(st)])
+        if "default" in total_budget:
+            return float(total_budget["default"])
+        raise KeyError(f"Could not resolve budget for group {group_key!r} from budget dictionary.")
+
     if group_cols is not None:
         valid_group_cols = [c for c in group_cols if c in df.columns]
-        if valid_group_cols and df[valid_group_cols].drop_duplicates().shape[0] > 1:
+        if valid_group_cols and (
+            df[valid_group_cols].drop_duplicates().shape[0] > 1 or isinstance(total_budget, dict)
+        ):
             groups = list(df.groupby(valid_group_cols, observed=True).groups.items())
+            budget_desc = "per-store dict" if isinstance(total_budget, dict) else f"{float(total_budget):.2f} each"
             logger.info(
-                "Solving %d independent multi-product newsvendor problems (grouped by %s, budget=%.2f each)...",
+                "Solving %d independent multi-product newsvendor problems (grouped by %s, budget=%s)...",
                 len(groups),
                 valid_group_cols,
-                total_budget,
+                budget_desc,
             )
             result_df = df.drop(columns=['demand_distribution']).copy()
             result_df[out_col_name] = 0
             spends = []
             for group_key, idx in groups:
                 sub = df.loc[idx]
+                grp_budget = _resolve_group_budget(group_key, sub)
                 inv = solve_multi_product_newsvendor(
                     sub['demand_distribution'],
                     sub['sell_price'].to_numpy(),
                     sub['purchase_cost'].to_numpy(),
                     sub['shortage_penalty'].to_numpy(),
-                    total_budget,
+                    grp_budget,
                     salvage_value=sub['salvage_value'].to_numpy() if has_salvage else None,
                 )
                 result_df.loc[idx, out_col_name] = inv
                 spends.append(float(np.sum(inv * sub['purchase_cost'].to_numpy())))
             logger.info(
-                "Completed %d newsvendor problems in %.2fs (budget used min=%.2f, mean=%.2f, max=%.2f / %.2f)",
+                "Completed %d newsvendor problems in %.2fs (budget used min=%.2f, mean=%.2f, max=%.2f)",
                 len(groups),
                 time.perf_counter() - t0,
                 min(spends),
                 float(np.mean(spends)),
                 max(spends),
-                total_budget,
             )
             return result_df
 
+    scalar_budget = _resolve_group_budget(None, df)
     logger.info(
         "Solving multi-product newsvendor problem for %d products (budget=%.2f)...",
         len(df),
-        total_budget,
+        scalar_budget,
     )
     demand_distributions = df['demand_distribution']  # do not create a copy of this column
     selling_price = df['sell_price'].to_numpy()
@@ -245,7 +274,7 @@ def _solve_multi_product_newsvendor(
         selling_price,
         purchase_cost,
         shortage_penalty,
-        total_budget,
+        scalar_budget,
         salvage_value=salvage_value,
     )
     result_df[out_col_name] = inv
@@ -253,7 +282,7 @@ def _solve_multi_product_newsvendor(
         "Completed newsvendor problem in %.2fs (budget used=%.2f / %.2f, total units=%d)",
         time.perf_counter() - t0,
         float(np.sum(inv * purchase_cost)),
-        total_budget,
+        scalar_budget,
         int(np.sum(inv)),
     )
     return result_df

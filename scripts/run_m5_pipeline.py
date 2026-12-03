@@ -22,6 +22,7 @@ except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from probabilistic_modeling.models.forecasters import CatBoostQuantileForecaster, GLMForecaster, evaluate_quantile_forecasts
+from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
 from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
 from probabilistic_modeling.evaluation import evaluate_ddlt_calibration
 from probabilistic_modeling.inventory.simulation import resolve_target_inventory, simulate_inventory
@@ -68,11 +69,12 @@ def parse_args():
     )
     parser.add_argument(
         "--model",
-        choices=["glm", "glm_hurdle", "catboost"],
+        choices=["glm", "glm_hurdle", "catboost", "xgboost"],
         default=DEFAULT_MODEL,
         help=(
             f"Forecasting model: Poisson/negative-binomial GLMs ('glm'), zero-hurdle GLMs "
-            f"('glm_hurdle'), or CatBoost multi-quantile regression (default: {DEFAULT_MODEL})."
+            f"('glm_hurdle'), CatBoost multi-quantile ('catboost'), or GPU XGBoost multi-quantile ('xgboost') "
+            f"(default: {DEFAULT_MODEL})."
         ),
     )
     parser.add_argument(
@@ -146,8 +148,8 @@ def parse_args():
 
 
 def build_time_series(sales_df, calendar_df, prices_df, model, fit_historical_distributions=True):
-    """Builds the feature set. CatBoost uses native categorical features and rolling volatility features."""
-    is_catboost = model == "catboost"
+    """Builds the feature set. Tree models use native categorical features and rolling volatility features."""
+    is_catboost = model in ("catboost", "xgboost")
     ts = DiscreteTimeSeries(
         sales_df,
         ts_id_cols=['id', 'item_id', 'dept_id', 'cat_id', 'store_id', 'state_id'],
@@ -296,6 +298,18 @@ def main(
             models_dir = out_dir / f'glm_models{suffix}_{store_name}'
             forecaster.save(models_dir)
             logger.info("Saved GLM model bundle to %s and CSV metadata to %s", models_dir, model_path)
+        elif model == "xgboost":
+            forecaster = XGBoostQuantileForecaster(
+                quantiles=quantiles,
+                max_train_days=catboost_train_days or None,
+                xgboost_params={'n_estimators': catboost_iterations},
+            )
+            model_data = forecaster.fit(ts)
+            models_dir = out_dir / f'xgboost_models_{store_name}'
+            forecaster.save(models_dir)
+            fi_path = out_dir / f'feature_importance{suffix}_{store_name}.csv'
+            model_data.feature_importance().to_csv(fi_path, index=False)
+            logger.info("Saved XGBoost model bundle to %s and feature importances to %s", models_dir, fi_path)
         else:
             forecaster = CatBoostQuantileForecaster(
                 quantiles=quantiles,
@@ -320,7 +334,7 @@ def main(
             return_distribution=True,
             pred_first_day=False,
         )
-        if model == "catboost":
+        if model in ("catboost", "xgboost"):
             quantile_metrics.append(
                 evaluate_quantile_forecasts(
                     predictions, ts.target_cols, model_data.quantiles, group_cols=['store_id', 'cat_id']

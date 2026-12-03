@@ -70,6 +70,7 @@ from probabilistic_modeling import (
     EmpiricalQuantileForecaster,
     GLMForecaster,
     InventorySimulator,
+    XGBoostQuantileForecaster,
     build_m5_sections,
     compute_forecast_kings_target_inventory,
     compute_kings_target_inventory,
@@ -77,6 +78,7 @@ from probabilistic_modeling import (
     setup_logging,
     simulate_inventory,
 )
+from probabilistic_modeling.models.xgboost_quantile import resolve_xgboost_device
 from scripts.run_m5_experiments import (
     ALL_M5_STORES,
     DEFAULT_LEAD_TIME_PROFILES,
@@ -91,6 +93,7 @@ ALL_SIM_MODELS = (
     "glm",
     "glm_hurdle",
     "catboost",
+    "xgboost",
     "empirical_trailing",
     "empirical_seasonal",
 )
@@ -416,6 +419,29 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--xgboost-iterations",
+        type=int,
+        default=500,
+        help="Boosting iterations for XGBoostQuantileForecaster (default: 500).",
+    )
+    parser.add_argument(
+        "--xgboost-device",
+        type=str,
+        default="auto",
+        choices=["auto", "cuda", "gpu", "cpu"],
+        help="Device backend for XGBoostQuantileForecaster ('cuda', 'cpu', or 'auto'; default: auto).",
+    )
+    parser.add_argument(
+        "--xgboost-multi-strategy",
+        type=str,
+        default="multi_output_tree",
+        choices=["multi_output_tree", "one_output_per_tree"],
+        help=(
+            "Multi-quantile tree strategy for XGBoostQuantileForecaster ('multi_output_tree' grows shared "
+            "vector-leaf trees across all quantiles on GPU; default: multi_output_tree)."
+        ),
+    )
+    parser.add_argument(
         "--n-jobs",
         type=int,
         default=-1,
@@ -512,12 +538,22 @@ def main() -> None:
 
         resolved_cb_task_type = "GPU" if get_gpu_device_count() > 0 else "CPU"
 
+    resolved_xgb_device = resolve_xgboost_device(args.xgboost_device) if "xgboost" in models_to_run else "cpu"
+
     logger.info("=====================================================================")
     logger.info("Inventory Simulation Benchmark: King's Formula vs. DDLT Convolution")
     logger.info("  Stores                 : %s", stores_to_run)
     logger.info("  DDLT Models            : %s", models_to_run)
     if "catboost" in models_to_run:
         logger.info("  CatBoost Task Type     : %s (requested=%s)", resolved_cb_task_type, args.catboost_task_type)
+    if "xgboost" in models_to_run:
+        logger.info(
+            "  XGBoost Backend        : device=%s (requested=%s), multi_strategy=%s, iterations=%d",
+            resolved_xgb_device,
+            args.xgboost_device,
+            args.xgboost_multi_strategy,
+            args.xgboost_iterations,
+        )
     logger.info("  Target Quantiles       : %s", list(service_levels))
     logger.info("  Lead-Time Profiles     : %s", lt_profiles_to_run)
     logger.info(
@@ -556,7 +592,7 @@ def main() -> None:
     glm_phase_models = [
         m for m in models_to_run if m in ("glm", "glm_hurdle", "empirical_trailing", "empirical_seasonal")
     ]
-    cb_phase_models = [m for m in models_to_run if m == "catboost"]
+    cb_phase_models = [m for m in models_to_run if m in ("catboost", "xgboost")]
 
     for store_id in stores_to_run:
         sales_path = data_dir / f"sales_data_{store_id}.parquet"
@@ -963,6 +999,23 @@ def main() -> None:
                         )
                         forecaster.fit(ts_cb)
                         active_ts = ts_cb
+                    elif model_name == "xgboost":
+                        assert ts_cb is not None
+                        forecaster = XGBoostQuantileForecaster(
+                            quantiles=quantiles,
+                            xgboost_params={
+                                "n_estimators": args.xgboost_iterations,
+                                "learning_rate": 0.08,
+                                "max_depth": 6,
+                                "reg_lambda": 3.0,
+                                "device": resolved_xgb_device,
+                                "multi_strategy": args.xgboost_multi_strategy,
+                                "nthread": args.n_jobs,
+                                "verbose_eval": 100,
+                            },
+                        )
+                        forecaster.fit(ts_cb)
+                        active_ts = ts_cb
                     elif model_name == "empirical_trailing":
                         assert ts_glm is not None
                         forecaster = EmpiricalQuantileForecaster(
@@ -989,7 +1042,7 @@ def main() -> None:
                     pred_eval_df = forecaster.predict(active_ts, period=eval_period)
 
                     # 2a. Hybrid Policy: Forecast Cycle Stock (sum over E[L] + R days) + King's Safety Stock
-                    if (not args.no_forecast_kings) and model_name in ("glm", "glm_hurdle", "catboost"):
+                    if (not args.no_forecast_kings) and model_name in ("glm", "glm_hurdle", "catboost", "xgboost"):
                         fk_t0 = time.perf_counter()
                         mu_cols = [f"target_t_plus_{h}_mu" for h in range(args.horizon)]
                         fk_base = pd.merge(
@@ -1069,8 +1122,8 @@ def main() -> None:
                                 init_inv=init_inv,
                             )
 
-                            # Also record nearest-integer interpolated discrete quantile for GLM/Hurdle/CatBoost
-                            if model_name in ("glm", "glm_hurdle", "catboost"):
+                            # Also record nearest-integer interpolated discrete quantile for GLM/Hurdle/CatBoost/XGBoost
+                            if model_name in ("glm", "glm_hurdle", "catboost", "xgboost"):
                                 decided_round = resolve_target_inventory(
                                     ddlt_slim_df,
                                     policy="quantile",
@@ -1195,10 +1248,14 @@ def main() -> None:
         focus_iso = iso_df[
             iso_df["ddlt_policy"].isin(
                 [
+                    "fcst_kings_xgboost_ceil",
+                    "fcst_kings_xgboost_round",
                     "fcst_kings_catboost_ceil",
                     "fcst_kings_catboost_round",
                     "fcst_kings_glm_hurdle_ceil",
                     "fcst_kings_glm_hurdle_round",
+                    "ddlt_xgboost",
+                    "ddlt_xgboost_round",
                     "ddlt_catboost",
                     "ddlt_catboost_round",
                     "ddlt_glm_hurdle",

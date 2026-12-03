@@ -51,9 +51,14 @@ Every stage has a clear input/output contract, so you can enter or leave the pip
 │   │   └── probability_utils.py     # parametric fitting helpers (Poisson, NB, ...)
 │   ├── ddlt.py                      # Numba kernels + DDLTCalculator
 │   ├── time_series.py               # DiscreteTimeSeries + TimeSeriesFeatureSpec + SBC demand regimes
+│   ├── features/                    # opt-in feature engineering (see docs/FEATURE_ENGINEERING.md)
+│   │   ├── calendars/               # CalendarSource ABC + GregorianCalendar, HinduCalendar, EventCalendar
+│   │   ├── calendar_dimension.py    # CalendarDimension: date table + annual anchors + historical event context
+│   │   └── blocks.py                # FeatureBlock ABC + Calendar / DemandStats / AnnualLag / EventLift / Hierarchy blocks
 │   ├── models/
 │   │   ├── forecasters.py           # ProbabilisticForecaster, GLMForecaster, CatBoostQuantileForecaster, load_forecaster
 │   │   ├── catboost_quantile.py     # horizon stacking (HorizonStackSpec) + CatBoost MultiQuantile helpers & persistence
+│   │   ├── xgboost_quantile.py      # XGBoostQuantileForecaster (GPU vector-leaf multi-quantile + log1p base_margin)
 │   │   ├── catboost_count.py        # CatBoostCountForecaster (Poisson / NB2 / zero-hurdle count GBT)
 │   │   ├── router.py                # RegimeRouterForecaster (route SBC regimes to different models)
 │   │   ├── baseline.py              # EmpiricalQuantileForecaster (trailing / seasonal)
@@ -62,10 +67,12 @@ Every stage has a clear input/output contract, so you can enter or leave the pip
 │   │   ├── forecast_evaluation.py   # M5 sections, quantile WMAPE, forecast PIT, WSPL
 │   │   └── ddlt_calibration.py      # DDLT PIT / coverage / CRPS report
 │   ├── inventory/
+│   │   ├── economics.py             # hierarchical synthetic unit-economics & causal budget generator
 │   │   ├── newsvendor.py            # budget-constrained multi-product newsvendor
 │   │   └── simulation.py            # multi-period replenishment simulator + KPIs
 │   └── logging_utils.py
 ├── scripts/                         # runnable end-to-end M5 example + benchmarks
+│   ├── generate_m5_economic_scenarios.py
 │   ├── process_m5_dataset.py
 │   ├── run_m5_pipeline.py
 │   ├── run_m5_experiments.py        # multi-section forecasting / calibration benchmark
@@ -73,6 +80,8 @@ Every stage has a clear input/output contract, so you can enter or leave the pip
 ├── tests/                           # pytest suite (+ benchmarks against a legacy implementation)
 ├── docs/
 │   ├── DOCUMENTATION.md             # this file
+│   ├── FEATURE_ENGINEERING.md       # calendars, events, annual lags, feature blocks, Hindu calendar
+│   ├── SYNTHETIC_ECONOMICS_DESIGN.md # synthetic retail unit-economics & budget design guide
 │   └── slides/                      # LaTeX/Beamer presentation on the theory
 └── pyproject.toml
 ```
@@ -190,6 +199,32 @@ A fitted forecaster can be saved to a **self-contained directory bundle** that c
 - Optional down-sampling of zero-demand rows and trimming of leading zeros (products not yet launched).
 - Optional fitting of historical best-fit distributions per series, used when lead time + review period extends beyond the forecast horizon.
 
+#### 4.1.1 Feature blocks, calendars and events (`probabilistic_modeling.features`)
+
+Richer features are added with `ts.add_feature_block(block)`; each block is serialized into the feature specification and replayed automatically at inference time. The full guide is [`docs/FEATURE_ENGINEERING.md`](FEATURE_ENGINEERING.md).
+
+```mermaid
+flowchart TD
+    G["GregorianCalendar"] --> D["CalendarDimension (annual anchors + event context)"]
+    H["HinduCalendar"] --> D
+    E["EventCalendar"] --> D
+    D --> B1["CalendarFeatureBlock"]
+    D --> B2["AnnualLagBlock"]
+    D --> B3["EventLiftBlock"]
+    R["Raw demand history"] --> B2
+    R --> B3
+    R --> B4["DemandStatsBlock / HierarchyBlock"]
+    B1 --> P["Panel: SKU x location x date features"]
+    B2 --> P
+    B3 --> P
+    B4 --> P
+```
+
+- **Calendar sources**: Gregorian (Fourier seasonality, payday, month boundaries, public holidays), Hindu lunisolar (tithi, paksha, masa, adhika masa, Ekadashi, Navratri, Shravan, lunar phase, derived festival dates — built-in astronomical engine, no extra dependency) and events (pre/post windows, days to/since, per-event proximity, multi-day events, commercial events).
+- **Annual anchors**: for each target day the comparable date last year (or `k` years ago) by weekday (`d − 364`), Gregorian date, Hindu date (same masa + tithi) or festival-relative position, together with its historical event context.
+- **Event mismatch handling**: `is_event_day` (event this year) + `<anchor>_is_event` (event on the lag date) + explicit `event_new` / `event_lost` / `event_match` flags for GLMs, festival-aligned lags, event-excluded "normal-day" baselines and shrunk historical event lifts.
+- **Extra demand dynamics and hierarchy features**: rolling median / max / EWMA / non-zero mean / CV / mean ratios; category-level mean, growth and SKU share.
+
 ### 4.2 Count-regression GLMs (`GLMForecaster`)
 
 For each training group (e.g. store × category × overdispersion flag) and each horizon:
@@ -202,7 +237,8 @@ Strengths: fast, interpretable coefficients, naturally produces discrete distrib
 
 ### 4.3 CatBoost multi-quantile regression (`CatBoostQuantileForecaster`)
 
-- **One global model across all horizons.** The *H* horizons are stacked into one long panel of `(origin row, horizon)` pairs, and a single CatBoost model is trained with the **`MultiQuantile` loss** (sum of pinball losses over the full quantile grid) on all of them per partition group.
+- **One global model across all horizons.** The *H* horizons are stacked into one long panel of `(origin row, horizon)` pairs, and on CPU (`task_type="CPU"`, default) a single CatBoost model is trained with the **`MultiQuantile` loss** (sum of pinball losses over the full quantile grid) on all of them per partition group.
+- **GPU single-quantile ensemble (`task_type="GPU"`).** Because CatBoost's CUDA backend does not support `MultiQuantile`, passing `catboost_params={"task_type": "GPU"}` automatically fits a `GPUQuantileEnsemble` of *K* independent `Quantile:alpha=<q>` models (`boosting_type="Plain"`, `leaf_estimation_method="Exact"`, `max_ctr_complexity=1`, `1e-4` zero-tie jitter) over a single shared quantized `Pool`. Note that this GPU ensemble differs structurally from the CPU `MultiQuantile` model because each quantile level chooses its own tree splits rather than sharing one tree topology across all quantiles.
 - **Target-day covariate alignment** (`HorizonStackSpec`): future-known feature families (`sell_price`, `is_event`, `snap`, `event_type`, `day_of_month` and their `_lag_minus_<h>` leads) collapse into a single column holding the value on day *t + h*; relative price deviations (`sell_price_rel_28`) and integer weekdays are shifted to the target day; `horizon` and `horizon_mod_7` are added as features.
 - **Staggered zero-target thinning** (`stacked_zero_subsample_frac`, default 0.25): all positive targets are kept, zero targets are strided with a horizon-dependent offset and reweighted so the total zero weight is unchanged.
 - Native categorical handling (item, department, category, weekday, event type), leak-free temporal validation split for early stopping, optional rolling training window.
@@ -221,7 +257,15 @@ Uses the same stacked multi-horizon panel but outputs an exact count distributio
 
 Predictions use the GLM column contract (`_mu`, `_alpha`, `_pi`, `_lambda`), so DDLT, quantiles and PIT reuse the exact GLM Numba kernels. On the 100-SKU benchmark the hurdle-NB variant is the best count GBT (WSPL 0.512 vs 0.509 for the multi-quantile model) with well-calibrated DDLT; plain Poisson is too narrow and not recommended.
 
-#### 4.3.2 Demand regimes and routing
+#### 4.3.2 GPU Multi-Quantile XGBoost (`XGBoostQuantileForecaster`)
+
+CatBoost's CUDA backend does not support `MultiQuantile`, forcing GPU runs to train *K* separate single-quantile ensembles (`GPUQuantileEnsemble`). `XGBoostQuantileForecaster` (`models/xgboost_quantile.py`) solves this natively on GPU using XGBoost 2.0+/3.x:
+
+- **Single vector-leaf multi-quantile tree ensemble (`objective="reg:quantileerror"`, `multi_strategy="multi_output_tree"`).** All *K* quantile levels share one tree structure per boosting round on CUDA (`tree_method="hist", device="cuda"`), eliminating structural quantile crossover while fitting a full 3,049-SKU store (~4.4M stacked rows, 13 quantiles) in ~46s on an 8 GB GPU (RTX 4060 Ti) — ~6× faster than CatBoost's GPU ensemble and ~15–20× faster than CPU `MultiQuantile`.
+- **Exact monotone `log1p` equivariance + two-regime `base_margin` anchoring.** Because $Q_\tau(\log(1 + Y) \mid X) = \log(1 + Q_\tau(Y \mid X))$ holds with zero Jensen bias, targets are trained on the `log1p` scale and anchored per row to the trailing baseline (`rolling_mean_28`) plus learned zero-regime ($m_i \le 0$) and active-regime ($m_i > 0$) empirical log-residual quantile offsets, preventing extreme quantiles (`q=0.99`) from getting stranded on heterogeneous assortments.
+- Reuses `HorizonStackSpec`, native GPU categoricals (`enable_categorical=True`), `.ubj` + JSON persistence, `load_forecaster`, and `predict_from_raw`.
+
+#### 4.3.3 Demand regimes and routing
 
 `classify_demand_regimes` labels each series with its Syntetos–Boylan–Croston regime (smooth, erratic, intermittent, lumpy) from the training window (ADI ≥ 1.32 → intermittent side, CV² ≥ 0.49 → erratic side). Regimes are attached to `series_metadata`, used for regime-stratified WMAPE / PIT / WSPL, as GLM partitions, and by `RegimeRouterForecaster`, which fits a primary model on non-intermittent series and routes intermittent series to a cheaper model (e.g. hurdle GLM or empirical quantiles).
 
@@ -274,9 +318,9 @@ flowchart LR
 ```
 
 - **Order-up-to rule**: on review days, order max(0, target − inventory position), where inventory position = on-hand + in-transit − backlog.
-- **Lead times**: sampled from the lead-time distribution (or fixed at its mean/median, or a constant).
+- **Lead times**: sampled from the lead-time distribution (or fixed at its mean/median, a constant, or pre-sampled once via `InventorySimulator.sample_lead_times` and passed as `lead_times=...` so multiple policies share identical per-`(item, day)` realizations).
 - **Unmet demand**: lost (retail default) or backordered.
-- **Initial stock**: the first day's target, zero, a constant, or a per-item array.
+- **Initial stock & warm-up (`warmup_days`)**: initial stock can be the first day's target, zero, a constant, or a per-item array; setting `warmup_days > 0` runs full replenishment physics over the leading `warmup_days` periods to populate steady-state on-hand and in-transit pipeline stock while excluding warm-up days from `trajectory_df` and all reported KPIs (`warmup_trajectory_df` retains the burn-in trace).
 - **Monte Carlo**: optionally repeat the simulation over many lead-time draws to obtain KPI uncertainty bands (mean, std, 5th/95th percentiles).
 
 **Outputs.** A daily trajectory per item (opening stock, arrivals, inventory position, order, lead time drawn, demand, sold, lost sales, closing stock, in-transit, plus revenue / purchase spend / holding cost / shortage cost / profit when economics are present) and KPI tables overall, per group and per item:
@@ -377,6 +421,26 @@ forecaster.fit(ts)
 predictions = forecaster.predict(ts)
 ```
 
+### Tutorial 2b — Festival-aware features (calendars, annual lags, events)
+
+1. Describe the calendars once: `GregorianCalendar(...)`, `HinduCalendar(latitude, longitude)` and an `EventCalendar` with your promotion / festival table (or `hindu_festivals=HinduCalendar(...)` to derive Diwali, Holi, Navratri, ...).
+2. Combine them in a `CalendarDimension(sources, anchors=("weekday", "gregorian", "hindu", "festival"), anchor_years=(1, 2))`.
+3. Add blocks to the time series: `CalendarFeatureBlock` (target-day calendar columns), `AnnualLagBlock` (multi-calendar annual lags with event context and event-excluded baselines), `EventLiftBlock` (smoothed historical festival lift), `DemandStatsBlock`, `HierarchyBlock`.
+4. Pass at least ~400 days (per anchor year) of sales history, both for training and to `predict_from_raw`.
+
+```python
+from probabilistic_modeling.features import (GregorianCalendar, HinduCalendar, EventCalendar,
+    CalendarDimension, CalendarFeatureBlock, AnnualLagBlock, EventLiftBlock)
+
+hindu = HinduCalendar()
+dim = CalendarDimension([GregorianCalendar(), hindu,
+                         EventCalendar(events=promos_df, hindu_festivals=hindu, track_events=["diwali"])])
+ts.add_feature_block(CalendarFeatureBlock(dim, columns=["day_of_week", "tithi", "event_name", "days_to_diwali"]),
+                     calendar_df=calendar_df)   # calendar_df maps integer `day` -> `date` (first block only)
+ts.add_feature_block(AnnualLagBlock(dim, windows=(7,)))
+ts.add_feature_block(EventLiftBlock(dim, hierarchy_col="cat_id"))
+```
+
 ### Tutorial 3 — Save a model and reuse it for many predictions
 
 1. After fitting, call `save(directory)` on the forecaster.
@@ -446,6 +510,7 @@ Typical adaptations:
 
 - `python -m pytest -q` runs the suite (the `src/` directory is put on the path automatically via `pyproject.toml`). Machine-dependent timing tests carry the `benchmark` marker and are skipped by default; run them with `python -m pytest -m benchmark -s`.
 - Tests cover quantile reconstruction, distribution algebra, DDLT calculation, newsvendor optimisation, forecaster save/load/predict-from-raw, logging, and inventory-simulation conservation identities (stock balance, sold + lost = demand, order-up-to consistency, carry-over between days).
+- `tests/test_feature_engineering.py` checks published Hindu festival dates (2022–2025) and adhika masa, event windows, annual-anchor mapping and event-mismatch flags, horizon alignment, absence of look-ahead leakage (perturbing future demand leaves origin features unchanged), spec replay, and GLM / CatBoost training with feature blocks.
 - `tests/test_ddlt_benchmark.py` checks numerical equivalence and speed against a legacy pure-NumPy implementation; run with `-s` to print timings.
 
 ---
@@ -455,6 +520,8 @@ Typical adaptations:
 - Lead-time and economic inputs in the M5 example are **synthetic**.
 - Daily demands within the lead time are treated as independent when convolving.
 - The simulation does not (yet) enforce budget, capacity, or minimum-order-quantity constraints on replenishment orders.
+- Feature engineering: region-keyed event calendars, spline bases for `days_to_event`, calendar-similarity-weighted demand, promotion / stock-out lag context and brand/city-level event lifts are not implemented yet (status table in [`FEATURE_ENGINEERING.md`](FEATURE_ENGINEERING.md#9-feature-catalogue-what-is-implemented)). Built-in Hindu festival dates can differ by a day from regional almanacs; override them with an explicit event table where it matters.
+- Target-day aligned blocks create one column per horizon; with many anchors and context columns, memory grows as `rows × features × H` (stored as `float32`). Select only the columns you need.
 - Planned: rolling-origin backtesting, GLM vs CatBoost decision benchmarking, additional model families, and richer replenishment policies.
 
 ---
@@ -474,4 +541,7 @@ Typical adaptations:
 | **Pinball loss** | Proper scoring rule for a single quantile. |
 | **CRPS** | Continuous ranked probability score — proper scoring rule for a full distribution. |
 | **WMAPE** | Weighted mean absolute percentage error. |
+| **Tithi / masa / paksha** | Hindu lunar day (1–30), lunar month and fortnight (Shukla = waxing, Krishna = waning). |
+| **Adhika masa** | Intercalary lunar month inserted roughly every 2.7 years to keep the lunisolar calendar aligned with the seasons. |
+| **Annual anchor** | The past date considered comparable to a target date (same weekday, Gregorian date, Hindu date, or festival-relative position). |
 

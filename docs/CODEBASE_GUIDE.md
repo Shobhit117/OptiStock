@@ -24,11 +24,13 @@ For mathematical modeling background and CLI recipes, see also [`docs/DOCUMENTAT
    - [4.2 `distributions/quantile.py`](#42-distributionsquantilepy)
    - [4.3 `distributions/probability_utils.py`](#43-distributionsprobability_utilspy)
    - [4.4 `time_series.py`](#44-time_seriespy)
+     - [4.4.1 `features/`](#441-features--calendars-calendar-dimension--feature-blocks)
    - [4.5 `models/forecasters.py`](#45-modelsforecasterspy)
    - [4.6 `models/catboost_quantile.py`](#46-modelscatboost_quantilepy)
      - [4.6.1 `models/catboost_count.py`](#461-modelscatboost_countpy)
-     - [4.6.2 `models/router.py`](#462-modelsrouterpy)
-     - [4.6.3 `models/legacy.py`](#463-modelslegacypy)
+     - [4.6.2 `models/xgboost_quantile.py`](#462-modelsxgboost_quantilepy)
+     - [4.6.3 `models/router.py`](#463-modelsrouterpy)
+     - [4.6.4 `models/legacy.py`](#464-modelslegacypy)
    - [4.7 `models/baseline.py`](#47-modelsbaselinepy)
    - [4.8 `evaluation/ddlt_calibration.py`](#48-evaluationddlt_calibrationpy)
    - [4.9 `inventory/newsvendor.py`](#49-inventorynewsvendorpy)
@@ -288,6 +290,29 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 | [`DiscreteTimeSeries`](../src/probabilistic_modeling/time_series.py) | Balanced panel builder with leak-free lags, 1-step-shifted rolling windows, boundary-masked multi-horizon targets, pre-launch zero trimming, and negative-lag future covariates. | Primary training/backtesting data pipeline (`scripts/run_m5_pipeline.py`). | Guarantees zero look-ahead leakage between training and test periods and provides a unified schema for all forecasters. |
 | [`compute_lead_time_demand(...)`](../src/probabilistic_modeling/time_series.py) | Functional dispatcher routing DDLT requests to `ProbabilisticForecaster.compute_ddlt`. | Top-level package export, scripts, and tests. | Single function signature supporting `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. |
 | [`compute_distribution_dict(df, value, keys, method)`](../src/probabilistic_modeling/time_series.py) | Groups `df` by `keys` and fits a `DiscreteDistribution` per group on `df[value]`. | `scripts/run_m5_pipeline.py` (fitting store lead-time distributions). | Converts raw historical shipment logs into a dictionary of `DiscreteDistribution` objects keyed by `store_id`. |
+| [`DiscreteTimeSeries.add_feature_block(block, calendar_df)`](../src/probabilistic_modeling/time_series.py) | Applies a `FeatureBlock` and appends its config to `feature_spec.block_specs`. | User pipelines; replayed by `TimeSeriesFeatureSpec.transform`. | Single extension point for all calendar / event / annual-lag / hierarchy features with automatic persistence. |
+
+---
+
+### 4.4.1 [`features/`](../src/probabilistic_modeling/features/) — calendars, calendar dimension & feature blocks
+
+See [`FEATURE_ENGINEERING.md`](FEATURE_ENGINEERING.md) for concepts and the feature catalogue.
+
+| Symbol | What It Does | Where It Is Used | Why It Is Needed |
+| :--- | :--- | :--- | :--- |
+| [`CalendarSource`, `register_source`, `source_from_config`](../src/probabilistic_modeling/features/calendars/base.py) | ABC for date-level calendars (`build(dates)`, `params()`, `categorical_columns()`) + registry for JSON round-trips. | All calendar implementations, `CalendarDimension.from_config`. | Makes calendars pluggable and reproducible from saved feature specs. |
+| [`GregorianCalendar`](../src/probabilistic_modeling/features/calendars/gregorian.py) | Weekday, weekend, date parts, annual Fourier terms, month start/end, payday distances, public holidays. | `CalendarDimension`. | Civil-calendar seasonality and salary-cycle effects. |
+| [`HinduCalendar`](../src/probabilistic_modeling/features/calendars/hindu.py) | Vectorized Meeus Sun/Moon longitudes, Lahiri ayanamsa, NOAA sunrise; tithi at sunrise, amanta/purnimanta masa, adhika masa, Hindu year, lunar phase, Ekadashi / Navratri / Shravan flags; `festival_events()` from `FestivalRule`s. | `CalendarDimension`, `EventCalendar(hindu_festivals=...)`. | Lunisolar consumption patterns and moving festivals without external dependencies. |
+| [`FestivalRule`, `DEFAULT_FESTIVAL_RULES`](../src/probabilistic_modeling/features/calendars/hindu.py) | (masa, tithi, observance time, duration, offset) or solar-ingress rules for ~20 festivals. | `HinduCalendar.festival_events`. | Declarative, extensible festival definitions (Bhadra-aware Holika Dahan, 6-ghati Raksha Bandhan rule). |
+| [`EventCalendar`](../src/probabilistic_modeling/features/calendars/events.py) | Explicit + derived event occurrences → event day, name/type, count, duration, day index, days to/since, pre/post windows, phase, affected flag, tracked-event signed distances, trailing event fraction; `instances()`. | `CalendarDimension`, `AnnualLagBlock`, `EventLiftBlock`. | Replaces a single `is_event` flag by event-response-curve features. |
+| [`CalendarDimension`](../src/probabilistic_modeling/features/calendar_dimension.py) | Merges sources into one date table; adds weekday / Gregorian / Hindu / festival annual anchors for `k` years with historical event context (`is_event`, `event_new`, `event_lost`, `event_match`, `event_transition`, `weekday_match`, `payday_match`). | All calendar-driven blocks. | Central "date mappings and event context" layer; precomputed once per date, not per SKU. |
+| [`FeatureBlock`, `register_block`, `feature_block_from_config`](../src/probabilistic_modeling/features/blocks.py) | ABC (`compute`, `params`, `apply`, `to_config`) + registry. | `DiscreteTimeSeries.add_feature_block`, `TimeSeriesFeatureSpec.transform`. | Uniform extension point with persistence. |
+| [`PeriodDateMapper`, `PanelGrid`, `_attach`](../src/probabilistic_modeling/features/blocks.py) | Period→date mapping; dense `series × date` demand grid with prefix sums; attaches matrices as origin or horizon-aligned (`<name>_lag_minus_<h>`) columns and registers `target_horizon_map`. | Every block. | O(1) window sums and vectorized gathers; exact compatibility with per-horizon GLMs and stacked CatBoost. |
+| [`CalendarFeatureBlock`](../src/probabilistic_modeling/features/blocks.py) | Attaches dimension columns at target days. | User pipelines. | Future-known calendar covariates for every horizon. |
+| [`DemandStatsBlock`](../src/probabilistic_modeling/features/blocks.py) | Rolling median/max/CV/zero-freq, EWMA, non-zero mean, mean ratios on shifted demand. | User pipelines. | Remaining short-term dynamics features (hurdle magnitude / intermittency). |
+| [`AnnualLagBlock`](../src/probabilistic_modeling/features/blocks.py) | Demand at anchor dates, centred window means, event-excluded normal means, zero frequency, window event fraction, anchor context; leakage guard. | User pipelines. | Multi-calendar seasonal memory robust to moving festivals. |
+| [`EventLiftBlock`](../src/probabilistic_modeling/features/blocks.py) | Per-occurrence, per-phase log-lifts vs. normal baseline; averages previous occurrences and shrinks to hierarchy lift. | User pipelines. | Learned SKU-specific festival sensitivity instead of manual spike factors. |
+| [`HierarchyBlock`](../src/probabilistic_modeling/features/blocks.py) | Group-level trailing mean, growth, SKU share. | User pipelines. | Borrow strength for sparse / new SKUs. |
 
 ---
 
@@ -331,7 +356,18 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 
 ---
 
-### 4.6.2 [`models/router.py`](../src/probabilistic_modeling/models/router.py)
+### 4.6.2 [`models/xgboost_quantile.py`](../src/probabilistic_modeling/models/xgboost_quantile.py)
+
+| Symbol | What It Does | Where It Is Used | Why It Is Needed |
+| :--- | :--- | :--- | :--- |
+| [`XGBoostQuantileForecaster`](../src/probabilistic_modeling/models/xgboost_quantile.py) | GPU-accelerated global multi-horizon XGBoost quantile forecaster (`reg:quantileerror`, `multi_strategy="multi_output_tree"`, `enable_categorical=True`) reusing `HorizonStackSpec`. | `scripts/run_kings_vs_ddlt_experiment.py`, `scripts/run_m5_experiments.py`, `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_xgboost`. | True single-model vector-leaf multi-quantile training on CUDA GPUs (~6× faster than CatBoost's 13-model GPU ensemble on 8 GB VRAM, with zero structural quantile crossovers). |
+| [`_fit_two_regime_margin_offsets` & `_compute_base_margin`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Learns zero-regime ($m_i \le 0$) and active-regime ($m_i > 0$) empirical log-residual quantile offsets relative to `rolling_mean_<w>` for `QuantileDMatrix(..., base_margin=...)`. | `train_xgboost_quantile_stacked`, `predict_xgboost_quantile`. | Pairs exact monotone `log1p` quantile equivariance with per-SKU scale anchoring so upper quantiles (`q=0.99`) calibrate cleanly across 4 orders of magnitude in SKU velocity. |
+| [`prepare_xgboost_features`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Casts numericals to `float32` and aligns string `pd.Categorical` columns to the learned training category vocabulary (mapping unseen inference categories to `-1`). | Training and batched `DMatrix` prediction. | Guarantees bit-for-bit category code consistency on subset or unseen-SKU inference frames without Pandas deprecation warnings. |
+| [`XGBoostQuantileModel` & `XGBoostBoosterBundle`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Serializable containers storing `.ubj` binaries, `HorizonStackSpec`, category vocabularies, `base_margin` offsets, and `feature_importance()`. | `XGBoostQuantileForecaster.model`, `load_forecaster`. | Self-contained `.ubj` + JSON persistence compatible with `load_forecaster` and `predict_from_raw`. |
+
+---
+
+### 4.6.3 [`models/router.py`](../src/probabilistic_modeling/models/router.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
@@ -339,7 +375,7 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 
 ---
 
-### 4.6.3 [`models/legacy.py`](../src/probabilistic_modeling/models/legacy.py)
+### 4.6.4 [`models/legacy.py`](../src/probabilistic_modeling/models/legacy.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |

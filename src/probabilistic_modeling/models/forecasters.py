@@ -2768,6 +2768,10 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
             from probabilistic_modeling.models.catboost_count import CatBoostCountForecaster
 
             return CatBoostCountForecaster.load(out_path)
+        if f_type == "xgboost":
+            from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
+
+            return XGBoostQuantileForecaster.load(out_path)
         if f_type == "legacy_per_horizon_catboost":
             from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
 
@@ -2789,6 +2793,10 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
 
             return LegacyPerHorizonCatBoostForecaster.load(out_path)
         return CatBoostQuantileForecaster.load(out_path)
+    if (out_path / "xgboost_meta.json").exists():
+        from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
+
+        return XGBoostQuantileForecaster.load(out_path)
     if (out_path / "glm_meta.json").exists():
         return GLMForecaster.load(out_path)
     raise FileNotFoundError(f"No recognized forecaster bundle found in {out_path}.")

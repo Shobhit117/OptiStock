@@ -16,6 +16,7 @@ dependencies = [
     "matplotlib",
     "numba",
     "catboost",
+    "xgboost",
 ]
 
 [project.optional-dependencies]
