@@ -46,7 +46,7 @@ Accuracy and caveats
   derived dates against an official almanac for your region, or pass an explicit festival
   table to :class:`EventCalendar` (which always takes precedence in your own pipeline).
 - For a full astronomical engine (Swiss Ephemeris) see the optional libraries listed in
-  ``docs/FEATURE_ENGINEERING.md``.
+  ``docs/guides/feature-engineering.md``.
 """
 from __future__ import annotations
 

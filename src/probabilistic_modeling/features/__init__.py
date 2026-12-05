@@ -1,7 +1,7 @@
 """
 Feature engineering building blocks.
 
-Architecture (mirrors ``docs/FEATURE_ENGINEERING.md``)::
+Architecture (mirrors ``docs/guides/feature-engineering.md``)::
 
     GregorianCalendar   HinduCalendar   EventCalendar        <- calendar sources
                  \\           |           /
