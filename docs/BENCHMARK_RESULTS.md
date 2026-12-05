@@ -1077,4 +1077,15 @@ python scripts/run_kings_vs_ddlt_experiment.py `
   --resume
 ```
 
+---
+
+## 14. Multi-Product Newsvendor Economic Cost & Budget-Tightness Simulations
+
+See **[`docs/NEWSVENDOR_COST_SIMULATION_RESULTS.md`](NEWSVENDOR_COST_SIMULATION_RESULTS.md)** for the full 6,720-simulation dollar-cost benchmark (`CA_1`, `TX_1`, `WI_1` — all 9,147 SKUs $\times$ 2 rolling sections $\times$ 7 lead-time profiles $\times$ 5 synthetic economic scenarios $\times$ 4 working-capital budget regimes) comparing:
+1. `nv_ddlt_glm_hurdle` / `nv_ddlt_glm_hurdle_round` (`GLMForecaster` hurdle NB2 + DDLT convolution)
+2. `nv_ddlt_xgboost` / `nv_ddlt_xgboost_round` (GPU `XGBoostQuantileForecaster` + DDLT convolution)
+3. `nv_kings_ceil` / `nv_kings_round` (Pure King's Formula passed to the Lagrangian multi-product newsvendor solver)
+4. `nv_xgb_mean_kings_ceil` / `nv_xgb_mean_kings_round` (GPU `XGBoostMeanForecaster` + King's Formula passed to the Lagrangian multi-product newsvendor solver)
+
+
 

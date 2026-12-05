@@ -2160,7 +2160,21 @@ class GLMForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
-        predictions = self.predict(ts, df=df, model=model if model is not None else model_data, period=period)
+        expected_targets = self.model.target_cols if self.model is not None else self.target_cols_
+        expected_glm_cols = (
+            [f"{t}_mu" for t in expected_targets] + [f"{t}_alpha" for t in expected_targets]
+            if expected_targets
+            else []
+        )
+        if (
+            df is not None
+            and period is None
+            and expected_glm_cols
+            and all(c in df.columns for c in expected_glm_cols)
+        ):
+            predictions = df.copy()
+        else:
+            predictions = self.predict(ts, df=df, model=model if model is not None else model_data, period=period)
         _, target_cols, _, period_col = self._resolve_inference_inputs(
             ts=ts,
             df=predictions,
@@ -2778,6 +2792,10 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
             from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
 
             return XGBoostQuantileForecaster.load(out_path)
+        if f_type == "xgboost_mean":
+            from probabilistic_modeling.models.xgboost_mean import XGBoostMeanForecaster
+
+            return XGBoostMeanForecaster.load(out_path)
         if f_type == "legacy_per_horizon_catboost":
             from probabilistic_modeling.models.legacy import LegacyPerHorizonCatBoostForecaster
 
@@ -2803,6 +2821,10 @@ def load_forecaster(out_dir: Path | str) -> ProbabilisticForecaster:
         from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
 
         return XGBoostQuantileForecaster.load(out_path)
+    if (out_path / "xgboost_mean_meta.json").exists():
+        from probabilistic_modeling.models.xgboost_mean import XGBoostMeanForecaster
+
+        return XGBoostMeanForecaster.load(out_path)
     if (out_path / "glm_meta.json").exists():
         return GLMForecaster.load(out_path)
     raise FileNotFoundError(f"No recognized forecaster bundle found in {out_path}.")

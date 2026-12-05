@@ -14,7 +14,13 @@ from probabilistic_modeling.inventory.economics import (
     summarize_economic_scenario,
     validate_economic_dataframe,
 )
-from probabilistic_modeling.inventory.newsvendor import solve_multi_product_newsvendor
+from probabilistic_modeling.inventory.newsvendor import (
+    PackedDDLTBundle,
+    solve_kings_newsvendor_matrix,
+    solve_multi_product_newsvendor,
+    solve_multi_product_newsvendor_kings,
+    solve_packed_newsvendor_matrix,
+)
 from probabilistic_modeling.inventory.simulation import (
     InventorySimulationResult,
     InventorySimulator,
@@ -34,6 +40,7 @@ __all__ = [
     "EconomicScenarioSpec",
     "InventorySimulationResult",
     "InventorySimulator",
+    "PackedDDLTBundle",
     "SCENARIO_SPECS",
     "UNCONSTRAINED_BUDGET_SENTINEL",
     "attach_dynamic_economics",
@@ -44,7 +51,10 @@ __all__ = [
     "generate_economic_scenario_suite",
     "resolve_target_inventory",
     "simulate_inventory",
+    "solve_kings_newsvendor_matrix",
     "solve_multi_product_newsvendor",
+    "solve_multi_product_newsvendor_kings",
+    "solve_packed_newsvendor_matrix",
     "summarize_economic_scenario",
     "validate_economic_dataframe",
 ]

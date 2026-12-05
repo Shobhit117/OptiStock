@@ -48,7 +48,10 @@ from probabilistic_modeling.ddlt import (
     _pmf_quantile_scalar_numba,
 )
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
-from probabilistic_modeling.inventory.newsvendor import _solve_multi_product_newsvendor
+from probabilistic_modeling.inventory.newsvendor import (
+    _solve_multi_product_newsvendor,
+    _solve_multi_product_newsvendor_kings,
+)
 from probabilistic_modeling.time_granularity import parse_time_granularity
 
 logger = logging.getLogger(__name__)
@@ -988,10 +991,19 @@ def resolve_target_inventory(
         out["shortage_penalty"] = out["shortage_cost"]
 
     policy_norm = policy.lower().strip()
-    if policy_norm not in ("auto", "quantile", "kings", "forecast_kings", "newsvendor", "precomputed"):
+    if policy_norm not in (
+        "auto",
+        "quantile",
+        "kings",
+        "forecast_kings",
+        "newsvendor",
+        "newsvendor_kings",
+        "newsvendor_forecast_kings",
+        "precomputed",
+    ):
         raise ValueError(
             f"Unsupported policy '{policy}'. Choose from 'auto', 'quantile', 'kings', "
-            f"'forecast_kings', 'newsvendor', 'precomputed'."
+            f"'forecast_kings', 'newsvendor', 'newsvendor_kings', 'newsvendor_forecast_kings', 'precomputed'."
         )
 
     if policy_norm == "auto":
@@ -1054,6 +1066,54 @@ def resolve_target_inventory(
             freq=freq,
         )
 
+    if policy_norm in ("newsvendor_kings", "newsvendor_forecast_kings"):
+        if budget is None:
+            raise ValueError(f"'budget' must be provided when policy='{policy_norm}'.")
+        missing_econ = [c for c in ("sell_price", "purchase_cost", "shortage_penalty") if c not in out.columns]
+        if missing_econ:
+            raise ValueError(f"Economic columns {missing_econ} are required when policy='{policy_norm}'.")
+        if not isinstance(kings_rounding, str) or kings_rounding.strip().lower() not in ("ceil", "round"):
+            raise ValueError(f"kings_rounding must be 'ceil' or 'round' when policy='{policy_norm}'.")
+
+        mu_lt, var_lt = _lead_time_mean_var_vectors(out, lead_time, lead_time_keys)
+        exposure_mean = mu_lt + float(cycle_time)
+        eff_sp = int(seasonal_period) if seasonal_period is not None else parse_time_granularity(freq).primary_seasonal_period
+        hist_method = "trailing" if kings_method.lower().strip() == "model" else kings_method.lower().strip()
+        mu_d, std_d = _compute_historical_demand_moments(
+            out=out,
+            history=history,
+            ts_id_cols=ts_id_cols,
+            period_col=period_col,
+            var_col=var_col,
+            window=kings_window,
+            method_norm=hist_method,
+            seasonal_period=eff_sp,
+        )
+        sigma_king = np.sqrt(np.maximum(0.0, exposure_mean * (std_d ** 2) + var_lt * (mu_d ** 2)))
+        if policy_norm == "newsvendor_forecast_kings":
+            mu_ddlt = _sum_forecast_over_exposure(
+                out,
+                exposure_mean=exposure_mean,
+                forecast_cols=forecast_cols,
+                forecast_prefix=forecast_prefix,
+                forecast_suffix=forecast_suffix,
+            )
+            out["forecast_cycle_stock"] = mu_ddlt
+        else:
+            mu_ddlt = exposure_mean * mu_d
+            out["kings_cycle_stock"] = mu_ddlt
+        out["kings_sigma"] = sigma_king
+        nv_budget = budget if isinstance(budget, dict) else float(budget)
+        return _solve_multi_product_newsvendor_kings(
+            out,
+            mu_ddlt=mu_ddlt,
+            sigma_king=sigma_king,
+            total_budget=nv_budget,
+            out_col_name=target_col,
+            group_cols=group_cols,
+            rounding=kings_rounding.strip().lower(),
+        )
+
     if dist_col not in out.columns:
         if target_col in out.columns and policy_norm == "quantile":
             logger.info("'%s' not present; using existing '%s' column.", dist_col, target_col)
@@ -1092,8 +1152,17 @@ def resolve_target_inventory(
     if budget is None:
         raise ValueError("'budget' must be provided when policy='newsvendor'.")
     nv_budget = budget if isinstance(budget, dict) else float(budget)
+    nv_rounding = (
+        quantile_rounding.strip().lower()
+        if isinstance(quantile_rounding, str) and quantile_rounding.strip().lower() in ("ceil", "round")
+        else "ceil"
+    )
     return _solve_multi_product_newsvendor(
-        out, total_budget=nv_budget, out_col_name=target_col, group_cols=group_cols
+        out,
+        total_budget=nv_budget,
+        out_col_name=target_col,
+        group_cols=group_cols,
+        quantile_rounding=nv_rounding,
     )
 
 

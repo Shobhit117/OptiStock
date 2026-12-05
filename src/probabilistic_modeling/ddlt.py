@@ -1182,12 +1182,17 @@ def _quantiles_to_pmf_numba(
     theta = (q[k_len - 1] - q[k_len - 2]) / np.log((1.0 - levels[k_len - 2]) / (1.0 - levels[k_len - 1]))
     if tol < 1.0 - levels[k_len - 1]:
         q_upper = q[k_len - 1] + theta * np.log((1.0 - levels[k_len - 1]) / tol)
+        # Guard against explosive log-scale upper-tail extrapolation on noisy extreme quantiles:
+        safe_tail_cap = max(q[k_len - 1] + 50.0, 4.0 * q[k_len - 1])
+        if q_upper > safe_tail_cap:
+            q_upper = safe_tail_cap
     else:
         q_upper = q[k_len - 1]
 
     y_max = int(np.floor(q_upper + 0.5))
-    if max_support >= 0 and y_max > max_support:
-        y_max = max_support
+    eff_cap = _QUANTILE_PMF_MAX_SUPPORT if max_support < 0 else max_support
+    if eff_cap >= 0 and y_max > eff_cap:
+        y_max = eff_cap
     if y_max < 0:
         y_max = 0
 
@@ -1334,10 +1339,10 @@ def _ddlt_from_quantiles_row_numba(
     return _random_sum_aligned_numba(lt_pmf, lt_min, rv_pmfs, rv_mins, 1, tail_tol)
 
 
-# Hard cap on the number of support bins (50 million) when dynamically growing a Poisson/NB2
-# PMF array in `_count_pmf_truncated_numba`, guarding against runaway allocations if extreme
-# parameters are passed.
-_COUNT_PMF_MAX_SUPPORT = 50_000_000
+# Hard caps on daily PMF support bins (10,000 units/day; >13x M5's global max daily sale of 760)
+# to prevent runaway multi-gigabyte FFT convolution allocations on extreme outlier parameters.
+_QUANTILE_PMF_MAX_SUPPORT = 10_000
+_COUNT_PMF_MAX_SUPPORT = 10_000
 
 
 @njit(cache=True)
