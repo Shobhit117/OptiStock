@@ -40,6 +40,7 @@ import numpy as np
 import pandas as pd
 
 from probabilistic_modeling.distributions.quantile import rearrange_quantiles, validate_quantile_levels
+from probabilistic_modeling.time_granularity import parse_time_granularity
 
 if TYPE_CHECKING:
     from probabilistic_modeling.time_series import DiscreteTimeSeries
@@ -174,6 +175,13 @@ class HorizonStackSpec:
     wday_base: int | None = None
     uncollapsed_lead_horizons: dict[str, int] = field(default_factory=dict)
     restrict_future_leads: bool = False
+    freq: str = "D"
+    period_col: str | None = None
+
+    @property
+    def horizon_mod_periods(self) -> tuple[int, ...]:
+        """Seasonal modulo periods attached alongside ``horizon`` (`(7,)` for daily, `(24, 168)` for hourly, etc.)."""
+        return parse_time_granularity(self.freq).seasonal_periods
 
     @property
     def stacked_num_cols(self) -> list[str]:
@@ -182,7 +190,7 @@ class HorizonStackSpec:
             *self.origin_num_cols,
             *self.aligned_num_families.keys(),
             "horizon",
-            "horizon_mod_7",
+            *(f"horizon_mod_{sp}" for sp in self.horizon_mod_periods),
         ]
 
     @property
@@ -195,7 +203,7 @@ class HorizonStackSpec:
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize ``HorizonStackSpec`` to a JSON-compatible dictionary."""
-        return {
+        d: dict[str, Any] = {
             "target_cols": list(self.target_cols),
             "target_offsets": [int(h) for h in self.target_offsets],
             "origin_num_cols": list(self.origin_num_cols),
@@ -215,6 +223,11 @@ class HorizonStackSpec:
             },
             "restrict_future_leads": bool(self.restrict_future_leads),
         }
+        if self.freq != "D":
+            d["freq"] = self.freq
+        if self.period_col is not None and self.freq != "D":
+            d["period_col"] = self.period_col
+        return d
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "HorizonStackSpec":
@@ -238,6 +251,8 @@ class HorizonStackSpec:
                 col: int(h) for col, h in data.get("uncollapsed_lead_horizons", {}).items()
             },
             restrict_future_leads=bool(data.get("restrict_future_leads", False)),
+            freq=parse_time_granularity(data.get("freq", "D")).freq,
+            period_col=data.get("period_col"),
         )
 
     @classmethod
@@ -308,9 +323,16 @@ class HorizonStackSpec:
                 if num_col.startswith(prefix):
                     aligned_rel_adjustments[num_col] = base_col
 
+        gran = parse_time_granularity(getattr(ts, "freq", "D"))
         wday_base: int | None = None
         if "wday" in origin_cat_cols and "wday" in ts.df.columns:
-            wday_base = _infer_wday_base(ts.df["wday"])
+            if gran.is_daily:
+                wday_base = _infer_wday_base(ts.df["wday"])
+            elif gran.is_subdaily and gran.step_seconds is not None and ts.period_col in ts.df.columns:
+                p_ser = ts.df[ts.period_col]
+                p_dtype = p_ser.cat.categories.dtype if isinstance(p_ser.dtype, pd.CategoricalDtype) else p_ser.dtype
+                if pd.api.types.is_datetime64_any_dtype(p_dtype):
+                    wday_base = _infer_wday_base(ts.df["wday"])
 
         uncollapsed_lead_horizons: dict[str, int] = {}
         future_map = getattr(ts, "future_lead_horizon_map", {}) or {}
@@ -329,6 +351,8 @@ class HorizonStackSpec:
             wday_base=wday_base,
             uncollapsed_lead_horizons=uncollapsed_lead_horizons,
             restrict_future_leads=bool(restrict_future_leads),
+            freq=gran.freq,
+            period_col=ts.period_col if not gran.is_daily else None,
         )
 
 
@@ -429,16 +453,20 @@ def build_stacked_horizon_frame(
             columns_dict[rel_col] = columns_dict[rel_col] + (columns_dict[base_col] - origin_base_vals)
 
     # 4. Explicit horizon features:
+    mod_periods = stack_spec.horizon_mod_periods
     horizon_arr = np.empty(total_rows, dtype=np.float32)
-    horizon_mod7_arr = np.empty(total_rows, dtype=np.float32)
+    mod_arrs = {sp: np.empty(total_rows, dtype=np.float32) for sp in mod_periods}
     for (st, en), h_val in zip(slices, stack_spec.target_offsets):
         if st < en:
             horizon_arr[st:en] = np.float32(h_val)
-            horizon_mod7_arr[st:en] = np.float32(h_val % 7)
+            for sp in mod_periods:
+                mod_arrs[sp][st:en] = np.float32(h_val % sp)
     columns_dict["horizon"] = horizon_arr
-    columns_dict["horizon_mod_7"] = horizon_mod7_arr
+    for sp in mod_periods:
+        columns_dict[f"horizon_mod_{sp}"] = mod_arrs[sp]
 
     # 5. Origin categorical columns (with target-day weekday shift for integer `wday`):
+    gran = parse_time_granularity(stack_spec.freq)
     for col in stack_spec.origin_cat_cols:
         if col == "wday" and stack_spec.wday_base is not None:
             wbase = stack_spec.wday_base
@@ -450,9 +478,28 @@ def build_stacked_horizon_frame(
             else:
                 wday_int = pd.to_numeric(s_wday, errors="coerce").fillna(wbase).to_numpy(dtype=np.int32)
             shifted_codes = np.empty(total_rows, dtype=np.int32)
-            for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
-                if st < en:
-                    shifted_codes[st:en] = (wday_int[idx_k] - wbase + h_val) % 7
+            p_col = stack_spec.period_col
+            if (
+                not gran.is_daily
+                and gran.is_subdaily
+                and gran.step_seconds is not None
+                and p_col is not None
+                and p_col in df.columns
+            ):
+                p_ser = df[p_col]
+                if isinstance(p_ser.dtype, pd.CategoricalDtype):
+                    p_ser = p_ser.astype(p_ser.cat.categories.dtype)
+                origin_sec = pd.DatetimeIndex(p_ser).to_numpy(dtype="datetime64[s]").astype(np.int64)
+                origin_day = np.floor_divide(origin_sec, 86400)
+                step_s = int(gran.step_seconds)
+                for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
+                    if st < en:
+                        day_shift = np.floor_divide(origin_sec[idx_k] + int(h_val) * step_s, 86400) - origin_day[idx_k]
+                        shifted_codes[st:en] = (wday_int[idx_k] - wbase + day_shift.astype(np.int32)) % 7
+            else:
+                for (st, en), idx_k, h_val in zip(slices, row_indices_per_horizon, stack_spec.target_offsets):
+                    if st < en:
+                        shifted_codes[st:en] = (wday_int[idx_k] - wbase + h_val) % 7
             wday_cats = pd.Index([str(wbase + j) for j in range(7)], dtype="object")
             columns_dict[col] = pd.Categorical.from_codes(shifted_codes, categories=wday_cats)
         else:

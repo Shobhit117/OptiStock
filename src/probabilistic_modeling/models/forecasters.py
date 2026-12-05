@@ -1491,6 +1491,7 @@ class ProbabilisticForecaster(ABC):
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
         num_test_days: int = 0,
+        num_test_periods: int | None = None,
     ) -> pd.DataFrame:
         """
         Transforms raw `sales_df` and external feature tables into an inference-ready
@@ -1506,6 +1507,7 @@ class ProbabilisticForecaster(ABC):
             external_features=external_features,
             period=period,
             num_test_days=num_test_days,
+            num_test_periods=num_test_periods,
         )
 
     def predict_from_raw(
@@ -1701,7 +1703,11 @@ class GLMForecaster(ProbabilisticForecaster):
             train_slice = src_df
 
         sbc_df = classify_demand_regimes(
-            train_slice, ts_id_cols=ts.ts_id_cols, period_col=ts.period_col, var_col=ts.var_col
+            train_slice,
+            ts_id_cols=ts.ts_id_cols,
+            period_col=ts.period_col,
+            var_col=ts.var_col,
+            freq=getattr(ts, "freq", "D"),
         )
         add_cols = [c for c in missing if c in sbc_df.columns]
         if add_cols:

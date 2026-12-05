@@ -500,7 +500,9 @@ The building blocks are domain-agnostic: anything that is a **non-negative count
 Typical adaptations:
 
 - Replace the M5 scripts with your own data loading; the library itself has no M5-specific logic.
-- Choose `period_col` granularity (hourly, daily, weekly); lead time and review period are expressed in the same units.
+- Choose `period_col` granularity via `DiscreteTimeSeries(..., freq="h" | "30min" | "D" | "W")` (default `"D"`):
+  - Daily calendar, Hindu lunisolar, annual-anchor, and festival-lift blocks (`CalendarFeatureBlock`, `AnnualLagBlock`, `EventLiftBlock`) automatically stay on a daily calendar axis and map onto each target period `t + h`, while short-term blocks (`DemandStatsBlock`, `HierarchyBlock`) and `IntradayFeatureBlock` (`hour_of_day`, `tod_sin/cos`, `slot_mean_<w>d`, `weekslot_mean_<m>w`) run at the native period resolution.
+  - Lead time and review period are expressed in the same period units; pass `freq=` and `holding_cost_rate_unit="day"` to `simulate_inventory` if your holding rate is specified per day on a sub-daily or weekly simulation.
 - Use the quantile policy when economics are unknown, and the newsvendor policy when margins and penalties are available.
 - Bring your own forecasts (from any model) as quantile columns and start from the DDLT layer.
 

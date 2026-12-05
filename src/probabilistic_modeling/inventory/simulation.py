@@ -49,6 +49,7 @@ from probabilistic_modeling.ddlt import (
 )
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
 from probabilistic_modeling.inventory.newsvendor import _solve_multi_product_newsvendor
+from probabilistic_modeling.time_granularity import parse_time_granularity
 
 logger = logging.getLogger(__name__)
 
@@ -655,14 +656,17 @@ def _compute_historical_demand_moments(
     window: int,
     method_norm: str,
     missing_history_hint: str = "",
+    seasonal_period: int = 7,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Compute or retrieve cached causal historical daily demand moments ``(mu_d, std_d)``
     over the trailing ``window`` periods (``method_norm="trailing"``) or trailing
-    ``max(2, window // 7)`` same-weekday observations (``method_norm="seasonal"``).
+    ``max(2, window // seasonal_period)`` same-cycle observations (``method_norm="seasonal"``).
     """
-    mu_cache_col = f"_kings_mu_d_{method_norm}_{int(window)}"
-    std_cache_col = f"_kings_std_d_{method_norm}_{int(window)}"
+    sp = max(1, int(seasonal_period))
+    cache_suffix = f"_{sp}" if (method_norm == "seasonal" and sp != 7) else ""
+    mu_cache_col = f"_kings_mu_d_{method_norm}_{int(window)}{cache_suffix}"
+    std_cache_col = f"_kings_std_d_{method_norm}_{int(window)}{cache_suffix}"
     if mu_cache_col in out.columns and std_cache_col in out.columns:
         return (
             out[mu_cache_col].to_numpy(dtype=np.float64),
@@ -684,8 +688,8 @@ def _compute_historical_demand_moments(
     r, c = dense_hist.locate(out)
     hist_mat = dense_hist.matrix
     if method_norm == "seasonal":
-        n_weeks = max(2, int(window) // 7)
-        offsets = -7 * np.arange(1, n_weeks + 1)
+        n_weeks = max(2, int(window) // sp)
+        offsets = -sp * np.arange(1, n_weeks + 1)
     else:
         offsets = np.arange(-max(2, int(window)), 0)
 
@@ -719,6 +723,8 @@ def compute_kings_target_inventory(
     rounding: str | dict[Any, str] = "round",
     target_col: str = "target_inventory",
     dist_col: str = "demand_distribution",
+    seasonal_period: int | None = None,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """
     Computes order-up-to target inventory ``S_t`` using **King's Formula** (Normal approximation
@@ -789,6 +795,7 @@ def compute_kings_target_inventory(
         sigma_king = np.array([float(d.std()) for d in distrs], dtype=np.float64)
     else:
         hist_method = "trailing" if method_norm == "model" else method_norm
+        eff_sp = int(seasonal_period) if seasonal_period is not None else parse_time_granularity(freq).primary_seasonal_period
         mu_d, std_d = _compute_historical_demand_moments(
             out=out,
             history=history,
@@ -798,6 +805,7 @@ def compute_kings_target_inventory(
             window=window,
             method_norm=hist_method,
             missing_history_hint=f"(and '{dist_col}' is absent)" if method_norm == "model" else "",
+            seasonal_period=eff_sp,
         )
         if method_norm == "model":
             try:
@@ -844,6 +852,8 @@ def compute_forecast_kings_target_inventory(
     forecast_prefix: str = "target_t_plus_",
     forecast_suffix: str = "_mu",
     target_col: str = "target_inventory",
+    seasonal_period: int | None = None,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """
     Computes hybrid order-up-to target inventory ``S_t`` combining a **forward-looking ML/GLM
@@ -890,6 +900,7 @@ def compute_forecast_kings_target_inventory(
         forecast_prefix=forecast_prefix,
         forecast_suffix=forecast_suffix,
     )
+    eff_sp = int(seasonal_period) if seasonal_period is not None else parse_time_granularity(freq).primary_seasonal_period
     mu_d, std_d = _compute_historical_demand_moments(
         out=out,
         history=history,
@@ -898,6 +909,7 @@ def compute_forecast_kings_target_inventory(
         var_col=var_col,
         window=window,
         method_norm=method_norm,
+        seasonal_period=eff_sp,
     )
     sigma_king = np.sqrt(np.maximum(0.0, exposure_mean * (std_d ** 2) + var_lt * (mu_d ** 2)))
     safety_stock = z_alpha * sigma_king
@@ -939,6 +951,8 @@ def resolve_target_inventory(
     forecast_cols: list[str] | tuple[str, ...] | None = None,
     forecast_prefix: str = "target_t_plus_",
     forecast_suffix: str = "_mu",
+    seasonal_period: int | None = None,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """
     Computes or validates `target_col` on `df` according to `policy`:
@@ -1014,6 +1028,8 @@ def resolve_target_inventory(
             rounding=kings_rounding,
             target_col=target_col,
             dist_col=dist_col,
+            seasonal_period=seasonal_period,
+            freq=freq,
         )
 
     if policy_norm == "forecast_kings":
@@ -1034,6 +1050,8 @@ def resolve_target_inventory(
             forecast_prefix=forecast_prefix,
             forecast_suffix=forecast_suffix,
             target_col=target_col,
+            seasonal_period=seasonal_period,
+            freq=freq,
         )
 
     if dist_col not in out.columns:
@@ -1302,6 +1320,8 @@ class InventorySimulator:
         service_level: float = 0.95,
         budget: float | None = None,
         group_cols: list[str] | None = None,
+        freq: str = "D",
+        holding_cost_rate_unit: str = "period",
     ):
         if cycle_time < 1:
             raise ValueError("'cycle_time' must be >= 1.")
@@ -1309,6 +1329,12 @@ class InventorySimulator:
             raise ValueError("'lead_time_mode' must be 'sample', 'mean', or 'median'.")
         if int(warmup_days) < 0:
             raise ValueError("'warmup_days' must be >= 0.")
+        rate_unit_norm = str(holding_cost_rate_unit).strip().lower()
+        if rate_unit_norm not in ("period", "day"):
+            raise ValueError("'holding_cost_rate_unit' must be 'period' or 'day'.")
+        self.granularity = parse_time_granularity(freq)
+        self.freq = self.granularity.freq
+        self.holding_cost_rate_unit = rate_unit_norm
         self.lead_time = lead_time
         self.lead_time_keys = list(lead_time_keys) if lead_time_keys else []
         self.cycle_time = int(cycle_time)
@@ -1469,6 +1495,7 @@ class InventorySimulator:
         forecast_suffix: str = "_mu",
         warmup_days: int | None = None,
         lead_times: np.ndarray | None = None,
+        seasonal_period: int | None = None,
     ) -> InventorySimulationResult:
         """
         Runs the multi-period inventory simulation over `predictions_df`.
@@ -1532,6 +1559,8 @@ class InventorySimulator:
             forecast_cols=forecast_cols,
             forecast_prefix=forecast_prefix,
             forecast_suffix=forecast_suffix,
+            seasonal_period=seasonal_period,
+            freq=self.freq,
         )
         if "demand_distribution" in df.columns:
             df = df.drop(columns=["demand_distribution"])
@@ -1670,14 +1699,19 @@ class InventorySimulator:
                 if "shortage_penalty" in df.columns
                 else np.zeros(len(df))
             )
+            rate_scale = (
+                (1.0 / self.granularity.periods_per_day)
+                if (self.holding_cost_rate_unit == "day" and not self.granularity.is_step)
+                else 1.0
+            )
             if "unit_holding_cost" in df.columns:
-                unit_hold = df["unit_holding_cost"].fillna(0.0).to_numpy(dtype=np.float64)
+                unit_hold = df["unit_holding_cost"].fillna(0.0).to_numpy(dtype=np.float64) * rate_scale
             elif "holding_cost" in df.columns:
-                unit_hold = df["holding_cost"].fillna(0.0).to_numpy(dtype=np.float64)
+                unit_hold = df["holding_cost"].fillna(0.0).to_numpy(dtype=np.float64) * rate_scale
             elif self.holding_cost_rate > 0.0 and has_cost:
-                unit_hold = self.holding_cost_rate * purch_c
+                unit_hold = (self.holding_cost_rate * rate_scale) * purch_c
             else:
-                unit_hold = np.full(len(df), self.holding_cost_per_unit, dtype=np.float64)
+                unit_hold = np.full(len(df), self.holding_cost_per_unit * rate_scale, dtype=np.float64)
 
             sold_f = df["sold"].to_numpy(dtype=np.float64)
             lost_f = df["lost_sales"].to_numpy(dtype=np.float64)
@@ -1922,6 +1956,9 @@ def simulate_inventory(
     forecast_cols: list[str] | tuple[str, ...] | None = None,
     forecast_prefix: str = "target_t_plus_",
     forecast_suffix: str = "_mu",
+    freq: str = "D",
+    holding_cost_rate_unit: str = "period",
+    seasonal_period: int | None = None,
 ) -> InventorySimulationResult:
     """
     Functional convenience wrapper around `InventorySimulator(...).run(predictions_df, ...)`.
@@ -1943,6 +1980,8 @@ def simulate_inventory(
         holding_cost_rate=holding_cost_rate,
         random_seed=random_seed,
         random_state=random_state,
+        freq=freq,
+        holding_cost_rate_unit=holding_cost_rate_unit,
     )
     return simulator.run(
         predictions_df=predictions_df,
@@ -1965,4 +2004,5 @@ def simulate_inventory(
         forecast_suffix=forecast_suffix,
         warmup_days=warmup_days,
         lead_times=lead_times,
+        seasonal_period=seasonal_period,
     )

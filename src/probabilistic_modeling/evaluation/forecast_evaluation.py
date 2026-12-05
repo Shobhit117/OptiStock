@@ -1305,8 +1305,14 @@ def evaluate_wspl(
     # Attach demand_regime_name from training history if requested and not yet on df_q:
     if stratify_by_regime and "demand_regime_name" not in df_q.columns:
         max_train_p = periods_sorted[n_train_cols - 1]
+        inferred_freq = getattr(history, "freq", "D")
         sbc_df = classify_demand_regimes(
-            hist_df, ts_id_cols=id_cols, period_col=period_col, var_col=var_col, train_end_period=max_train_p
+            hist_df,
+            ts_id_cols=id_cols,
+            period_col=period_col,
+            var_col=var_col,
+            train_end_period=max_train_p,
+            freq=inferred_freq,
         )
         sbc_sub = sbc_df[id_cols + ["demand_regime", "demand_regime_name"]].copy()
         for c in id_cols:

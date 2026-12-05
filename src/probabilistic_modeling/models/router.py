@@ -227,7 +227,12 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
             else:
                 train_Slice = src_df
             sbc = classify_demand_regimes(
-                train_Slice, ts_id_cols=ts.ts_id_cols, period_col=ts.period_col, var_col=ts.var_col, train_end_period=train_end
+                train_Slice,
+                ts_id_cols=ts.ts_id_cols,
+                period_col=ts.period_col,
+                var_col=ts.var_col,
+                train_end_period=train_end,
+                freq=getattr(ts, "freq", "D"),
             )
             if meta is None or meta.empty:
                 meta = sbc

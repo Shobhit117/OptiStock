@@ -205,6 +205,11 @@ Example — Diwali 2024 (31 Oct):
 | `AnnualLagBlock(dim, windows, stats, context)` | target day | `lag_<a>_y<k>`, `lag_<a>_y<k>_mean_w`, `lag_<a>_y<k>_normal_mean_w`, `lag_<a>_y<k>_zero_freq_w`, `lag_<a>_y<k>_event_frac_w`, `<a>_y<k>_<context>` |
 | `EventLiftBlock(dim, alpha, shrinkage, hierarchy_col)` | target day | `hist_event_lift`, `hist_event_n`, `hist_event_mean`, `hist_event_zero_freq` |
 | `HierarchyBlock(level_cols, windows)` | origin | `<level>_rolling_mean_w`, `<level>_share_w`, `<level>_growth_s_l` |
+| `IntradayFeatureBlock(fourier_order, same_slot_windows, ...)` | target period `t+h` | `hour_of_day`, `minute_of_hour` (<1h), `tod_sin_k`/`tod_cos_k`, `tow_sin_k`/`tow_cos_k`, `is_active_hour`, `slot_mean_<w>d`, `weekslot_mean_<m>w` (requires sub-daily `freq`, e.g. `freq="h"` or `"30min"`) |
+
+> [!TIP]
+> **Sub-daily & multi-day panels (`DiscreteTimeSeries(..., freq="h" | "30min" | "W")`).**
+> `CalendarFeatureBlock`, `AnnualLagBlock` and `EventLiftBlock` always compute on a compact **daily** calendar grid (`PanelGrid`) and map onto each target period `t + h` (exact midnight-aware date lookup for sub-daily panels; span aggregation for weekly/monthly panels), while `DemandStatsBlock`, `HierarchyBlock` and `IntradayFeatureBlock` operate on the native **period** grid (`PeriodGrid`).
 
 Notes:
 

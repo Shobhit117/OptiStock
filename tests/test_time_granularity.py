@@ -1,0 +1,579 @@
+"""
+Tests for multi-frequency generalization (`TimeGranularity`, sub-daily & super-daily panels,
+daily-vs-period feature block decoupling, `IntradayFeatureBlock`, mid-day leakage invariance,
+horizon stacking, seasonal baselines, SBC daily aggregation, and hourly DDLT + simulation).
+"""
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from probabilistic_modeling import (
+    AnnualLagBlock,
+    CalendarDimension,
+    CalendarFeatureBlock,
+    CatBoostQuantileForecaster,
+    DemandStatsBlock,
+    DiscreteDistribution,
+    DiscreteTimeSeries,
+    EmpiricalQuantileForecaster,
+    EventCalendar,
+    EventLiftBlock,
+    GLMForecaster,
+    GregorianCalendar,
+    HierarchyBlock,
+    HinduCalendar,
+    IntradayFeatureBlock,
+    TimeGranularity,
+    TimeSeriesFeatureSpec,
+    classify_demand_regimes,
+    compute_lead_time_demand,
+    evaluate_ddlt_calibration,
+    load_forecaster,
+    parse_time_granularity,
+    simulate_inventory,
+)
+from probabilistic_modeling.features import feature_block_from_config
+from probabilistic_modeling.models.catboost_quantile import HorizonStackSpec, build_stacked_horizon_frame
+
+
+# ---------------------------------------------------------------------------
+# 1. TimeGranularity parsing & period-grid completion
+# ---------------------------------------------------------------------------
+
+
+def test_parse_time_granularity_variants():
+    d = parse_time_granularity("D")
+    assert d == parse_time_granularity(None) == parse_time_granularity("daily") == parse_time_granularity("1D")
+    assert d.is_daily and not d.is_subdaily and not d.is_superdaily and not d.is_step
+    assert d.periods_per_day == 1.0 and d.step_seconds == 86400
+    assert d.seasonal_periods == (7,) and d.primary_seasonal_period == 7
+
+    h = parse_time_granularity("h")
+    assert h == parse_time_granularity("1H") == parse_time_granularity("hourly")
+    assert h.is_subdaily and h.steps_per_day_int == 24 and h.step_seconds == 3600
+    assert h.seasonal_periods == (24, 168) and h.primary_seasonal_period == 168
+
+    m30 = parse_time_granularity("30min")
+    assert m30 == parse_time_granularity("30T")
+    assert m30.is_subdaily and m30.steps_per_day_int == 48 and m30.seasonal_periods == (48, 336)
+
+    w = parse_time_granularity("W")
+    assert w.is_superdaily and pytest.approx(w.periods_per_day) == 1.0 / 7.0
+    assert w.seasonal_periods == (52,) and w.primary_seasonal_period == 52
+
+    ms = parse_time_granularity("MS")
+    assert ms.is_superdaily and ms.step_seconds is None and ms.primary_seasonal_period == 12
+
+    st = parse_time_granularity("step")
+    assert st.is_step and st.seasonal_periods == () and st.primary_seasonal_period == 1
+
+    with pytest.raises(ValueError, match="divide a 24-hour day"):
+        parse_time_granularity("7h")
+    with pytest.raises(ValueError):
+        parse_time_granularity("not_a_freq")
+
+
+def test_hourly_panel_fills_quiet_overnight_gaps():
+    """If 02:00 and 03:00 have zero transactions across all SKUs, lag_24 must still mean 24 wall-clock hours."""
+    full_ts = pd.date_range("2024-01-01 00:00", periods=72, freq="h")
+    rows = []
+    for t in full_ts:
+        if t.hour in (2, 3):
+            continue  # nobody sold anything at 2 AM or 3 AM
+        rows.append({"item_id": "sku_1", "ts": t, "demand": 10 if t.hour == 12 else 1})
+    df = pd.DataFrame(rows)
+
+    ts = DiscreteTimeSeries(
+        df,
+        ts_id_cols=["item_id"],
+        period_col="ts",
+        var_col="demand",
+        lags=(1, 24),
+        rolling_windows=(24,),
+        num_future_targets=4,
+        num_test_periods=6,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="h",
+    )
+    assert ts.num_periods == 72
+    # At 2024-01-02 12:00, lag_24 must be log1p(10) from 2024-01-01 12:00 (not shifted by missing 2h/3h):
+    noon_day2 = ts.df[ts.df["ts"] == pd.Timestamp("2024-01-02 12:00")].iloc[0]
+    assert noon_day2["lag_24"] == pytest.approx(np.log1p(10.0))
+    # And the filled 02:00 row has realized demand 0:
+    am2 = ts.raw_df[ts.raw_df["ts"] == pd.Timestamp("2024-01-02 02:00")].iloc[0]
+    assert am2["demand"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2. Daily default ("D") parity / zero-regression check
+# ---------------------------------------------------------------------------
+
+
+def test_daily_default_config_and_stack_spec_unchanged():
+    dates = pd.date_range("2024-01-01", periods=40, freq="D")
+    df = pd.DataFrame(
+        {
+            "item_id": ["a"] * 40 + ["b"] * 40,
+            "day": list(range(1, 41)) * 2,
+            "demand": ([2, 3, 1, 4] * 10) + ([0, 1, 0, 2] * 10),
+        }
+    )
+    cal = pd.DataFrame({"day": range(1, 50), "date": pd.date_range("2024-01-01", periods=49, freq="D"), "wday": [(d % 7) + 1 for d in range(49)]})
+    ts = DiscreteTimeSeries(
+        df,
+        ["item_id"],
+        "day",
+        "demand",
+        lags=(1, 7),
+        rolling_windows=(7,),
+        num_future_targets=3,
+        num_test_days=5,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+    )
+    ts.add_calendar_features(cal, day_of_week_col="wday", use_day_of_week_features=True)
+    dim = CalendarDimension([GregorianCalendar()], anchors=("weekday",))
+    ts.add_feature_block(CalendarFeatureBlock(dim, columns=["is_weekend"]), calendar_df=cal)
+
+    spec_dict = ts.feature_spec.to_dict()
+    assert "freq" not in spec_dict  # default "D" omits extra key for backward compatibility
+    assert set(spec_dict["block_specs"][0]["period_mapping"].keys()) == {"is_datetime", "origin_period", "origin_date"}
+
+    stack = HorizonStackSpec.from_time_series(ts, ts.feature_cols, ts.categorical_feature_cols)
+    assert "horizon_mod_7" in stack.stacked_num_cols
+    assert "freq" not in stack.to_dict()
+
+
+# ---------------------------------------------------------------------------
+# 3. Sub-daily feature blocks: daily festival/Hindu context + IntradayFeatureBlock + mid-day leakage
+# ---------------------------------------------------------------------------
+
+
+def _subdaily_festival_panel(freq: str = "6h", start: str = "2022-09-01", end: str = "2024-11-15"):
+    """Multi-year sub-daily panel spanning 3 Diwalis (2022, 2023, 2024) with strong diurnal & festival effects."""
+    hin = HinduCalendar(festival_names=["diwali"])
+    ev = EventCalendar(hindu_festivals=hin, pre_window=3, post_window=2, track_events=["diwali"])
+    dim = CalendarDimension([GregorianCalendar(), hin, ev], anchors=("weekday", "hindu", "festival"))
+
+    ticks = pd.date_range(start, end, freq=freq)
+    days = pd.date_range(pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize(), freq="D")
+    ev_daily = ev.build(days).set_index("date")
+    day_of_tick = ticks.normalize()
+    is_ev = ev_daily.loc[day_of_tick, "is_event_day"].to_numpy()
+    is_pre = ev_daily.loc[day_of_tick, "is_pre_event_window"].to_numpy()
+    hours = ticks.hour.to_numpy()
+    # Daytime peak around 12:00-18:00, quiet at 00:00:
+    diurnal = np.where(hours == 0, 0.1, np.where(hours < 12, 0.8, 1.8))
+
+    rng = np.random.default_rng(123)
+    frames = []
+    for item_id, cat_id, base, lift in [("sku_fest", "sweets", 3.0, 5.0), ("sku_flat", "staples", 4.0, 1.0)]:
+        lam = base * diurnal * np.where(is_ev == 1, lift, np.where(is_pre == 1, 0.5 * (1.0 + lift), 1.0))
+        frames.append(
+            pd.DataFrame(
+                {
+                    "item_id": item_id,
+                    "cat_id": cat_id,
+                    "ts": ticks,
+                    "demand": rng.poisson(lam),
+                }
+            )
+        )
+    return pd.concat(frames, ignore_index=True), dim
+
+
+def test_subdaily_daily_and_intraday_blocks_alignment_and_replay(tmp_path):
+    sales, dim = _subdaily_festival_panel(freq="6h")
+    ts = DiscreteTimeSeries(
+        sales,
+        ["item_id", "cat_id"],
+        "ts",
+        "demand",
+        lags=(1, 4, 28),
+        rolling_windows=(4, 28),
+        num_future_targets=6,  # 36 hours ahead -> crosses up to 2 midnight boundaries
+        num_test_periods=16,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="6h",
+    )
+    ts.add_feature_block(CalendarFeatureBlock(dim, columns=["day_of_week", "tithi", "event_name", "days_to_diwali"]))
+    ts.add_feature_block(AnnualLagBlock(dim, windows=(7,), stats=("lag", "normal_mean"), context=("available", "is_event", "event_new")))
+    ts.add_feature_block(EventLiftBlock(dim, hierarchy_col="cat_id"))
+    ts.add_feature_block(DemandStatsBlock(windows=(4, 28), stats=("ewm", "nonzero_mean")))
+    ts.add_feature_block(HierarchyBlock(level_cols=["cat_id"], windows=(4, 28)))
+    ts.add_feature_block(IntradayFeatureBlock(active_hours=(6, 22), same_slot_windows=(7,), same_weekslot_weeks=(4,)))
+
+    # 1. Midnight-crossing horizon alignment:
+    # Origin 2024-10-30 18:00 -> h=0 is Oct 30 (pre-Diwali), h=1 is 2024-10-31 00:00 (Diwali day!)
+    df_f = ts.df[ts.df["item_id"] == "sku_fest"].set_index("ts")
+    t_orig = pd.Timestamp("2024-10-30 18:00")
+    t_diwali_00 = pd.Timestamp("2024-10-31 00:00")
+    assert df_f.at[t_orig, "event_name"] != "diwali"
+    assert df_f.at[t_orig, "event_name_lag_minus_1"] == "diwali"
+    assert df_f.at[t_diwali_00, "event_name"] == "diwali"
+    assert df_f.at[t_diwali_00, "hist_event_lift"] > 0.5
+    assert df_f.at[t_diwali_00, "festival_y1_is_event"] == 1
+
+    # Exact horizon shift invariant across both daily and intraday features:
+    for h in (1, 3, 5):
+        t_target = t_orig + pd.Timedelta(hours=6 * h)
+        for base_col in ("tithi", "days_to_diwali", "hist_event_lift", "lag_festival_y1", "tod_sin_1", "is_active_hour"):
+            assert df_f.at[t_orig, f"{base_col}_lag_minus_{h}"] == pytest.approx(df_f.at[t_target, base_col])
+        assert df_f.at[t_orig, f"hour_of_day_lag_minus_{h}"] == df_f.at[t_target, "hour_of_day"]
+
+    # 2. Config round-trip & full spec replay:
+    for cfg in ts.feature_spec.block_specs:
+        assert feature_block_from_config(cfg).to_config() == cfg
+
+    spec_rt = TimeSeriesFeatureSpec.from_dict(json.loads(json.dumps(ts.feature_spec.to_dict())))
+    assert spec_rt.freq == "6h"
+    replayed = spec_rt.transform(sales, series_metadata=ts.series_metadata, period="all", num_test_periods=16)
+    keys = ["item_id", "cat_id", "ts"]
+    merged = ts.df[keys + ts.feature_cols].merge(replayed[keys + ts.feature_cols], on=keys, suffixes=("", "_r"))
+    assert len(merged) == len(ts.df)
+    for col in ts.feature_cols:
+        np.testing.assert_allclose(merged[col].to_numpy(float), merged[f"{col}_r"].to_numpy(float), err_msg=col)
+
+    # 3. Fit CatBoost, save bundle, load_forecaster, predict_from_raw:
+    cb = CatBoostQuantileForecaster(
+        quantiles=(0.1, 0.5, 0.9),
+        num_valid_days=16,
+        catboost_params={"iterations": 15, "depth": 4, "verbose": False},
+    )
+    cb.fit(ts)
+    assert "horizon_mod_4" in cb.model.stack_spec.stacked_num_cols
+    assert "horizon_mod_28" in cb.model.stack_spec.stacked_num_cols
+    assert "slot_mean_7d" in cb.model.stack_spec.aligned_num_families
+    assert "hist_event_lift" in cb.model.stack_spec.aligned_num_families
+
+    cb.save(tmp_path / "cb_6h")
+    loaded = load_forecaster(tmp_path / "cb_6h")
+    raw_preds = loaded.predict_from_raw(sales)
+    assert len(raw_preds) == 2 and np.isfinite(raw_preds["target_t_plus_5_mu"]).all()
+
+
+def test_hourly_midday_leakage_invariance():
+    """
+    Perturbing demand at >= 14:00 on origin day D (including 14:00..23:00 of that SAME calendar day)
+    must not alter ANY feature (daily or intraday) on the 14:00 origin row.
+    """
+    ticks = pd.date_range("2023-10-01 00:00", "2024-11-05 23:00", freq="h")
+    rng = np.random.default_rng(7)
+    events_df = pd.DataFrame(
+        {
+            "date": ["2023-10-20", "2024-10-31"],
+            "event_name": ["promo_fest", "promo_fest"],
+            "duration_days": [2, 2],
+        }
+    )
+    dim = CalendarDimension(
+        [GregorianCalendar(), EventCalendar(events=events_df, pre_window=2, post_window=1)],
+        anchors=("weekday", "festival"),
+    )
+    sales = pd.DataFrame(
+        {
+            "item_id": np.repeat(["sku_a", "sku_b"], len(ticks)),
+            "cat_id": "cat_1",
+            "ts": np.tile(ticks, 2),
+            "demand": rng.poisson(2.0, size=2 * len(ticks)),
+        }
+    )
+
+    def _build(df_in: pd.DataFrame) -> DiscreteTimeSeries:
+        ts_obj = DiscreteTimeSeries(
+            df_in,
+            ["item_id", "cat_id"],
+            "ts",
+            "demand",
+            lags=(1, 24, 168),
+            rolling_windows=(24, 168),
+            num_future_targets=12,
+            num_test_periods=0,
+            use_one_hot_encoding=True,
+            downsample_zeros_frac=None,
+            fit_historical_distributions=False,
+            freq="h",
+        )
+        ts_obj.add_feature_block(CalendarFeatureBlock(dim, columns=["is_weekend", "is_event_day", "event_name"]))
+        ts_obj.add_feature_block(AnnualLagBlock(dim, windows=(3,), stats=("lag", "normal_mean")))
+        ts_obj.add_feature_block(EventLiftBlock(dim, hierarchy_col="cat_id", baseline_days=14))
+        ts_obj.add_feature_block(DemandStatsBlock(windows=(24,), stats=("ewm", "max", "nonzero_mean")))
+        ts_obj.add_feature_block(HierarchyBlock(level_cols=["cat_id"], windows=(24,)))
+        ts_obj.add_feature_block(IntradayFeatureBlock(same_slot_windows=(7,), same_weekslot_weeks=(2,)))
+        return ts_obj
+
+    origin_ts = pd.Timestamp("2024-10-31 14:00")
+    base_ts = _build(sales)
+
+    pert_sales = sales.copy()
+    pert_sales.loc[pert_sales["ts"] >= origin_ts, "demand"] += 500
+    alt_ts = _build(pert_sales)
+
+    cols = base_ts.feature_cols
+    a = base_ts.df[base_ts.df["ts"] == origin_ts].sort_values("item_id")[cols].to_numpy(dtype=float)
+    b = alt_ts.df[alt_ts.df["ts"] == origin_ts].sort_values("item_id")[cols].to_numpy(dtype=float)
+    assert a.shape[0] == 2 and a.shape[1] > 40
+    np.testing.assert_allclose(a, b, rtol=1e-7, atol=0.0)
+
+
+def test_thirty_minute_intraday_minute_column_and_integer_hour_mapping():
+    # 1. 30-minute panel includes minute_of_hour & slot_mean:
+    ticks_30m = pd.date_range("2024-03-01 00:00", periods=48 * 10, freq="30min")
+    df_30m = pd.DataFrame({"item_id": "x", "ts": ticks_30m, "demand": (ticks_30m.minute == 30).astype(int) * 4})
+    ts_30m = DiscreteTimeSeries(
+        df_30m,
+        ["item_id"],
+        "ts",
+        "demand",
+        lags=(1, 48),
+        rolling_windows=(48,),
+        num_future_targets=3,
+        num_test_periods=4,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="30min",
+    )
+    created = ts_30m.add_feature_block(IntradayFeatureBlock(include_slot=True, same_slot_windows=(5,), same_weekslot_weeks=()))
+    assert "minute_of_hour" in created and "minute_of_hour_lag_minus_1" in created
+    r_half = ts_30m.df[ts_30m.df["ts"] == pd.Timestamp("2024-03-08 10:30")].iloc[0]
+    assert r_half["minute_of_hour"] == pytest.approx(30.0)
+    assert r_half["minute_of_hour_lag_minus_1"] == pytest.approx(0.0)
+    assert r_half["slot_mean_5d"] == pytest.approx(np.log1p(4.0))
+    assert r_half["slot_mean_5d_lag_minus_1"] == pytest.approx(0.0)
+
+    # 2. Integer hour_id mapped via calendar_df:
+    n_h = 24 * 12
+    cal_h = pd.DataFrame({"hour_id": np.arange(n_h), "timestamp": pd.date_range("2024-05-01 00:00", periods=n_h, freq="h")})
+    sales_h = pd.DataFrame({"item_id": "x", "hour_id": np.arange(n_h), "demand": (np.arange(n_h) % 24 == 9).astype(int) * 6})
+    ts_int_h = DiscreteTimeSeries(
+        sales_h,
+        ["item_id"],
+        "hour_id",
+        "demand",
+        lags=(1, 24),
+        rolling_windows=(24,),
+        num_future_targets=4,
+        num_test_periods=6,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="h",
+    )
+    dim = CalendarDimension([GregorianCalendar()], anchors=())
+    ts_int_h.add_feature_block(CalendarFeatureBlock(dim, columns=["is_weekend"]), calendar_df=cal_h, date_col="timestamp" if False else "date") if False else None
+    ts_int_h.add_feature_block(CalendarFeatureBlock(dim, columns=["is_weekend"], date_col="timestamp"), calendar_df=cal_h)
+    ts_int_h.add_feature_block(IntradayFeatureBlock(date_col="timestamp", same_slot_windows=(5,), same_weekslot_weeks=()), calendar_df=cal_h)
+    # Replay without calendar_df (learned linear timestamp mapping):
+    inf_df = ts_int_h.transform(sales_h, calendar_df=None)
+    assert len(inf_df) == 1 and np.isfinite(inf_df["slot_mean_5d"].iloc[0])
+
+
+# ---------------------------------------------------------------------------
+# 4. Super-daily ("W") weekly panel with daily festival/event blocks
+# ---------------------------------------------------------------------------
+
+
+def test_weekly_panel_aggregates_daily_festival_features_leak_free():
+    weeks = pd.date_range("2021-01-04", "2024-11-25", freq="W-MON")
+    hin = HinduCalendar(festival_names=["diwali"])
+    ev = EventCalendar(hindu_festivals=hin, pre_window=3, post_window=2, track_events=["diwali"])
+    dim = CalendarDimension([GregorianCalendar(), hin, ev], anchors=("weekday", "festival"))
+
+    # Inject a strong spike on whichever week contains Diwali:
+    fest_df = hin.festival_events("2021-01-01", "2024-12-31")
+    diwali_dates = pd.to_datetime(fest_df.loc[fest_df["event_name"] == "diwali", "date"]).tolist()
+    dem = np.full(len(weeks), 70, dtype=int)
+    for w_i, w_start in enumerate(weeks):
+        w_end = w_start + pd.Timedelta(days=7)
+        if any(w_start <= d < w_end for d in diwali_dates):
+            dem[w_i] = 700
+
+    sales_w = pd.DataFrame({"item_id": "fest_sku", "cat_id": "gifts", "week": weeks, "demand": dem})
+    ts_w = DiscreteTimeSeries(
+        sales_w,
+        ["item_id", "cat_id"],
+        "week",
+        "demand",
+        lags=(1, 52),
+        rolling_windows=(4, 13),
+        num_future_targets=3,
+        num_test_periods=6,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="W",
+    )
+    ts_w.add_feature_block(CalendarFeatureBlock(dim, columns=["is_event_day", "event_name", "days_to_diwali"]))
+    ts_w.add_feature_block(AnnualLagBlock(dim, windows=(7,), stats=("lag",), context=("is_event",)))
+    ts_w.add_feature_block(EventLiftBlock(dim, hierarchy_col="cat_id", baseline_days=28))
+
+    # Diwali 2024 is Thu 2024-10-31 -> falls in week starting Mon 2024-10-28:
+    diwali_week_2024 = pd.Timestamp("2024-10-28")
+    row = ts_w.df[ts_w.df["week"] == diwali_week_2024].iloc[0]
+    assert row["is_event_day"] == pytest.approx(1.0)
+    assert row["event_name"] == "diwali"
+    assert row["days_to_diwali"] == pytest.approx(0.0)
+    assert row["hist_event_lift"] > 0.5
+    assert row["festival_y1_is_event"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 5. SBC daily aggregation, stacked wday midnight shift, seasonal baselines & hourly simulation
+# ---------------------------------------------------------------------------
+
+
+def test_sbc_regime_aggregates_subdaily_so_daytime_seller_stays_smooth():
+    """A SKU selling every day from 09:00..20:00 (and 0 overnight) is Smooth daily, not Intermittent."""
+    ticks = pd.date_range("2024-01-01 00:00", periods=24 * 30, freq="h")
+    is_daytime = (ticks.hour >= 9) & (ticks.hour < 15)  # 6 active hours/day, 18 zero hours/day
+    df = pd.DataFrame({"item_id": "daytime_smooth", "ts": ticks, "demand": np.where(is_daytime, 3, 0)})
+
+    # Naive period-level ADI would be 720 / 180 = 4.0 >= 1.32 ("intermittent"),
+    # whereas freq="h" aggregates to daily (30/30 active days -> ADI = 1.0, CV^2 = 0.0 -> "smooth"):
+    sbc_hourly = classify_demand_regimes(df, ["item_id"], period_col="ts", var_col="demand", freq="h")
+    assert sbc_hourly.loc[0, "adi"] == pytest.approx(1.0)
+    assert sbc_hourly.loc[0, "demand_regime_name"] == "smooth"
+
+
+def test_stacked_wday_shifts_only_across_midnight_for_hourly():
+    ticks = pd.date_range("2024-01-01 22:00", periods=30, freq="h")  # 2024-01-01 is Monday (dayofweek=0)
+    df = pd.DataFrame({"item_id": "a", "ts": ticks, "demand": 2})
+    cal = pd.DataFrame({"ts": pd.date_range("2024-01-01 00:00", periods=72, freq="h")})
+    cal["wday"] = cal["ts"].dt.dayofweek  # 0..6
+
+    ts = DiscreteTimeSeries(
+        df,
+        ["item_id"],
+        "ts",
+        "demand",
+        lags=(1,),
+        rolling_windows=(4,),
+        num_future_targets=4,
+        num_test_periods=2,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        fit_historical_distributions=False,
+        freq="h",
+    )
+    ts.add_calendar_features(cal, day_of_week_col="wday", use_day_of_week_features=True)
+    spec = HorizonStackSpec.from_time_series(ts, ts.feature_cols, ts.categorical_feature_cols)
+
+    # Row at 2024-01-02 22:00 is Tuesday (wday=1):
+    # h=0 -> 22:00 Tue (1), h=1 -> 23:00 Tue (1), h=2 -> 00:00 Wed (2), h=3 -> 01:00 Wed (2)
+    row_df = ts.df[ts.df["ts"] == pd.Timestamp("2024-01-02 22:00")].reset_index(drop=True)
+    idx0 = np.array([0], dtype=np.intp)
+    X_st, _, _ = build_stacked_horizon_frame(row_df, spec, [idx0, idx0, idx0, idx0])
+    assert X_st["wday"].astype(str).tolist() == ["1", "1", "2", "2"]
+
+
+def test_end_to_end_hourly_glm_seasonal_empirical_ddlt_and_simulation():
+    n_days = 31  # 2024-06-01 (Sat) .. 2024-07-01 (Mon), so 48h test window covers Sun Jun 30 + Mon Jul 01
+    ticks = pd.date_range("2024-06-01 00:00", periods=24 * n_days, freq="h")
+    rng = np.random.default_rng(99)
+    # Strong weekly-hourly spike at Monday 10:00 (period mod 168 == 58 since 2024-06-01 is Saturday):
+    is_peak = (ticks.dayofweek == 0) & (ticks.hour == 10)
+    rows = []
+    for sku, scale in [("sku_1", 1.0), ("sku_2", 2.0)]:
+        lam = scale * np.where(is_peak, 12.0, np.where((ticks.hour >= 8) & (ticks.hour < 20), 2.0, 0.2))
+        rows.append(
+            pd.DataFrame(
+                {
+                    "store_id": "S1",
+                    "item_id": sku,
+                    "ts": ticks,
+                    "demand": rng.poisson(lam),
+                }
+            )
+        )
+    sales = pd.concat(rows, ignore_index=True)
+
+    ts = DiscreteTimeSeries(
+        sales,
+        ["store_id", "item_id"],
+        "ts",
+        "demand",
+        lags=(1, 24, 168),
+        rolling_windows=(24, 168),
+        num_future_targets=12,  # 12 hours ahead covers max(L=6h) + R=4h = 10h
+        num_test_periods=48,    # 2-day hourly evaluation window
+        use_one_hot_encoding=True,
+        downsample_zeros_frac=None,
+        freq="h",
+    )
+    ts.add_feature_block(IntradayFeatureBlock(same_slot_windows=(7,), same_weekslot_weeks=(3,)))
+
+    # 1. Seasonal EmpiricalQuantileForecaster inherits seasonal_period_=168 from ts.granularity:
+    emp = EmpiricalQuantileForecaster(quantiles=(0.1, 0.5, 0.9, 0.95), method="seasonal", n_weeks=3)
+    emp.fit(ts)
+    assert emp.seasonal_period_ == 168
+    emp_preds = emp.predict(ts)
+    # Check Monday 10:00 prediction is substantially higher than Monday 03:00 prediction:
+    mon_10 = emp_preds[emp_preds["ts"] == pd.Timestamp("2024-07-01 10:00")]["target_t_plus_0_mu"].mean()
+    mon_03 = emp_preds[emp_preds["ts"] == pd.Timestamp("2024-07-01 03:00")]["target_t_plus_0_mu"].mean()
+    assert mon_10 > mon_03 + 5.0
+
+    # 2. GLMForecaster -> hourly DDLT (stochastic 4..6h lead time + 4h review cycle) -> calibration -> simulation:
+    glm = GLMForecaster(hurdle=True)
+    glm.fit(ts)
+    lt_hours = DiscreteDistribution(np.array([0.25, 0.5, 0.25]), min_value=4)  # 4, 5, or 6 hours
+    ddlt_df = compute_lead_time_demand(
+        ts,
+        glm,
+        lead_time=lt_hours,
+        lead_time_keys=None,
+        cycle_time=4,
+        return_distribution=True,
+        pred_first_day=False,
+    )
+    assert len(ddlt_df) == 2 * 48
+
+    cal_res = evaluate_ddlt_calibration(
+        ddlt_df,
+        history=ts.raw_df,
+        lead_time=lt_hours,
+        ts_id_cols=["store_id", "item_id"],
+        cycle_time=4,
+        period_col="ts",
+        var_col="demand",
+    )
+    assert len(cal_res.row_df) > 0 and np.isfinite(cal_res.summary_df["crps"].iloc[0])
+
+    # Attach price/cost to verify daily -> hourly holding_cost_rate scaling (0.024/day -> 0.001/hour):
+    ddlt_econ = ddlt_df.assign(sell_price=10.0, purchase_cost=5.0, shortage_penalty=2.0)
+    sim_res = simulate_inventory(
+        ddlt_econ,
+        lead_time=lt_hours,
+        cycle_time=4,
+        policy="quantile",
+        service_level=0.95,
+        period_col="ts",
+        freq="h",
+        holding_cost_rate=0.024,
+        holding_cost_rate_unit="day",
+        n_mc_simulations=20,
+    )
+    # 0.024 / 24 * 5.0 = 0.005 per closing unit per hour:
+    assert sim_res.trajectory_df["unit_holding_cost"].iloc[0] == pytest.approx(0.005)
+    assert 0.0 <= float(sim_res.summary_df["fill_rate"].iloc[0]) <= 1.0
+    assert sim_res.mc_summary_df is not None and len(sim_res.mc_summary_df) == 5
+
+    # King's seasonal policy on hourly data uses 168-hour seasonal period automatically:
+    sim_kings = simulate_inventory(
+        ddlt_econ.drop(columns=["demand_distribution"]),
+        lead_time=lt_hours,
+        cycle_time=4,
+        policy="kings",
+        kings_method="seasonal",
+        kings_window=168 * 3,
+        history=ts.raw_df,
+        period_col="ts",
+        freq="h",
+    )
+    assert (sim_kings.trajectory_df["target_inventory"] >= 0).all()

@@ -44,6 +44,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     # time series
     "DiscreteTimeSeries": "time_series",
     "TimeSeriesFeatureSpec": "time_series",
+    "TimeGranularity": "time_granularity",
+    "parse_time_granularity": "time_granularity",
     "compute_lead_time_demand": "time_series",
     "classify_demand_regimes": "time_series",
     "DEMAND_REGIME_NAMES": "time_series",
@@ -60,6 +62,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "AnnualLagBlock": "features.blocks",
     "EventLiftBlock": "features.blocks",
     "HierarchyBlock": "features.blocks",
+    "IntradayFeatureBlock": "features.blocks",
     # models
     "ProbabilisticForecaster": "models.forecasters",
     "GLMForecaster": "models.forecasters",

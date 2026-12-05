@@ -40,6 +40,7 @@ from pandas.core.groupby.generic import DataFrameGroupBy
 
 from probabilistic_modeling.ddlt import DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution, compute_best_fit_distribution
+from probabilistic_modeling.time_granularity import TimeGranularity, parse_time_granularity
 from probabilistic_modeling.models.forecasters import (
     CatBoostQuantileForecaster,
     GLMForecaster,
@@ -70,6 +71,32 @@ DEMAND_REGIME_NAMES: dict[int, str] = {
 DEMAND_REGIME_CODES: dict[str, int] = {v: k for k, v in DEMAND_REGIME_NAMES.items()}
 
 
+def _aggregate_subdaily_to_daily(
+    work: pd.DataFrame,
+    id_cols: list[str],
+    period_col: str,
+    var_col: str,
+    gran: TimeGranularity,
+) -> pd.DataFrame:
+    """Aggregate sub-daily ``work`` rows into daily buckets per series for SBC regime classification."""
+    p_ser = work[period_col]
+    if isinstance(p_ser.dtype, pd.CategoricalDtype):
+        p_ser = p_ser.astype(p_ser.cat.categories.dtype)
+    if pd.api.types.is_datetime64_any_dtype(p_ser.dtype):
+        day_key = pd.DatetimeIndex(p_ser).normalize().to_numpy(dtype="datetime64[D]").astype(np.int64)
+    else:
+        p_num = pd.to_numeric(p_ser, errors="coerce").fillna(0).to_numpy(dtype=np.int64)
+        p0 = int(p_num.min()) if len(p_num) else 0
+        day_key = (p_num - p0) // gran.steps_per_day_int
+    daily = work[id_cols].copy()
+    daily["_day_key"] = day_key
+    daily[var_col] = work[var_col].fillna(0.0).to_numpy(dtype=np.float64)
+    out = daily.groupby([*id_cols, "_day_key"], observed=True, as_index=False)[var_col].sum()
+    out.rename(columns={"_day_key": period_col}, inplace=True)
+    out.sort_values(by=[*id_cols, period_col], inplace=True)
+    return out
+
+
 def classify_demand_regimes(
     df: pd.DataFrame,
     ts_id_cols: list[str] | tuple[str, ...],
@@ -78,6 +105,7 @@ def classify_demand_regimes(
     adi_threshold: float = SBC_ADI_THRESHOLD,
     cv2_threshold: float = SBC_CV2_THRESHOLD,
     train_end_period: Any = None,
+    freq: str | TimeGranularity = "D",
 ) -> pd.DataFrame:
     """
     Classify each series into Syntetos-Boylan-Croston (SBC) demand categories (`smooth`,
@@ -101,12 +129,14 @@ def classify_demand_regimes(
         "days_with_sale", "adi", "cv2", "zero_rate", "overdispersion",
         "positive_overdispersion", "velocity_tier", "demand_regime", "demand_regime_name"]``.
     """
+    gran = parse_time_granularity(freq)
     id_cols = list(ts_id_cols)
     work = df[id_cols + [period_col, var_col]].copy()
     if train_end_period is not None:
         work = work[work[period_col] <= train_end_period].copy()
     work.sort_values(by=id_cols + [period_col], inplace=True)
 
+    # Native-period post-first-sale dispersion (governs Poisson vs. NB2 at the forecasted tick level):
     vals = work[var_col].fillna(0.0).to_numpy(dtype=np.float64)
     is_pos = (vals > 0.0).astype(np.int64)
     group_keys = [work[c] for c in id_cols]
@@ -131,13 +161,41 @@ def classify_demand_regimes(
         pos_var=("_pos_val", "var"),
     )
 
-    days_avail = agg["days_available"].to_numpy(dtype=np.float64)
-    days_sale = agg["days_with_sale"].to_numpy(dtype=np.float64)
-    n_tot = agg["n_total_periods"].to_numpy(dtype=np.float64)
     act_mean = agg["active_mean"].fillna(0.0).to_numpy(dtype=np.float64)
     act_var = agg["active_var"].fillna(0.0).to_numpy(dtype=np.float64)
-    p_mean = agg["pos_mean"].fillna(0.0).to_numpy(dtype=np.float64)
-    p_var = agg["pos_var"].fillna(0.0).to_numpy(dtype=np.float64)
+    nat_p_mean = agg["pos_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+    nat_p_var = agg["pos_var"].fillna(0.0).to_numpy(dtype=np.float64)
+
+    # For sub-daily panels, evaluate SBC ADI / CV^2 on daily-aggregated totals so overnight zeros
+    # do not push smooth daily sellers past the daily-calibrated ADI=1.32 cutoff:
+    if gran.is_subdaily and len(work) > 0:
+        d_work = _aggregate_subdaily_to_daily(work, id_cols, period_col, var_col, gran)
+        d_vals = d_work[var_col].to_numpy(dtype=np.float64)
+        d_pos = (d_vals > 0.0).astype(np.int64)
+        d_gkeys = [d_work[c] for c in id_cols]
+        d_cum = pd.Series(d_pos, index=d_work.index).groupby(d_gkeys, observed=True).cumsum().to_numpy()
+        d_any = pd.Series(d_pos, index=d_work.index).groupby(d_gkeys, observed=True).transform("max").to_numpy() > 0
+        d_work["_active_val"] = np.where((d_cum > 0) | (~d_any), d_vals, np.nan)
+        d_work["_pos_val"] = np.where(d_vals > 0.0, d_vals, np.nan)
+        sbc_agg = d_work.groupby(id_cols, observed=True, as_index=False).agg(
+            n_total_periods=(var_col, "count"),
+            days_available=("_active_val", "count"),
+            days_with_sale=("_pos_val", "count"),
+            pos_mean=("_pos_val", "mean"),
+            pos_var=("_pos_val", "var"),
+        )
+        sbc_agg = agg[id_cols].merge(sbc_agg, on=id_cols, how="left")
+        days_avail = sbc_agg["days_available"].fillna(0).to_numpy(dtype=np.float64)
+        days_sale = sbc_agg["days_with_sale"].fillna(0).to_numpy(dtype=np.float64)
+        n_tot = sbc_agg["n_total_periods"].fillna(0).to_numpy(dtype=np.float64)
+        p_mean = sbc_agg["pos_mean"].fillna(0.0).to_numpy(dtype=np.float64)
+        p_var = sbc_agg["pos_var"].fillna(0.0).to_numpy(dtype=np.float64)
+    else:
+        days_avail = agg["days_available"].to_numpy(dtype=np.float64)
+        days_sale = agg["days_with_sale"].to_numpy(dtype=np.float64)
+        n_tot = agg["n_total_periods"].to_numpy(dtype=np.float64)
+        p_mean = nat_p_mean
+        p_var = nat_p_var
 
     with np.errstate(divide="ignore", invalid="ignore"):
         adi = np.where(days_sale > 0.0, days_avail / days_sale, np.inf)
@@ -159,13 +217,13 @@ def classify_demand_regimes(
     vel_tier = np.where(p_pos_eff >= 0.75, 2, np.where(p_pos_eff >= 0.25, 1, 0)).astype(int)
 
     out = agg[id_cols].copy()
-    out["days_available"] = agg["days_available"].astype(int)
-    out["days_with_sale"] = agg["days_with_sale"].astype(int)
+    out["days_available"] = days_avail.astype(int)
+    out["days_with_sale"] = days_sale.astype(int)
     out["adi"] = adi_eff
     out["cv2"] = cv2
     out["zero_rate"] = np.clip(1.0 - p_pos_eff, 0.0, 1.0)
     out["overdispersion"] = (act_var > act_mean).astype(int)
-    out["positive_overdispersion"] = (p_var > p_mean).astype(int)
+    out["positive_overdispersion"] = (nat_p_var > nat_p_mean).astype(int)
     out["velocity_tier"] = vel_tier
     out["demand_regime"] = regime_code
     out["demand_regime_name"] = pd.Series(regime_code, index=out.index).map(DEMAND_REGIME_NAMES).astype("category")
@@ -311,10 +369,13 @@ class TimeSeriesFeatureSpec:
     target_cols: list[str] = field(default_factory=list)
     future_lead_horizon_map: dict[str, int] = field(default_factory=dict)
     target_horizon_map: dict[str, int] = field(default_factory=dict)
+    freq: str = "D"
 
     def to_dict(self) -> dict[str, Any]:
         """Converts this specification into a JSON-serializable dictionary (replacing `NaN` defaults with `None`)."""
         d = asdict(self)
+        if self.freq == "D":
+            d.pop("freq", None)
         for ext in d.get("external_specs", []):
             val = ext.get("default_value")
             if isinstance(val, float) and np.isnan(val):
@@ -355,6 +416,7 @@ class TimeSeriesFeatureSpec:
             target_cols=list(data.get("target_cols", [])),
             future_lead_horizon_map={str(k): int(v) for k, v in data.get("future_lead_horizon_map", {}).items()},
             target_horizon_map={str(k): int(v) for k, v in data.get("target_horizon_map", {}).items()},
+            freq=parse_time_granularity(data.get("freq", "D")).freq,
         )
 
     def save(self, path: str | Path) -> None:
@@ -440,6 +502,7 @@ class TimeSeriesFeatureSpec:
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
         num_test_days: int = 0,
+        num_test_periods: int | None = None,
     ) -> pd.DataFrame:
         """
         Reconstructs the engineered feature panel on a new `sales_df` using this specification
@@ -465,6 +528,8 @@ class TimeSeriesFeatureSpec:
             fit_historical_distributions=False,
             trim_leading_zeros=self.trim_leading_zeros,
             pretrained_series_metadata=series_metadata,
+            freq=self.freq,
+            num_test_periods=num_test_periods,
         )
         if calendar_df is not None:
             for cal_spec in self.calendar_specs:
@@ -668,13 +733,20 @@ class DiscreteTimeSeries:
         fit_historical_distributions: bool = True,
         trim_leading_zeros: bool = False,
         pretrained_series_metadata: pd.DataFrame | None = None,
+        freq: str | TimeGranularity = "D",
+        num_test_periods: int | None = None,
+        complete_periods: bool | None = None,
     ):
         t0 = time.perf_counter()
+        self.granularity: TimeGranularity = parse_time_granularity(freq)
+        self.freq: str = self.granularity.freq
         self.ts_id_cols = list(ts_id_cols)
         self.var_col = var_col
         self.period_col = period_col
         self.num_future_targets = num_future_targets
-        self.num_test_days = num_test_days or 0
+        eff_test = int(num_test_periods) if num_test_periods is not None else (num_test_days or 0)
+        self.num_test_days = eff_test
+        self.num_test_periods = eff_test
         self.downsample_zeros_frac = downsample_zeros_frac
         self.trim_leading_zeros = bool(trim_leading_zeros)
         self.df = df[self.ts_id_cols + [period_col, var_col]].copy()
@@ -684,9 +756,15 @@ class DiscreteTimeSeries:
             self.df[period_col] = pd.to_datetime(self.df[period_col])
         self.start_period = self.df[period_col].min()
         self.end_period = self.df[period_col].max()
-        self.periods = sorted(self.df[period_col].unique())
-        self.num_periods = len(self.periods)
-        self.df[period_col] = self.df[period_col].astype("category")
+        use_complete = (not self.granularity.is_daily) if complete_periods is None else bool(complete_periods)
+        if use_complete:
+            self.periods = self.granularity.build_complete_periods(self.df[period_col])
+            self.num_periods = len(self.periods)
+            self.df[period_col] = pd.Categorical(self.df[period_col], categories=self.periods, ordered=True)
+        else:
+            self.periods = sorted(self.df[period_col].unique())
+            self.num_periods = len(self.periods)
+            self.df[period_col] = self.df[period_col].astype("category")
         self.feature_cols: list[str] = []
         self.target_cols: list[str] = []
         self.categorical_feature_cols: list[str] = []
@@ -711,6 +789,7 @@ class DiscreteTimeSeries:
             use_best_fit_feature=use_best_fit_feature,
             use_one_hot_encoding=use_one_hot_encoding,
             trim_leading_zeros=self.trim_leading_zeros,
+            freq=self.freq,
         )
         self.logger = logger
 
@@ -733,6 +812,10 @@ class DiscreteTimeSeries:
             # Pandas refuses to merge datetime64 keys with categorical keys: merge on the plain datetime values.
             right_df = self.df.assign(**{period_col: self.df[period_col].astype(period_categories.dtype)})
             unique_ts_id_period[period_col] = unique_ts_id_period[period_col].astype(period_categories.dtype)
+        elif use_complete:
+            unique_ts_id_period[period_col] = pd.Categorical(
+                unique_ts_id_period[period_col], categories=period_categories, ordered=True
+            )
         self.df = pd.merge(
             unique_ts_id_period, right_df, on=self.ts_id_cols + [period_col], how="left"
         ).fillna({var_col: default_value})
@@ -975,6 +1058,7 @@ class DiscreteTimeSeries:
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
         num_test_days: int = 0,
+        num_test_periods: int | None = None,
     ) -> pd.DataFrame:
         """
         Applies this panel's learned feature specification and training `series_metadata`
@@ -987,6 +1071,7 @@ class DiscreteTimeSeries:
             external_features=external_features,
             period=period,
             num_test_days=num_test_days,
+            num_test_periods=num_test_periods,
         )
 
     def _engineer_features(
@@ -1195,6 +1280,7 @@ class DiscreteTimeSeries:
             ts_id_cols=self.ts_id_cols,
             period_col=self.period_col,
             var_col=self.var_col,
+            freq=self.freq,
         )
         attach_cols = [
             "adi",

@@ -43,6 +43,7 @@ from probabilistic_modeling.ddlt import DEFAULT_SUPPORT_TOL, DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
 from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES, validate_quantile_levels
 from probabilistic_modeling.models.catboost_quantile import quantile_col_name
+from probabilistic_modeling.time_granularity import parse_time_granularity
 from probabilistic_modeling.models.forecasters import (
     ProbabilisticForecaster,
     _apply_ddlt_across_groups,
@@ -89,18 +90,29 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         period_col: str = "day",
         var_col: str = "demand",
         tol: float = DEFAULT_SUPPORT_TOL,
+        seasonal_period: int | None = None,
+        freq: str | None = None,
     ):
         super().__init__()
         if method not in ("trailing", "seasonal"):
             raise ValueError("'method' must be 'trailing' or 'seasonal'.")
         if window < 1 or n_weeks < 1 or horizon < 1:
             raise ValueError("'window', 'n_weeks' and 'horizon' must be >= 1.")
+        if seasonal_period is not None and int(seasonal_period) < 1:
+            raise ValueError("'seasonal_period' must be >= 1.")
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.method = method
         self.window = int(window)
         self.n_weeks = int(n_weeks)
         self.horizon = int(horizon)
         self.tol = float(tol)
+        self.seasonal_period = int(seasonal_period) if seasonal_period is not None else None
+        self.freq = parse_time_granularity(freq).freq if freq is not None else None
+        self.seasonal_period_: int = (
+            self.seasonal_period
+            if self.seasonal_period is not None
+            else (parse_time_granularity(self.freq).primary_seasonal_period if self.freq is not None else 7)
+        )
         self.ts_id_cols_ = list(ts_id_cols) if ts_id_cols else []
         self.period_col_ = period_col
         self.var_col_ = var_col
@@ -122,11 +134,21 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
             hist = ts
             if not self.ts_id_cols_:
                 raise ValueError("'ts_id_cols' must be given when fitting on a DataFrame.")
+            if self.seasonal_period is not None:
+                self.seasonal_period_ = self.seasonal_period
+            elif self.freq is not None:
+                self.seasonal_period_ = max(1, int(parse_time_granularity(self.freq).primary_seasonal_period))
         else:
             self._bind_training_context(ts)
             self.feature_cols_ = []
             self.cat_feature_cols_ = []
             self.horizon = len(self.target_cols_)
+            if self.seasonal_period is not None:
+                self.seasonal_period_ = self.seasonal_period
+            elif self.freq is not None:
+                self.seasonal_period_ = max(1, int(parse_time_granularity(self.freq).primary_seasonal_period))
+            elif hasattr(ts, "granularity"):
+                self.seasonal_period_ = max(1, int(ts.granularity.primary_seasonal_period))
             if history is not None:
                 hist = history
             elif hasattr(ts, "raw_df") and isinstance(ts.raw_df, pd.DataFrame) and not ts.raw_df.empty:
@@ -156,8 +178,9 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         if self.method == "trailing":
             offsets = np.arange(-self.window, 0)
         else:
-            k0 = h // 7 + 1  # first lag (in weeks) that is strictly before the decision period
-            offsets = h - 7 * np.arange(k0, k0 + self.n_weeks)
+            sp = max(1, int(self.seasonal_period_))
+            k0 = h // sp + 1  # first seasonal lag strictly before the decision period
+            offsets = h - sp * np.arange(k0, k0 + self.n_weeks)
         idx = c[:, None] + offsets[None, :]
         valid = (idx >= 0) & (idx < hist.shape[1]) & (r[:, None] >= 0) & (c[:, None] >= 0)
         vals = hist[np.clip(r, 0, None)[:, None], np.clip(idx, 0, hist.shape[1] - 1)]
@@ -269,17 +292,21 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
     def save(self, out_dir: Path | str) -> Path:
         """Save the baseline configuration to ``out_dir`` (re-attach sales history after loading via ``update_history``)."""
         out_path = Path(out_dir)
-        self._save_base_context(
-            out_path,
-            extra_meta={
-                "quantiles": list(self.quantiles),
-                "method": self.method,
-                "window": self.window,
-                "n_weeks": self.n_weeks,
-                "horizon": self.horizon,
-                "tol": self.tol,
-            },
-        )
+        extra_meta: dict[str, Any] = {
+            "quantiles": list(self.quantiles),
+            "method": self.method,
+            "window": self.window,
+            "n_weeks": self.n_weeks,
+            "horizon": self.horizon,
+            "tol": self.tol,
+        }
+        if self.seasonal_period is not None:
+            extra_meta["seasonal_period"] = self.seasonal_period
+        if self.freq is not None:
+            extra_meta["freq"] = self.freq
+        if self.seasonal_period_ != 7:
+            extra_meta["resolved_seasonal_period"] = self.seasonal_period_
+        self._save_base_context(out_path, extra_meta=extra_meta)
         return out_path
 
     @classmethod
@@ -297,6 +324,14 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
             period_col=meta.get("period_col", "day"),
             var_col=meta.get("var_col", "demand"),
             tol=float(meta.get("tol", DEFAULT_SUPPORT_TOL)),
+            seasonal_period=meta.get("seasonal_period"),
+            freq=meta.get("freq"),
         )
         forecaster._load_base_context(out_path, meta)
+        if "resolved_seasonal_period" in meta and forecaster.seasonal_period is None:
+            forecaster.seasonal_period_ = int(meta["resolved_seasonal_period"])
+        elif forecaster.seasonal_period is None and forecaster.feature_spec_ is not None:
+            forecaster.seasonal_period_ = max(
+                1, int(parse_time_granularity(forecaster.feature_spec_.freq).primary_seasonal_period)
+            )
         return forecaster

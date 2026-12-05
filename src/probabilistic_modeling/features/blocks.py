@@ -44,6 +44,7 @@ from probabilistic_modeling.features.calendar_dimension import (
     ANCHOR_CONTEXT_CATEGORICAL,
     CalendarDimension,
 )
+from probabilistic_modeling.time_granularity import TimeGranularity, parse_time_granularity
 
 _BLOCK_REGISTRY: dict[str, type["FeatureBlock"]] = {}
 
@@ -74,98 +75,351 @@ def _unwrap(series: pd.Series) -> pd.Series:
 
 class PeriodDateMapper:
     """
-    Maps panel periods to calendar dates.
+    Maps panel periods to calendar dates and (for sub-daily / multi-day frequencies) exact timestamps.
 
-    Datetime periods map to themselves. Integer periods (e.g. M5 ``day``) are mapped through a
-    daily linear relation ``date = origin_date + (period - origin_period)`` learned once from a
-    calendar table containing both the period column and a date column, so inference does not
-    need the calendar table to extend into the future.
+    Datetime periods map to themselves. Integer periods (e.g. M5 ``day`` or hourly ``hour_id``) are
+    mapped through a linear relation learned once from a calendar table containing both the period
+    column and a date/timestamp column, so inference does not need the calendar table to extend into
+    the future.
     """
 
-    def __init__(self, is_datetime: bool, origin_period: int | None = None, origin_date: str | None = None):
+    def __init__(
+        self,
+        is_datetime: bool,
+        origin_period: int | None = None,
+        origin_date: str | None = None,
+        freq: str = "D",
+        origin_timestamp: str | None = None,
+        step_seconds: int | None = None,
+    ):
         self.is_datetime = bool(is_datetime)
         self.origin_period = origin_period
         self.origin_date = origin_date
+        self.freq = parse_time_granularity(freq).freq
+        self.origin_timestamp = origin_timestamp
+        self.step_seconds = int(step_seconds) if step_seconds is not None else None
 
     @classmethod
     def fit(cls, ts: Any, calendar_df: pd.DataFrame | None, date_col: str = "date") -> "PeriodDateMapper":
+        gran: TimeGranularity = getattr(ts, "granularity", None) or parse_time_granularity(getattr(ts, "freq", "D"))
         periods = _unwrap(ts.raw_df[ts.period_col])
         if pd.api.types.is_datetime64_any_dtype(periods):
-            return cls(True)
+            return cls(True, freq=gran.freq)
+        if gran.is_step and calendar_df is None:
+            p0 = int(pd.to_numeric(periods, errors="coerce").min())
+            return cls(False, p0, "1970-01-01", freq="step", origin_timestamp="1970-01-01T00:00:00", step_seconds=86400)
         if calendar_df is None or date_col not in calendar_df.columns or ts.period_col not in calendar_df.columns:
             raise ValueError(
                 f"Integer periods need a calendar_df with '{ts.period_col}' and '{date_col}' columns to map periods to dates"
             )
-        cal = calendar_df[[ts.period_col, date_col]].dropna().drop_duplicates()
+        cal = calendar_df[[ts.period_col, date_col]].dropna().drop_duplicates().sort_values(ts.period_col)
         p = cal[ts.period_col].to_numpy(dtype=np.int64)
-        d = pd.to_datetime(cal[date_col]).dt.normalize().to_numpy(dtype="datetime64[D]").astype(np.int64)
-        offset = d - p
-        if len(np.unique(offset)) != 1:
-            raise ValueError("Period -> date mapping is not a daily linear relation (date = origin + period)")
-        p0 = int(p.min())
-        d0 = pd.Timestamp(int(offset[0]) + p0, unit="D").strftime("%Y-%m-%d")
-        return cls(False, p0, d0)
+        if gran.is_daily:
+            d = pd.to_datetime(cal[date_col]).dt.normalize().to_numpy(dtype="datetime64[D]").astype(np.int64)
+            offset = d - p
+            if len(np.unique(offset)) != 1:
+                raise ValueError("Period -> date mapping is not a daily linear relation (date = origin + period)")
+            p0 = int(p.min())
+            d0 = pd.Timestamp(int(offset[0]) + p0, unit="D").strftime("%Y-%m-%d")
+            return cls(False, p0, d0)
+
+        ts_dt = pd.to_datetime(cal[date_col])
+        sec = ts_dt.to_numpy(dtype="datetime64[s]").astype(np.int64)
+        if len(p) >= 2:
+            dp = np.diff(p)
+            dsec = np.diff(sec)
+            if (dp > 0).all() and (dsec > 0).all() and (dsec % dp == 0).all():
+                steps = dsec // dp
+                if len(np.unique(steps)) == 1:
+                    step_s = int(steps[0])
+                    p0 = int(p[0])
+                    ts0 = pd.Timestamp(int(sec[0]), unit="s").isoformat()
+                    d0 = pd.Timestamp(int(sec[0]), unit="s").strftime("%Y-%m-%d")
+                    return cls(False, p0, d0, freq=gran.freq, origin_timestamp=ts0, step_seconds=step_s)
+
+        if gran.step_seconds is not None:
+            step_s = int(gran.step_seconds)
+            p0 = int(p.min())
+            d_norm = ts_dt.dt.normalize().to_numpy(dtype="datetime64[D]").astype(np.int64)
+            d0_int = int(d_norm[np.argmin(p)])
+            s0 = d0_int * 86400
+            implied_days = np.floor_divide(s0 + (p - p0) * step_s, 86400)
+            if np.array_equal(implied_days, d_norm):
+                ts0 = pd.Timestamp(s0, unit="s").isoformat()
+                d0 = pd.Timestamp(d0_int, unit="D").strftime("%Y-%m-%d")
+                return cls(False, p0, d0, freq=gran.freq, origin_timestamp=ts0, step_seconds=step_s)
+
+        raise ValueError(f"Period -> timestamp mapping in calendar_df is not linear for freq={gran.freq!r}")
+
+    def to_epoch_seconds(self, periods: pd.Series | np.ndarray) -> np.ndarray:
+        values = _unwrap(pd.Series(periods)) if not isinstance(periods, pd.Series) else _unwrap(periods)
+        if self.is_datetime:
+            return pd.DatetimeIndex(values).to_numpy(dtype="datetime64[s]").astype(np.int64)
+        if self.origin_timestamp is not None and self.step_seconds is not None:
+            s0 = int(pd.Timestamp(self.origin_timestamp).to_datetime64().astype("datetime64[s]").astype(np.int64))
+            return s0 + (values.to_numpy(dtype=np.int64) - int(self.origin_period)) * int(self.step_seconds)
+        return self.to_day_int(values) * 86400
 
     def to_day_int(self, periods: pd.Series | np.ndarray) -> np.ndarray:
         values = _unwrap(pd.Series(periods)) if not isinstance(periods, pd.Series) else _unwrap(periods)
         if self.is_datetime:
             return pd.DatetimeIndex(values).normalize().to_numpy(dtype="datetime64[D]").astype(np.int64)
+        if self.origin_timestamp is not None and self.step_seconds is not None:
+            return np.floor_divide(self.to_epoch_seconds(values), 86400)
         d0 = pd.Timestamp(self.origin_date).to_datetime64().astype("datetime64[D]").astype(np.int64)
         return values.to_numpy(dtype=np.int64) - int(self.origin_period) + int(d0)
 
     def to_config(self) -> dict[str, Any]:
-        return {"is_datetime": self.is_datetime, "origin_period": self.origin_period, "origin_date": self.origin_date}
+        cfg: dict[str, Any] = {
+            "is_datetime": self.is_datetime,
+            "origin_period": self.origin_period,
+            "origin_date": self.origin_date,
+        }
+        if self.freq != "D":
+            cfg["freq"] = self.freq
+        if self.origin_timestamp is not None:
+            cfg["origin_timestamp"] = self.origin_timestamp
+        if self.step_seconds is not None:
+            cfg["step_seconds"] = self.step_seconds
+        return cfg
 
 
-class PanelGrid:
+class PeriodGrid:
     """
-    Dense ``series x date`` view of a :class:`DiscreteTimeSeries` used by all blocks.
+    Dense ``series x period`` view at the panel's native time unit (e.g. hourly, 15-min, daily, weekly).
 
-    Attributes
-    ----------
-    start : int
-        Day number (days since 1970-01-01) of grid column 0 (the first raw-history date).
-    n_dates : int
-        Number of grid columns; covers raw history plus ``num_future_targets`` days past the last panel date.
-    demand : np.ndarray ``(n_series, n_dates)``
-        Raw demand (0 outside observed history), ``observed`` marks columns with real history.
-    row_series, row_date : np.ndarray
-        For every row of ``ts.df``: series index and grid column of its origin period.
-    series_keys : pd.DataFrame
-        One row per series (``ts_id_cols``) in grid row order.
+    Used by short-term / native-resolution blocks (:class:`DemandStatsBlock`, :class:`HierarchyBlock`,
+    :class:`IntradayFeatureBlock`) so ``shift(1)`` and trailing windows operate in native periods.
     """
 
-    def __init__(self, ts: Any, mapper: PeriodDateMapper):
+    def __init__(self, ts: Any, mapper: PeriodDateMapper, gran: TimeGranularity | None = None):
+        self.granularity = gran or getattr(ts, "granularity", None) or parse_time_granularity(getattr(ts, "freq", mapper.freq))
         id_cols = list(ts.ts_id_cols)
         raw = ts.raw_df
         raw_keys = pd.DataFrame({c: _unwrap(raw[c]) for c in id_cols})
         self.series_keys = raw_keys.drop_duplicates().reset_index(drop=True)
         mi = pd.MultiIndex.from_frame(self.series_keys)
         raw_series = mi.get_indexer(pd.MultiIndex.from_frame(raw_keys))
-        raw_day = mapper.to_day_int(raw[ts.period_col])
         row_keys = pd.DataFrame({c: _unwrap(ts.df[c]) for c in id_cols})
         self.row_series = mi.get_indexer(pd.MultiIndex.from_frame(row_keys))
         if (self.row_series < 0).any():
             raise ValueError("Panel rows reference series missing from the raw history")
-        row_day = mapper.to_day_int(ts.df[ts.period_col])
+
         self.horizon = int(ts.num_future_targets)
-        self.start = int(raw_day.min())
-        self.last_observed = int(raw_day.max())
-        end = int(max(raw_day.max(), row_day.max())) + max(self.horizon - 1, 0)
-        self.n_dates = end - self.start + 1
         self.n_series = len(self.series_keys)
-        self.row_date = row_day - self.start
+
+        step_s = mapper.step_seconds if mapper.step_seconds is not None else self.granularity.step_seconds
+        if step_s is not None and not self.granularity.is_step:
+            self.step_seconds: int | None = int(step_s)
+            raw_sec = mapper.to_epoch_seconds(raw[ts.period_col])
+            row_sec = mapper.to_epoch_seconds(ts.df[ts.period_col])
+            self.start_sec: int | None = int(raw_sec.min())
+            raw_tick = (raw_sec - self.start_sec) // self.step_seconds
+            row_tick = (row_sec - self.start_sec) // self.step_seconds
+            self.start = 0
+            self.last_observed = int(raw_tick.max())
+            end_tick = int(max(raw_tick.max(), row_tick.max())) + max(self.horizon - 1, 0)
+            self.n_dates = end_tick + 1
+            self.row_date = row_tick
+            self._epoch_seconds: np.ndarray | None = self.start_sec + np.arange(self.n_dates, dtype=np.int64) * self.step_seconds
+        else:
+            self.step_seconds = None
+            self.start_sec = None
+            base_periods = list(ts.periods)
+            raw_p = _unwrap(raw[ts.period_col]).to_numpy()
+            row_p = _unwrap(ts.df[ts.period_col]).to_numpy()
+            raw_tick = np.searchsorted(np.asarray(base_periods), raw_p)
+            row_tick = np.searchsorted(np.asarray(base_periods), row_p)
+            self.start = 0
+            self.last_observed = int(raw_tick.max())
+            end_tick = int(max(raw_tick.max(), row_tick.max())) + max(self.horizon - 1, 0)
+            self.n_dates = end_tick + 1
+            self.row_date = row_tick
+            if mapper.is_datetime and self.granularity.pandas_freq is not None and len(base_periods) > 0:
+                extra = max(0, self.n_dates - len(base_periods))
+                fut = (
+                    list(pd.date_range(start=pd.Timestamp(base_periods[-1]), periods=extra + 1, freq=self.granularity.pandas_freq)[1:])
+                    if extra > 0
+                    else []
+                )
+                all_dt = pd.DatetimeIndex(list(base_periods) + fut)
+                self._epoch_seconds = all_dt.to_numpy(dtype="datetime64[s]").astype(np.int64)
+            else:
+                self._epoch_seconds = None
+
         self.demand = np.zeros((self.n_series, self.n_dates), dtype=np.float64)
         vals = pd.to_numeric(raw[ts.var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
-        np.add.at(self.demand, (raw_series, raw_day - self.start), vals)
+        np.add.at(self.demand, (raw_series, raw_tick), vals)
         self.observed = np.zeros(self.n_dates, dtype=bool)
-        self.observed[np.unique(raw_day - self.start)] = True
+        self.observed[np.unique(raw_tick)] = True
+        self.prefix = np.zeros((self.n_series, self.n_dates + 1), dtype=np.float64)
+        np.cumsum(self.demand, axis=1, out=self.prefix[:, 1:])
+
+    @property
+    def epoch_seconds(self) -> np.ndarray:
+        if self._epoch_seconds is None:
+            raise ValueError("PeriodGrid has no calendar timestamps (freq='step')")
+        return self._epoch_seconds
+
+    @property
+    def timestamps(self) -> pd.DatetimeIndex:
+        return pd.DatetimeIndex(pd.to_datetime(self.epoch_seconds, unit="s"))
+
+    def cols_for_horizon(self, h: int) -> np.ndarray:
+        return np.clip(self.row_date + int(h), 0, self.n_dates - 1)
+
+    def window_sum(self, lo: np.ndarray, hi: np.ndarray, weights_prefix: np.ndarray | None = None) -> np.ndarray:
+        p = self.prefix if weights_prefix is None else weights_prefix
+        lo_c = np.clip(lo, 0, self.n_dates)
+        hi_c = np.clip(hi, 0, self.n_dates)
+        return p[:, hi_c] - p[:, lo_c]
+
+    def trailing(self, window: int) -> tuple[np.ndarray, np.ndarray]:
+        hi = np.arange(self.n_dates)
+        return np.maximum(hi - window, 0), hi
+
+
+class PanelGrid:
+    """
+    Dense ``series x date`` (daily calendar resolution) view of a :class:`DiscreteTimeSeries`.
+
+    Used by calendar, annual-anchor, and festival-lift blocks (:class:`CalendarFeatureBlock`,
+    :class:`AnnualLagBlock`, :class:`EventLiftBlock`). Regardless of whether the panel's native
+    step is sub-daily (``"h"``, ``"15min"``), daily (``"D"``), or super-daily (``"W"``, ``"MS"``),
+    this grid always indexes contiguous calendar days ``[start, start + n_dates - 1]`` and maps
+    each panel row + forecast horizon ``(row, h)`` onto its corresponding target calendar day(s).
+    """
+
+    def __init__(self, ts: Any, mapper: PeriodDateMapper, gran: TimeGranularity | None = None):
+        self.granularity = gran or getattr(ts, "granularity", None) or parse_time_granularity(getattr(ts, "freq", mapper.freq))
+        if self.granularity.is_step:
+            raise ValueError("Calendar-based feature blocks cannot be used with unitless freq='step'.")
+        id_cols = list(ts.ts_id_cols)
+        raw = ts.raw_df
+        raw_keys = pd.DataFrame({c: _unwrap(raw[c]) for c in id_cols})
+        self.series_keys = raw_keys.drop_duplicates().reset_index(drop=True)
+        mi = pd.MultiIndex.from_frame(self.series_keys)
+        raw_series = mi.get_indexer(pd.MultiIndex.from_frame(raw_keys))
+        row_keys = pd.DataFrame({c: _unwrap(ts.df[c]) for c in id_cols})
+        self.row_series = mi.get_indexer(pd.MultiIndex.from_frame(row_keys))
+        if (self.row_series < 0).any():
+            raise ValueError("Panel rows reference series missing from the raw history")
+
+        self.horizon = int(ts.num_future_targets)
+        self.n_series = len(self.series_keys)
+        self._target_day_cols: list[np.ndarray] | None = None
+        self._superdaily_spans: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+        vals = pd.to_numeric(raw[ts.var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+
+        if self.granularity.is_daily:
+            raw_day = mapper.to_day_int(raw[ts.period_col])
+            row_day = mapper.to_day_int(ts.df[ts.period_col])
+            self.start = int(raw_day.min())
+            self.last_observed = int(raw_day.max())
+            end = int(max(raw_day.max(), row_day.max())) + max(self.horizon - 1, 0)
+            self.n_dates = end - self.start + 1
+            self.row_date = row_day - self.start
+            self.max_horizon_day_offset = max(self.horizon - 1, 0)
+            self.horizon_days_span = self.horizon
+            self.demand = np.zeros((self.n_series, self.n_dates), dtype=np.float64)
+            np.add.at(self.demand, (raw_series, raw_day - self.start), vals)
+            self.observed = np.zeros(self.n_dates, dtype=bool)
+            self.observed[np.unique(raw_day - self.start)] = True
+        elif self.granularity.is_subdaily:
+            step_s = int(mapper.step_seconds if mapper.step_seconds is not None else (self.granularity.step_seconds or 3600))
+            raw_sec = mapper.to_epoch_seconds(raw[ts.period_col])
+            row_sec = mapper.to_epoch_seconds(ts.df[ts.period_col])
+            raw_day = np.floor_divide(raw_sec, 86400)
+            row_day = np.floor_divide(row_sec, 86400)
+            max_h = max(self.horizon - 1, 0)
+            max_target_day = int(np.floor_divide(int(row_sec.max()) + max_h * step_s, 86400)) if len(row_sec) else int(raw_day.max())
+            self.start = int(raw_day.min())
+            self.last_observed = int(raw_day.max())
+            end = int(max(raw_day.max(), max_target_day))
+            self.n_dates = end - self.start + 1
+            self.row_date = row_day - self.start
+
+            n_h_slots = max(self.horizon, 1)
+            self._target_day_cols = [
+                np.clip(np.floor_divide(row_sec + h * step_s, 86400) - self.start, 0, self.n_dates - 1)
+                for h in range(n_h_slots)
+            ]
+            max_day_off = (
+                int(np.max(self._target_day_cols[-1] - self.row_date))
+                if (self.horizon > 0 and len(self.row_date) > 0)
+                else 0
+            )
+            self.max_horizon_day_offset = max(max_day_off, 0)
+            self.horizon_days_span = self.max_horizon_day_offset + 1
+
+            self.demand = np.zeros((self.n_series, self.n_dates), dtype=np.float64)
+            raw_day_col = raw_day - self.start
+            np.add.at(self.demand, (raw_series, raw_day_col), vals)
+
+            # Exclude incomplete boundary days (e.g. mid-day cutoff on the final day) so daily totals are unbiased:
+            uniq_pairs = np.unique(raw_sec)
+            ticks_per_day = np.bincount(np.floor_divide(uniq_pairs, 86400) - self.start, minlength=self.n_dates)
+            full_ticks = int(ticks_per_day.max()) if len(ticks_per_day) else 1
+            obs_days = np.unique(raw_day_col)
+            self.observed = np.zeros(self.n_dates, dtype=bool)
+            self.observed[obs_days] = True
+            for b_col in (int(obs_days[0]), int(obs_days[-1])) if len(obs_days) else ():
+                if full_ticks > 1 and 0 <= b_col < self.n_dates and ticks_per_day[b_col] < full_ticks:
+                    self.observed[b_col] = False
+                    self.demand[:, b_col] = 0.0
+        else:
+            # Super-daily (e.g. weekly 'W', multi-day '2D', monthly 'MS'):
+            pgrid = PeriodGrid(ts, mapper, self.granularity)
+            p_sec = pgrid.epoch_seconds
+            p_start_days = np.floor_divide(p_sec, 86400)
+            if pgrid.step_seconds is not None:
+                span_days = max(1, pgrid.step_seconds // 86400)
+                p_end_days = p_start_days + span_days
+            elif len(p_start_days) >= 2:
+                diffs = np.diff(p_start_days)
+                last_span = int(diffs[-1])
+                p_end_days = np.concatenate([p_start_days[1:], [p_start_days[-1] + last_span]])
+            else:
+                span_days = max(1, int(round(1.0 / self.granularity.periods_per_day)))
+                p_end_days = p_start_days + span_days
+
+            self.start = int(p_start_days[0])
+            end = int(p_end_days[-1]) - 1
+            self.n_dates = max(1, end - self.start + 1)
+            p_lo = np.clip(p_start_days - self.start, 0, self.n_dates)
+            p_hi = np.clip(p_end_days - self.start, 0, self.n_dates)
+            self._superdaily_spans = (p_lo, p_hi, pgrid.row_date)
+            self.row_date = p_lo[np.clip(pgrid.row_date, 0, len(p_lo) - 1)]
+            max_h = max(self.horizon - 1, 0)
+            max_p_idx = np.clip(pgrid.row_date + max_h, 0, len(p_hi) - 1)
+            self.max_horizon_day_offset = (
+                int(np.max(p_hi[max_p_idx] - 1 - self.row_date)) if len(self.row_date) > 0 else 0
+            )
+            self.horizon_days_span = self.max_horizon_day_offset + 1
+
+            self.demand = np.zeros((self.n_series, self.n_dates), dtype=np.float64)
+            self.observed = np.zeros(self.n_dates, dtype=bool)
+            for k_idx in range(len(p_lo)):
+                if not pgrid.observed[k_idx]:
+                    continue
+                lo_k, hi_k = int(p_lo[k_idx]), int(p_hi[k_idx])
+                span_k = max(1, hi_k - lo_k)
+                self.demand[:, lo_k:hi_k] = (pgrid.demand[:, k_idx] / float(span_k))[:, None]
+                self.observed[lo_k:hi_k] = True
+            self.last_observed = int(self.start + np.flatnonzero(self.observed)[-1]) if self.observed.any() else self.start
+
         self.prefix = np.zeros((self.n_series, self.n_dates + 1), dtype=np.float64)
         np.cumsum(self.demand, axis=1, out=self.prefix[:, 1:])
 
     @property
     def dates(self) -> pd.DatetimeIndex:
         return pd.DatetimeIndex(pd.to_datetime(np.arange(self.start, self.start + self.n_dates), unit="D"))
+
+    def cols_for_horizon(self, h: int) -> np.ndarray:
+        if self._target_day_cols is not None:
+            return self._target_day_cols[min(int(h), len(self._target_day_cols) - 1)]
+        return np.clip(self.row_date + int(h), 0, self.n_dates - 1)
 
     def window_sum(self, lo: np.ndarray, hi: np.ndarray, weights_prefix: np.ndarray | None = None) -> np.ndarray:
         """Sum over grid columns ``[lo, hi)`` (date-level vectors) for every series -> ``(n_series, len(lo))``."""
@@ -180,9 +434,85 @@ class PanelGrid:
         return np.maximum(hi - window, 0), hi
 
 
+def _reduce_daily_to_superdaily_periods(
+    matrix: np.ndarray,
+    p_lo: np.ndarray,
+    p_hi: np.ndarray,
+    name: str,
+    categorical: bool,
+) -> np.ndarray:
+    """Aggregate a daily ``(n_entities, n_dates)`` feature matrix onto super-daily period spans ``[p_lo, p_hi)``."""
+    n_ent = matrix.shape[0]
+    n_per = len(p_lo)
+    if categorical:
+        out_c = np.empty((n_ent, n_per), dtype=object)
+        is_ev_cat = "event" in name
+        for k in range(n_per):
+            lo, hi = int(p_lo[k]), int(p_hi[k])
+            if hi <= lo:
+                out_c[:, k] = "none"
+                continue
+            sl = matrix[:, lo:hi]
+            if is_ev_cat:
+                for e in range(n_ent):
+                    vals = sl[e]
+                    picked = "none"
+                    for v in vals:
+                        sv = str(v)
+                        if sv not in ("none", "", "nan", "None"):
+                            picked = sv
+                            break
+                    out_c[e, k] = picked
+            else:
+                out_c[:, k] = sl[:, 0]
+        return out_c
+
+    arr = np.asarray(matrix, dtype=np.float64)
+    out = np.zeros((n_ent, n_per), dtype=np.float64)
+    is_avail = name.endswith("_available")
+    is_bin_max = (not is_avail) and (
+        name.startswith("is_")
+        or name.endswith(
+            (
+                "_is_event",
+                "_is_event_affected",
+                "_event_match",
+                "_event_new",
+                "_event_lost",
+                "_weekday_match",
+                "_payday_match",
+                "_matched",
+            )
+        )
+    )
+    is_dist = name.startswith(("days_to_", "days_since_"))
+    is_sum = name == "event_count"
+
+    for k in range(n_per):
+        lo, hi = int(p_lo[k]), int(p_hi[k])
+        if hi <= lo:
+            continue
+        sl = arr[:, lo:hi]
+        if is_avail:
+            out[:, k] = np.min(sl, axis=1)
+        elif is_bin_max:
+            out[:, k] = np.max(sl, axis=1)
+        elif is_dist:
+            if np.nanmin(sl) < 0.0:
+                idx_min = np.argmin(np.abs(sl), axis=1)
+                out[:, k] = sl[np.arange(n_ent), idx_min]
+            else:
+                out[:, k] = np.min(sl, axis=1)
+        elif is_sum:
+            out[:, k] = np.sum(sl, axis=1)
+        else:
+            out[:, k] = np.mean(sl, axis=1)
+    return out
+
+
 def _attach(
     ts: Any,
-    grid: PanelGrid,
+    grid: PanelGrid | PeriodGrid,
     name: str,
     matrix: np.ndarray,
     entity_of_row: np.ndarray | None,
@@ -191,7 +521,7 @@ def _attach(
     fill_value: Any = 0.0,
 ) -> list[str]:
     """
-    Attach an ``(n_entities, n_dates)`` feature matrix to ``ts.df``.
+    Attach an ``(n_entities, n_cols)`` feature matrix to ``ts.df``.
 
     ``entity_of_row`` maps each panel row to a matrix row (``None`` = single date-level row).
     With ``align=True`` columns for every horizon ``h`` are created and registered in
@@ -201,11 +531,20 @@ def _attach(
     horizons = list(range(grid.horizon)) if (align and grid.horizon > 0) else [0]
     created: list[str] = []
 
+    superdaily_spans = getattr(grid, "_superdaily_spans", None)
+    if superdaily_spans is not None:
+        p_lo, p_hi, p_row_idx = superdaily_spans
+        matrix = _reduce_daily_to_superdaily_periods(matrix, p_lo, p_hi, name, categorical)
+        max_col = matrix.shape[1] - 1
+        col_for_h = lambda h: np.clip(p_row_idx + int(h), 0, max_col)
+    else:
+        col_for_h = grid.cols_for_horizon
+
     def _col(base: str, h: int) -> str:
         return base if h == 0 else f"{base}_lag_minus_{h}"
 
     def _gather(h: int) -> np.ndarray:
-        cols = np.clip(grid.row_date + h, 0, grid.n_dates - 1)
+        cols = col_for_h(h)
         return matrix[ent, cols]
 
     def _register(col: str, h: int, is_cat: bool) -> None:
@@ -225,13 +564,13 @@ def _attach(
         for li in range(1, len(levels)):  # drop_first reference level
             for h in horizons:
                 col = _col(f"{name}_{levels[li]}", h)
-                new_cols[col] = (matrix_codes[ent, np.clip(grid.row_date + h, 0, grid.n_dates - 1)] == li).astype(np.int8)
+                new_cols[col] = (matrix_codes[ent, col_for_h(h)] == li).astype(np.int8)
                 _register(col, h, False)
     else:
         for h in horizons:
             col = _col(name, h)
             if categorical:
-                row_codes = matrix_codes[ent, np.clip(grid.row_date + h, 0, grid.n_dates - 1)]
+                row_codes = matrix_codes[ent, col_for_h(h)]
                 new_cols[col] = pd.Categorical.from_codes(row_codes, categories=pd.Index(levels.astype(object)))
             else:
                 arr = _gather(h).astype(np.float32)
@@ -277,6 +616,7 @@ class FeatureBlock(ABC):
     """
 
     kind: ClassVar[str] = "base"
+    grid_resolution: ClassVar[str] = "daily"  # "daily" (PanelGrid) or "period" (PeriodGrid)
 
     def __init__(self, date_col: str = "date", period_mapping: dict[str, Any] | None = None):
         self.date_col = date_col
@@ -284,7 +624,7 @@ class FeatureBlock(ABC):
         self.created_columns: list[str] = []
 
     @abstractmethod
-    def compute(self, ts: Any, grid: PanelGrid) -> list[str]:
+    def compute(self, ts: Any, grid: Any) -> list[str]:
         """Computes and attaches features to ``ts.df``; returns created column names."""
 
     @abstractmethod
@@ -297,7 +637,11 @@ class FeatureBlock(ABC):
             self.period_mapping = mapper.to_config()
         else:
             mapper = PeriodDateMapper(**self.period_mapping)
-        grid = PanelGrid(ts, mapper)
+        gran = getattr(ts, "granularity", None) or parse_time_granularity(getattr(ts, "freq", mapper.freq))
+        if self.grid_resolution == "period" and not gran.is_daily:
+            grid: Any = PeriodGrid(ts, mapper, gran)
+        else:
+            grid = PanelGrid(ts, mapper, gran)
         self.created_columns = self.compute(ts, grid)
         _dedupe_registrations(ts)
         return self.created_columns
@@ -398,6 +742,7 @@ class DemandStatsBlock(FeatureBlock):
     """
 
     kind: ClassVar[str] = "demand_stats"
+    grid_resolution: ClassVar[str] = "period"
     _LEVEL = {"median", "max", "ewm", "nonzero_mean"}
 
     def __init__(
@@ -542,10 +887,11 @@ class AnnualLagBlock(FeatureBlock):
             lag_days = table[f"{p}_lag_days"].to_numpy()
             a_col = np.where(a_avail, cols - lag_days, 0)
             in_hist = a_avail & (a_col >= 0) & grid.observed[np.clip(a_col, 0, grid.n_dates - 1)]
-            # Leakage guard: anchor windows must end before every origin that targets this date.
+            # Leakage guard: anchor windows must end before every origin day that targets this date.
             max_half = max([w - w // 2 - 1 for w in self.windows] + [0])
             used = lag_days[in_hist]
-            if used.size and used.min() - max_half - (grid.horizon - 1) < 1:
+            max_h_days = getattr(grid, "max_horizon_day_offset", grid.horizon - 1)
+            if used.size and used.min() - max_half - max_h_days < 1:
                 raise ValueError(
                     f"Anchor '{p}' is too close to the target date (min lag {used.min()} days) for horizon "
                     f"{grid.horizon} and windows {self.windows}: annual features would leak future demand"
@@ -709,11 +1055,12 @@ class EventLiftBlock(FeatureBlock):
         out_zf = np.zeros((grid.n_series, grid.n_dates))
         best = np.full(grid.n_dates, np.iinfo(np.int64).max)
         names = inst["event_name"].to_numpy() if len(inst) else np.array([])
+        h_days_span = getattr(grid, "horizon_days_span", grid.horizon)
         for j in range(len(inst)):
             prev = [
                 q
                 for q in range(len(inst))
-                if names[q] == names[j] and e_col[q] + ev.post_window + grid.horizon < s_col[j] - ev.pre_window
+                if names[q] == names[j] and e_col[q] + ev.post_window + h_days_span < s_col[j] - ev.pre_window
             ]
             for ph, (lo_arr, hi_arr) in phases.items():
                 lo, hi = max(int(lo_arr[j]), 0), min(int(hi_arr[j]), grid.n_dates)
@@ -766,6 +1113,7 @@ class HierarchyBlock(FeatureBlock):
     """
 
     kind: ClassVar[str] = "hierarchy"
+    grid_resolution: ClassVar[str] = "period"
 
     def __init__(self, level_cols: Sequence[str] = ("cat_id",), windows: Sequence[int] = (28,), **kwargs: Any):
         super().__init__(**kwargs)
@@ -800,4 +1148,205 @@ class HierarchyBlock(FeatureBlock):
             for a, b in zip(ws[:-1], ws[1:]):
                 growth = np.log1p(means[a]) - np.log1p(means[b])
                 created += _attach(ts, grid, f"{level}_growth_{a}_{b}", growth, g_idx[grid.row_series], False, False)
+        return created
+
+
+# ---------------------------------------------------------------------------
+# Sub-daily (intraday) calendar & target-slot historical profile features
+# ---------------------------------------------------------------------------
+
+
+def _attach_strided_slot_means(
+    ts: Any,
+    grid: PeriodGrid,
+    stride: int,
+    windows: list[int],
+    prefix_name: str,
+    unit_suffix: str,
+    align: bool,
+    log1p: bool,
+) -> list[str]:
+    """
+    Attach leak-free trailing same-slot means across ``windows`` cycles of ``stride`` periods.
+
+    For row ``i`` at origin tick ``c0`` targeting horizon ``h`` (tick ``c0 + h``), averages up to
+    ``w`` past observed occurrences ``last_tick - m * stride`` where
+    ``last_tick = c0 + (h % stride) - stride <= c0 - 1`` is strictly prior to ``c0`` and matches
+    ``(c0 + h) % stride``.
+    """
+    if not windows or stride < 1:
+        return []
+    n_series = grid.n_series
+    n_ticks = grid.n_dates
+    n_cycles = (n_ticks + stride - 1) // stride
+    padded_len = n_cycles * stride
+
+    obs_mask = grid.observed & (np.arange(n_ticks) <= grid.last_observed)
+    dem_pad = np.zeros((n_series, padded_len), dtype=np.float64)
+    dem_pad[:, :n_ticks] = np.where(obs_mask[None, :], grid.demand, 0.0)
+    obs_pad = np.zeros(padded_len, dtype=np.float64)
+    obs_pad[:n_ticks] = obs_mask.astype(np.float64)
+
+    dem_csum = np.zeros((n_series, n_cycles + 1, stride), dtype=np.float64)
+    np.cumsum(dem_pad.reshape(n_series, n_cycles, stride), axis=1, out=dem_csum[:, 1:, :])
+    obs_csum = np.zeros((n_cycles + 1, stride), dtype=np.float64)
+    np.cumsum(obs_pad.reshape(n_cycles, stride), axis=0, out=obs_csum[1:, :])
+
+    horizons = list(range(grid.horizon)) if (align and grid.horizon > 0) else [0]
+    row_s = grid.row_series
+    c0 = grid.row_date
+    new_cols: dict[str, np.ndarray] = {}
+    created: list[str] = []
+
+    for w in windows:
+        w_int = int(w)
+        base = f"{prefix_name}_{w_int}{unit_suffix}"
+        for h in horizons:
+            last_tick = c0 + (int(h) % stride) - stride
+            valid = last_tick >= 0
+            safe_tick = np.where(valid, last_tick, 0)
+            slot = safe_tick % stride
+            cyc_hi = np.where(valid, np.minimum((safe_tick // stride) + 1, n_cycles), 0)
+            cyc_lo = np.where(valid, np.maximum(cyc_hi - w_int, 0), 0)
+
+            tot = dem_csum[row_s, cyc_hi, slot] - dem_csum[row_s, cyc_lo, slot]
+            cnt = obs_csum[cyc_hi, slot] - obs_csum[cyc_lo, slot]
+            arr = np.divide(tot, cnt, out=np.zeros_like(tot), where=cnt > 0.0)
+            if log1p:
+                arr = np.log1p(np.maximum(arr, 0.0))
+
+            col = base if h == 0 else f"{base}_lag_minus_{h}"
+            new_cols[col] = arr.astype(np.float32)
+            ts.feature_cols.append(col)
+            if align:
+                ts.target_horizon_map[col] = h
+                if h > 0:
+                    ts.future_lead_horizon_map[col] = h
+            created.append(col)
+
+    drop = [c for c in new_cols if c in ts.df.columns]
+    if drop:
+        ts.df.drop(columns=drop, inplace=True)
+    if new_cols:
+        ts.df = pd.concat([ts.df, pd.DataFrame(new_cols, index=ts.df.index)], axis=1)
+    return created
+
+
+@register_block
+class IntradayFeatureBlock(FeatureBlock):
+    """
+    Intraday calendar, cyclical Fourier, operating-hours, and target-slot-aligned historical
+    profile features for sub-daily panels (e.g. ``freq="h"``, ``"30min"``, ``"15min"``).
+
+    Complements the daily calendar / annual-lag / festival-lift blocks so models jointly see:
+    - **Daily level & event context** (:class:`CalendarFeatureBlock`, :class:`AnnualLagBlock`,
+      :class:`EventLiftBlock`), and
+    - **Diurnal shape & same-slot baselines** (:class:`IntradayFeatureBlock`):
+      ``hour_of_day`` (and ``minute_of_hour`` when step < 1h), diurnal harmonics ``tod_sin_k`` /
+      ``tod_cos_k``, weekly diurnal harmonics ``tow_sin_k`` / ``tow_cos_k``, optional
+      ``is_active_hour``, trailing ``w``-day same-slot-of-day means ``slot_mean_<w>d``, and
+      trailing ``m``-week same-weekday-and-slot means ``weekslot_mean_<m>w``.
+    """
+
+    kind: ClassVar[str] = "intraday"
+    grid_resolution: ClassVar[str] = "period"
+
+    def __init__(
+        self,
+        fourier_order: int = 2,
+        weekly_fourier_order: int = 1,
+        include_hour: bool = True,
+        categorical_hour: bool = True,
+        include_slot: bool = False,
+        active_hours: Sequence[int] | None = None,
+        same_slot_windows: Sequence[int] = (7, 28),
+        same_weekslot_weeks: Sequence[int] = (4,),
+        align_to_target_horizon: bool = True,
+        log1p: bool = True,
+        **kwargs: Any,
+    ):
+        super().__init__(**kwargs)
+        if active_hours is not None and len(active_hours) != 2:
+            raise ValueError("'active_hours' must be a (start_hour, end_hour) pair in 0..24.")
+        self.fourier_order = int(fourier_order)
+        self.weekly_fourier_order = int(weekly_fourier_order)
+        self.include_hour = bool(include_hour)
+        self.categorical_hour = bool(categorical_hour)
+        self.include_slot = bool(include_slot)
+        self.active_hours = [int(active_hours[0]), int(active_hours[1])] if active_hours is not None else None
+        self.same_slot_windows = [int(w) for w in same_slot_windows]
+        self.same_weekslot_weeks = [int(w) for w in same_weekslot_weeks]
+        self.align_to_target_horizon = bool(align_to_target_horizon)
+        self.log1p = bool(log1p)
+
+    def params(self) -> dict[str, Any]:
+        return {
+            "fourier_order": self.fourier_order,
+            "weekly_fourier_order": self.weekly_fourier_order,
+            "include_hour": self.include_hour,
+            "categorical_hour": self.categorical_hour,
+            "include_slot": self.include_slot,
+            "active_hours": list(self.active_hours) if self.active_hours is not None else None,
+            "same_slot_windows": list(self.same_slot_windows),
+            "same_weekslot_weeks": list(self.same_weekslot_weeks),
+            "align_to_target_horizon": self.align_to_target_horizon,
+            "log1p": self.log1p,
+        }
+
+    def compute(self, ts: Any, grid: PeriodGrid) -> list[str]:
+        if not isinstance(grid, PeriodGrid) or not grid.granularity.is_subdaily:
+            raise ValueError(
+                f"IntradayFeatureBlock requires a sub-daily panel frequency (e.g. freq='h' or '30min'), "
+                f"got freq={getattr(ts, 'freq', 'D')!r}."
+            )
+        align = self.align_to_target_horizon
+        ts_idx = grid.timestamps
+        sec = grid.epoch_seconds
+        step_s = int(grid.step_seconds or 3600)
+        steps_day = grid.granularity.steps_per_day_int
+        created: list[str] = []
+
+        hour = ts_idx.hour.to_numpy()
+        if self.include_hour:
+            h_mat = (hour.astype(object) if self.categorical_hour else hour.astype(np.float64))[None, :]
+            created += _attach(ts, grid, "hour_of_day", h_mat, None, align, self.categorical_hour)
+
+        if step_s < 3600:
+            minute = ts_idx.minute.to_numpy().astype(np.float64)[None, :]
+            created += _attach(ts, grid, "minute_of_hour", minute, None, align, False)
+
+        if self.include_slot:
+            slot = ((sec % 86400) // step_s)
+            s_mat = (slot.astype(object) if self.categorical_hour else slot.astype(np.float64))[None, :]
+            created += _attach(ts, grid, "slot_of_day", s_mat, None, align, self.categorical_hour)
+
+        if self.active_hours is not None:
+            h_lo, h_hi = self.active_hours
+            if h_lo <= h_hi:
+                is_act = ((hour >= h_lo) & (hour < h_hi)).astype(np.float64)
+            else:
+                is_act = ((hour >= h_lo) | (hour < h_hi)).astype(np.float64)
+            created += _attach(ts, grid, "is_active_hour", is_act[None, :], None, align, False)
+
+        sec_of_day = (sec % 86400).astype(np.float64)
+        for k in range(1, self.fourier_order + 1):
+            ang = 2.0 * np.pi * float(k) * sec_of_day / 86400.0
+            created += _attach(ts, grid, f"tod_sin_{k}", np.sin(ang)[None, :], None, align, False)
+            created += _attach(ts, grid, f"tod_cos_{k}", np.cos(ang)[None, :], None, align, False)
+
+        dow = ts_idx.dayofweek.to_numpy().astype(np.float64)
+        sec_of_week = dow * 86400.0 + sec_of_day
+        for k in range(1, self.weekly_fourier_order + 1):
+            w_ang = 2.0 * np.pi * float(k) * sec_of_week / (7.0 * 86400.0)
+            created += _attach(ts, grid, f"tow_sin_{k}", np.sin(w_ang)[None, :], None, align, False)
+            created += _attach(ts, grid, f"tow_cos_{k}", np.cos(w_ang)[None, :], None, align, False)
+
+        if self.same_slot_windows:
+            created += _attach_strided_slot_means(
+                ts, grid, steps_day, self.same_slot_windows, "slot_mean", "d", align, self.log1p
+            )
+        if self.same_weekslot_weeks:
+            created += _attach_strided_slot_means(
+                ts, grid, 7 * steps_day, self.same_weekslot_weeks, "weekslot_mean", "w", align, self.log1p
+            )
         return created
