@@ -63,11 +63,13 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         Quantile levels to predict (same convention as :class:`CatBoostQuantileForecaster`).
     method : {"trailing", "seasonal"}, default "trailing"
         - ``"trailing"``: last ``window`` periods ``[t - window, t)``.
-        - ``"seasonal"``: last ``n_weeks`` same-weekday observations ``t + h - 7 * k`` before ``t``.
+        - ``"seasonal"``: last ``n_seasons`` same-season observations ``t + h - S * k`` before ``t``
+          (where ``S`` is ``seasonal_period_``, e.g. ``7`` for daily data or ``168`` for hourly data).
     window : int, default 56
         Trailing window length in periods (used when ``method="trailing"``).
-    n_weeks : int, default 8
-        Number of same-weekday historical observations (used when ``method="seasonal"``).
+    n_seasons : int, default 8
+        Number of historical seasonal cycles (used when ``method="seasonal"``; ``n_weeks`` is
+        accepted as a backward-compatible keyword alias).
     horizon : int, default 7
         Number of forecast horizons ``target_t_plus_0 .. target_t_plus_{horizon-1}`` (overridden
         automatically when fitted on a :class:`DiscreteTimeSeries`).
@@ -84,7 +86,7 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         quantiles: tuple[float, ...] | list[float] = DEFAULT_QUANTILES,
         method: str = "trailing",
         window: int = 56,
-        n_weeks: int = 8,
+        n_seasons: int = 8,
         horizon: int = 7,
         ts_id_cols: list[str] | None = None,
         period_col: str = "day",
@@ -92,18 +94,22 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         tol: float = DEFAULT_SUPPORT_TOL,
         seasonal_period: int | None = None,
         freq: str | None = None,
+        *,
+        n_weeks: int | None = None,
     ):
         super().__init__()
         if method not in ("trailing", "seasonal"):
             raise ValueError("'method' must be 'trailing' or 'seasonal'.")
-        if window < 1 or n_weeks < 1 or horizon < 1:
-            raise ValueError("'window', 'n_weeks' and 'horizon' must be >= 1.")
+        eff_seasons = int(n_weeks) if n_weeks is not None else int(n_seasons)
+        if window < 1 or eff_seasons < 1 or horizon < 1:
+            raise ValueError("'window', 'n_seasons' and 'horizon' must be >= 1.")
         if seasonal_period is not None and int(seasonal_period) < 1:
             raise ValueError("'seasonal_period' must be >= 1.")
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.method = method
         self.window = int(window)
-        self.n_weeks = int(n_weeks)
+        self.n_seasons = eff_seasons
+        self.n_weeks = eff_seasons
         self.horizon = int(horizon)
         self.tol = float(tol)
         self.seasonal_period = int(seasonal_period) if seasonal_period is not None else None
@@ -180,7 +186,7 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         else:
             sp = max(1, int(self.seasonal_period_))
             k0 = h // sp + 1  # first seasonal lag strictly before the decision period
-            offsets = h - sp * np.arange(k0, k0 + self.n_weeks)
+            offsets = h - sp * np.arange(k0, k0 + self.n_seasons)
         idx = c[:, None] + offsets[None, :]
         valid = (idx >= 0) & (idx < hist.shape[1]) & (r[:, None] >= 0) & (c[:, None] >= 0)
         vals = hist[np.clip(r, 0, None)[:, None], np.clip(idx, 0, hist.shape[1] - 1)]
@@ -255,11 +261,13 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: Any = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Predict empirical quantiles and propagate them into DDLT distributions or target
@@ -267,6 +275,7 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         predictions = self.predict(ts, df=df, period=period)
         target_cols = list(self.target_cols_)
         return _apply_ddlt_across_groups(
@@ -283,7 +292,7 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
                 target_cols,
                 self.quantiles,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=self.period_col_,
             ),
         )
@@ -296,7 +305,8 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
             "quantiles": list(self.quantiles),
             "method": self.method,
             "window": self.window,
-            "n_weeks": self.n_weeks,
+            "n_seasons": self.n_seasons,
+            "n_weeks": self.n_seasons,
             "horizon": self.horizon,
             "tol": self.tol,
         }
@@ -318,7 +328,7 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
             quantiles=meta.get("quantiles", DEFAULT_QUANTILES),
             method=meta.get("method", "trailing"),
             window=int(meta.get("window", 56)),
-            n_weeks=int(meta.get("n_weeks", 8)),
+            n_seasons=int(meta.get("n_seasons", meta.get("n_weeks", 8))),
             horizon=int(meta.get("horizon", 7)),
             ts_id_cols=meta.get("ts_id_cols"),
             period_col=meta.get("period_col", "day"),

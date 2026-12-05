@@ -61,7 +61,7 @@ ts = DiscreteTimeSeries(
     lags=(1, 7, 14),             # past demand lags (log1p-scaled)
     rolling_windows=(7, 28),     # 1-step-shifted trailing rolling means
     num_future_targets=7,        # forecast 7 daily horizons (t+0 .. t+6)
-    num_test_days=28,            # hold out the last 28 days for backtesting
+    num_test_periods=28,         # hold out the last 28 periods for backtesting
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -116,7 +116,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,                # daily review
     return_distribution=True,
-    pred_first_day=False,        # order placed after day t's demand
+    pred_first_period=False,     # compute DDLT across all 28 test decision periods
 )
 
 # Inspect the first row's DDLT distribution:

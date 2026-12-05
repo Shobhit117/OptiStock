@@ -176,19 +176,26 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
         quantiles: tuple[float, ...] | list[float] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | list[str] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         catboost_params: dict[str, Any] | None = None,
         tol: float = 1e-4,
         restrict_future_leads: bool = False,
         velocity_tiers: bool | str = False,
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ):
         super().__init__()
+        eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods)
+        eff_max_train = max_train_days if max_train_days is not None else max_train_periods
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
-        self.num_valid_days = num_valid_days
-        self.max_train_days = max_train_days
+        self.num_valid_periods = eff_valid
+        self.num_valid_days = eff_valid
+        self.max_train_periods = eff_max_train
+        self.max_train_days = eff_max_train
         self.catboost_params = catboost_params
         self.tol = tol
         self.restrict_future_leads = restrict_future_leads
@@ -261,8 +268,8 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
         )
         period_pos = ts._period_positions(ts.df)
         mask = ts.df["is_test"] == 0
-        if self.max_train_days is not None:
-            mask &= period_pos >= test_start_pos - self.num_valid_days - self.max_train_days
+        if self.max_train_periods is not None:
+            mask &= period_pos >= test_start_pos - self.num_valid_periods - self.max_train_periods
         train_df = ts.df[mask]
         train_pos = period_pos[mask]
 
@@ -286,7 +293,7 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
                 h_t0 = time.perf_counter()
                 target_pos = group_pos + ts._target_offset(target)
                 has_target = group_df[target].notna() & (target_pos < test_start_pos)
-                valid_mask = has_target & (target_pos >= test_start_pos - self.num_valid_days)
+                valid_mask = has_target & (target_pos >= test_start_pos - self.num_valid_periods)
                 fit_mask = has_target & ~valid_mask
                 h_num_cols, h_cat_cols = result.features_for_target(target)
                 logger.info(
@@ -304,7 +311,7 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
                     h_cat_cols,
                     target,
                     self.quantiles,
-                    eval_df=group_df[valid_mask] if self.num_valid_days > 0 else None,
+                    eval_df=group_df[valid_mask] if self.num_valid_periods > 0 else None,
                     params=self.catboost_params,
                 )
                 result.models.setdefault(key, {})[target] = cb_model
@@ -426,15 +433,18 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: LegacyPerHorizonCatBoostModel | None = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """Generate Legacy CatBoost quantile predictions and propagate them through DDLT."""
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         cb_container = model if model is not None else self.model
         if cb_container is None:
             raise ValueError("LegacyPerHorizonCatBoostForecaster has not been fitted yet.")
@@ -459,7 +469,7 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
                 target_cols,
                 cb_container.quantiles,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=period_col,
             ),
         )
@@ -475,8 +485,10 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
                 "quantiles": list(self.quantiles),
                 "train_groups": self.train_groups,
                 "extra_cat_cols": list(self.extra_cat_cols),
-                "num_valid_days": self.num_valid_days,
-                "max_train_days": self.max_train_days,
+                "num_valid_periods": self.num_valid_periods,
+                "num_valid_days": self.num_valid_periods,
+                "max_train_periods": self.max_train_periods,
+                "max_train_days": self.max_train_periods,
                 "catboost_params": self.catboost_params,
                 "tol": self.tol,
                 "restrict_future_leads": self.restrict_future_leads,
@@ -515,8 +527,8 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
                 ],
             ),
             extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
-            num_valid_days=int(meta.get("num_valid_days", 28)),
-            max_train_days=meta.get("max_train_days"),
+            num_valid_periods=int(meta.get("num_valid_periods", meta.get("num_valid_days", 28))),
+            max_train_periods=meta.get("max_train_periods", meta.get("max_train_days")),
             catboost_params=meta.get("catboost_params"),
             tol=float(meta.get("tol", 1e-4)),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),

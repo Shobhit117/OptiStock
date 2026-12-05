@@ -8,9 +8,9 @@ In production, you typically **train once** (e.g., weekly) and **predict daily**
 
 ---
 
-## 1. Train in production mode (`num_test_days=0`) and save a bundle
+## 1. Train in production mode (`num_test_periods=0`) and save a bundle
 
-When `num_test_days=0`, OptiStock trains on the entire available history. Calling `forecaster.save(out_dir)` writes:
+When `num_test_periods=0` (`num_test_days=0` is accepted as an alias), OptiStock trains on the entire available history. Calling `forecaster.save(out_dir)` writes:
 - `forecaster_meta.json`: model class, column names, and configuration.
 - `feature_spec.json`: complete `TimeSeriesFeatureSpec` (lags, rolling windows, calendar specs, external feature specs, and `FeatureBlock` configs).
 - `series_metadata.csv`: per-series overdispersion flags, SBC regimes, and historical fallback distributions learned at training time.
@@ -56,7 +56,7 @@ ts_prod = DiscreteTimeSeries(
     lags=(1, 7, 14),
     rolling_windows=(7, 28),
     num_future_targets=7,
-    num_test_days=0,             # production mode: train on all 280 days
+    num_test_periods=0,          # production mode: train on all 280 periods
 )
 ts_prod.add_calendar_features(full_cal, day_of_week_col="wday", future_horizons=(1, 2, 3, 4, 5, 6))
 
@@ -116,7 +116,7 @@ live_ddlt = loaded.compute_ddlt(
     lead_time_keys=["store_id"],
     cycle_time=1,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
     period=287,
 )
 live_ddlt["target_q95"] = [int(d.quantile(0.95)) for d in live_ddlt["demand_distribution"]]

@@ -71,8 +71,8 @@ Stacks all $H$ horizons into a single long panel per partition group using `Hori
 | `quantiles` | `DEFAULT_QUANTILES` | Quantile grid (15 levels `0.01 .. 0.99` by default) |
 | `train_groups` | `None` | Partition columns for separate global models |
 | `extra_cat_cols` | `("item_id", "dept_id", "cat_id")` | Extra ID/hierarchy columns included as native categoricals |
-| `num_valid_days` | `28` | Leak-free temporal validation window prior to test start |
-| `max_train_days` | `None` | Optional cap on trailing training history length |
+| `num_valid_periods` | `28` | Leak-free temporal validation window in periods prior to test start (`num_valid_days` accepted as alias) |
+| `max_train_periods` | `None` | Optional cap on trailing training history length in periods (`max_train_days` accepted as alias) |
 | `catboost_params` | `None` | Dict forwarded to `CatBoostRegressor` (e.g. `iterations`, `depth`, `learning_rate`, `task_type`) |
 | `tol` | `1e-4` | Support truncation tolerance for quantile → PMF conversion |
 | `velocity_tiers` | `False` | Optional SBC regime / velocity partitioning |
@@ -99,8 +99,8 @@ GPU-native global multi-horizon quantile forecaster using XGBoost's vector-leaf 
 | `quantiles` | `DEFAULT_QUANTILES` | Quantile levels to predict jointly |
 | `train_groups` | `None` | Optional partition columns |
 | `extra_cat_cols` | `("item_id", "dept_id", "cat_id")` | Extra categorical ID columns (`enable_categorical=True`) |
-| `num_valid_days` | `28` | Leak-free temporal validation window |
-| `max_train_days` | `None` | Optional training history cap |
+| `num_valid_periods` | `28` | Leak-free temporal validation window in periods (`num_valid_days` accepted as alias) |
+| `max_train_periods` | `None` | Optional training history cap in periods (`max_train_days` accepted as alias) |
 | `xgboost_params` | `None` | Dict of XGBoost params (default `device="auto"` → CUDA if available, else CPU) |
 | `target_transform` | `"log1p"` | `"log1p"` or `"none"` |
 | `anchor_col` | `"auto"` | Rolling-mean column used for two-regime `base_margin` (`None` disables anchoring) |
@@ -164,7 +164,7 @@ Source: [`models/baseline.py`](../../src/probabilistic_modeling/models/baseline.
 
 Non-parametric rolling empirical-quantile yardstick using `DenseHistory`:
 - `method="trailing"` (default, `window=56`): empirical quantiles over the last `window` periods `[t - window, t)`.
-- `method="seasonal"` (`n_weeks=8`, `seasonal_period=None`): empirical quantiles over the last `n_weeks` same-season periods (`t + h - k * seasonal_period`).
+- `method="seasonal"` (`n_seasons=8`, `seasonal_period=None`): empirical quantiles over the last `n_seasons` same-season periods (`t + h - k * seasonal_period`; `n_weeks` is accepted as an alias).
 
 Produces the exact same quantile and mean columns as `CatBoostQuantileForecaster`, so it drops directly into `compute_lead_time_demand`, `evaluate_ddlt_calibration`, and `simulate_inventory`.
 

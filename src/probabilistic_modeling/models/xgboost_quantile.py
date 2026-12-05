@@ -864,8 +864,8 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         quantiles: tuple[float, ...] | list[float] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | list[str] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         xgboost_params: dict[str, Any] | None = None,
         tol: float = 1e-4,
         restrict_future_leads: bool = False,
@@ -874,6 +874,9 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         stacked_zero_subsample_frac: float = 0.25,
         target_transform: str = "log1p",
         anchor_col: str | None = "auto",
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ):
         super().__init__()
         if not (0.0 < float(horizon_subsample_frac) <= 1.0):
@@ -888,11 +891,15 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
             raise ValueError(
                 f"target_transform must be 'log1p' or 'none', got {target_transform!r}."
             )
+        eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods)
+        eff_max_train = max_train_days if max_train_days is not None else max_train_periods
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
-        self.num_valid_days = num_valid_days
-        self.max_train_days = max_train_days
+        self.num_valid_periods = eff_valid
+        self.num_valid_days = eff_valid
+        self.max_train_periods = eff_max_train
+        self.max_train_days = eff_max_train
         self.xgboost_params = xgboost_params
         self.tol = tol
         self.restrict_future_leads = restrict_future_leads
@@ -968,8 +975,8 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         )
         period_pos = ts._period_positions(ts.df)
         mask = ts.df["is_test"] == 0
-        if self.max_train_days is not None:
-            mask &= period_pos >= test_start_pos - self.num_valid_days - self.max_train_days
+        if self.max_train_periods is not None:
+            mask &= period_pos >= test_start_pos - self.num_valid_periods - self.max_train_periods
         train_df = ts.df[mask]
         train_pos = period_pos[mask]
 
@@ -1000,7 +1007,7 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                 group_pos_arr,
                 stack_spec,
                 test_start_pos,
-                self.num_valid_days,
+                self.num_valid_periods,
                 stacked_zero_subsample_frac=self.stacked_zero_subsample_frac,
                 horizon_subsample_frac=self.horizon_subsample_frac,
                 base_seed=base_seed,
@@ -1022,7 +1029,7 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                     include_targets=True,
                     weight_col="sample_weight",
                 )
-                if self.num_valid_days > 0
+                if self.num_valid_periods > 0
                 else (None, None, None)
             )
             logger.info(
@@ -1192,11 +1199,13 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: XGBoostQuantileModel | None = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Generate XGBoost quantile predictions and propagate them through
@@ -1204,6 +1213,7 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         xgb_container = model if model is not None else self.model
         if xgb_container is None:
             raise ValueError("XGBoostQuantileForecaster has not been fitted yet.")
@@ -1239,7 +1249,7 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                 target_cols,
                 xgb_container.quantiles,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=period_col,
             ),
         )
@@ -1255,8 +1265,10 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                 "quantiles": list(self.quantiles),
                 "train_groups": self.train_groups,
                 "extra_cat_cols": list(self.extra_cat_cols),
-                "num_valid_days": self.num_valid_days,
-                "max_train_days": self.max_train_days,
+                "num_valid_periods": self.num_valid_periods,
+                "num_valid_days": self.num_valid_periods,
+                "max_train_periods": self.max_train_periods,
+                "max_train_days": self.max_train_periods,
                 "xgboost_params": self.xgboost_params,
                 "tol": self.tol,
                 "restrict_future_leads": self.restrict_future_leads,
@@ -1308,8 +1320,8 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                 ],
             ),
             extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
-            num_valid_days=int(meta.get("num_valid_days", 28)),
-            max_train_days=meta.get("max_train_days"),
+            num_valid_periods=int(meta.get("num_valid_periods", meta.get("num_valid_days", 28))),
+            max_train_periods=meta.get("max_train_periods", meta.get("max_train_days")),
             xgboost_params=meta.get("xgboost_params"),
             tol=float(meta.get("tol", 1e-4)),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),

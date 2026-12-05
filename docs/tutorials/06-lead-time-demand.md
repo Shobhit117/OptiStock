@@ -51,7 +51,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=14,
-    num_test_days=28,
+    num_test_periods=28,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -98,7 +98,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,                # daily review (R = 1)
     return_distribution=True,
-    pred_first_day=False,        # order placed after day t's demand -> covers t+1 .. t+L+R
+    pred_first_period=False,     # compute DDLT across all 28 test decision periods
     max_service_level=0.99,      # ensures support truncation stays safe up to 99% quantiles
 )
 
@@ -138,7 +138,7 @@ ddlt_weekly_review = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=7,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 
 daily_q95 = np.mean([int(d.quantile(0.95)) for d in ddlt_df["demand_distribution"]])
@@ -164,7 +164,7 @@ targets_only = compute_lead_time_demand(
     cycle_time=1,
     service_levels=sl_df,
     return_distribution=False,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 print(targets_only[["store_id", "item_id", "day", "target_inventory"]].head())
 ```

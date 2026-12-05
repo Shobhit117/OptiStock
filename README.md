@@ -84,7 +84,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=7,
-    num_test_days=28,
+    num_test_periods=28,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -97,7 +97,7 @@ forecaster.save("artifacts/glm_bundle")            # reload anytime via load_for
 lead_time = {"CA_1": DiscreteDistribution.from_parametric("poisson", (3.0, 1))}
 ddlt = compute_lead_time_demand(
     ts, forecaster, lead_time=lead_time, lead_time_keys=["store_id"],
-    cycle_time=1, return_distribution=True, pred_first_day=False,
+    cycle_time=1, return_distribution=True, pred_first_period=False,
 )
 
 # 4. Simulate a 95% service-level replenishment policy
@@ -133,7 +133,7 @@ Start at the **[documentation home](docs/index.md)**.
 Highlights from our full-scale M5 Walmart benchmarks (**9,147 SKUs** across `CA_1`, `TX_1`, `WI_1`, 7 lead-time regimes, 5 synthetic retail economic scenarios × 4 budget regimes):
 
 - **Calibration & speed**: `GLMForecaster(hurdle=True)` matches GBDT CRPS within `< 0.7%` across 6.57M horizon observations at 15–25× faster CPU runtime; GPU vector-leaf `XGBoostQuantileForecaster` trains in **~46s per 3,049-SKU store** with **0.00% raw quantile crossings**.
-- **Operational service**: In steady state (`warmup_days=14`, `q=0.95`), exact DDLT policies cut lost sales by **39%–40%** vs. pure King's formula and **18%–20%** vs. hybrid forecast-King's, saving up to **9.9% on-hand stock** on disrupted bimodal lead times.
+- **Operational service**: In steady state (`warmup_periods=14`, `q=0.95`), exact DDLT policies cut lost sales by **39%–40%** vs. pure King's formula and **18%–20%** vs. hybrid forecast-King's, saving up to **9.9% on-hand stock** on disrupted bimodal lead times.
 - **Accrual operational cost (6,720 newsvendor portfolio simulations)**: Exact DDLT newsvendor (`round`) reduces total operational cost (holding + underage) by up to **−12.2%** (`perishable_high_holding`), **−12.1%** (`high_contrast_portfolio`), and **−15.4%** (`service_critical_high_penalty`) vs. King's formula.
 
 Full details, tables and reproduction commands: **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)**.

@@ -57,7 +57,7 @@ Forecasts are generated for `num_future_targets` horizons $h = 0, 1, \dots, H-1$
 
 - **Ground-truth target columns**: `target_t_plus_0`, `target_t_plus_1`, …, `target_t_plus_{H-1}`.
   - On decision period $t$, `target_t_plus_0` is the realized demand of period $t$ itself; `target_t_plus_1` is period $t + 1$, and so on.
-  - When computing DDLT, `pred_first_day=True` starts summing from `target_t_plus_0` (order placed before day $t$'s demand is observed); `pred_first_day=False` starts from `target_t_plus_1` (order placed after day $t$'s demand is observed).
+  - When computing DDLT, `pred_first_period=True` filters inference rows to the earliest decision period in the panel (single-origin scoring), whereas `pred_first_period=False` computes DDLT across **all** decision periods in the evaluation window (for multi-period simulation and DDLT calibration). (`pred_first_day` is retained as a backward-compatible alias.)
 - **Prediction columns** added by `forecaster.predict(...)`:
   - `target_t_plus_<h>_mu` — predicted mean at horizon $h$ (every forecaster).
   - `target_t_plus_<h>_q<level>` — predicted quantile at level $\tau$, e.g. `target_t_plus_0_q0.95` (quantile forecasters, or populated for parametric models via `populate_model_quantiles`).
@@ -67,12 +67,12 @@ Forecasts are generated for `num_future_targets` horizons $h = 0, 1, \dots, H-1$
 
 ## Backtest mode vs. production mode
 
-`DiscreteTimeSeries` switches between backtesting and live production via `num_test_days` (or its granularity-agnostic alias `num_test_periods`):
+`DiscreteTimeSeries` switches between backtesting and live production via `num_test_periods` (with `num_test_days` accepted as a backward-compatible alias):
 
 | Mode | Setting | Behavior |
 |---|---|---|
-| **Backtest** | `num_test_days > 0` | The last $N$ periods are flagged `is_test = 1`. Any training-row target `target_t_plus_h` whose realization falls inside the test window is masked to `NaN`, guaranteeing **zero look-ahead leakage**. |
-| **Production** | `num_test_days = 0` | All observed periods have `is_test = 0`. You train on the entire history and forecast forward from the latest observed period. |
+| **Backtest** | `num_test_periods > 0` | The last $N$ periods are flagged `is_test = 1`. Any training-row target `target_t_plus_h` whose realization falls inside the test window is masked to `NaN`, guaranteeing **zero look-ahead leakage**. |
+| **Production** | `num_test_periods = 0` | All observed periods have `is_test = 0`. You train on the entire history and forecast forward from the latest observed period. |
 
 ### Future-known covariates
 
@@ -163,6 +163,6 @@ Although retail examples are often daily (`freq="D"`), `DiscreteTimeSeries` supp
 | **Service level ($\tau$)** | Target quantile of DDLT used to set stock targets in a quantile policy. |
 | **Shadow price ($\lambda$)** | Lagrange multiplier on the store purchasing budget in the multi-product newsvendor; represents marginal cost of capital per dollar. |
 | **Tithi / masa / paksha** | Hindu lunar day (1–30), lunar month, and fortnight (Shukla = waxing, Krishna = waning). |
-| **Warm-up (`warmup_days`)** | Initial simulation burn-in periods run with full replenishment physics but excluded from KPIs so initial stock transients do not bias metrics. |
+| **Warm-up (`warmup_periods`)** | Initial simulation burn-in periods run with full replenishment physics but excluded from KPIs so initial stock transients do not bias metrics (`warmup_days` accepted as alias). |
 | **WMAPE** | Weighted Mean Absolute Percentage Error: $\sum |y - \hat{y}| / \sum |y|$. |
 | **WSPL** | Weighted Scaled Pinball Loss — M5 competition probabilistic accuracy metric scaling pinball loss by in-sample naive MAE. |

@@ -321,6 +321,34 @@ def _resolve_expected_lead_times(
     return out
 
 
+def _slice_trailing_budget_window(
+    df: pd.DataFrame,
+    period_col: str,
+    budget_window: int,
+) -> pd.DataFrame:
+    """Return rows in the trailing `max(14, budget_window)` periods for integer or timestamp `period_col`."""
+    win = max(14, int(budget_window))
+    p_ser = df[period_col]
+    if pd.api.types.is_integer_dtype(p_ser.dtype):
+        min_period = int(p_ser.max()) - win + 1
+    else:
+        uniq_p = np.sort(p_ser.dropna().unique())
+        min_period = uniq_p[max(0, len(uniq_p) - win)]
+    return df[p_ser >= min_period]
+
+
+def _filter_up_to_period(df: pd.DataFrame, period_col: str, cutoff: Any) -> pd.DataFrame:
+    """Filter `df[period_col] <= cutoff` safely across integer, datetime64, and general ordered period types."""
+    col = df[period_col]
+    if pd.api.types.is_datetime64_any_dtype(col.dtype):
+        cutoff_val = pd.Timestamp(cutoff)
+    elif pd.api.types.is_integer_dtype(col.dtype) and not isinstance(cutoff, pd.Timestamp):
+        cutoff_val = int(cutoff)
+    else:
+        cutoff_val = cutoff
+    return df[col <= cutoff_val]
+
+
 def _compute_causal_reference_budgets(
     sales_train_df: pd.DataFrame,
     sku_econ_df: pd.DataFrame,
@@ -335,14 +363,12 @@ def _compute_causal_reference_budgets(
     """
     Calibrate model-independent store reference budgets ``B_ref`` strictly on trailing training demand.
 
-    For each ``(store_id, item_id)``, computes rolling ``M_i = max(1, round(E[L_i] + R))``-day
+    For each ``(store_id, item_id)``, computes rolling ``M_i = max(1, round(E[L_i] + R))``-period
     exposure demand sums over the last ``budget_window`` training periods, evaluates the empirical
     quantile at the item's unconstrained critical fractile ``alpha_i(0)``, and sums
     ``purchase_cost * q_ref`` per store.
     """
-    max_day = int(sales_train_df[period_col].max())
-    min_window_day = max_day - max(14, int(budget_window)) + 1
-    recent = sales_train_df[sales_train_df[period_col] >= min_window_day][
+    recent = _slice_trailing_budget_window(sales_train_df, period_col, budget_window)[
         ["store_id", "item_id", period_col, var_col]
     ].copy()
 
@@ -521,30 +547,33 @@ def validate_economic_dataframe(df: pd.DataFrame) -> dict[str, Any]:
 def _prepare_causal_inputs(
     sales_df: pd.DataFrame,
     prices_df: pd.DataFrame,
-    train_end_day: int | None,
+    train_end_period: Any,
     budget_window: int,
     price_is_log1p: bool,
     period_col: str,
     var_col: str,
+    *,
+    train_end_day: Any = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Precompute causal training SKU-store statistics, SKU-level summary, and trailing demand slice
     once so multi-scenario / multi-seed suites avoid redundant million-row aggregations.
     """
+    eff_cutoff = train_end_day if train_end_day is not None else train_end_period
     sales_train = (
-        sales_df[sales_df[period_col] <= int(train_end_day)]
-        if train_end_day is not None
+        _filter_up_to_period(sales_df, period_col, eff_cutoff)
+        if eff_cutoff is not None
         else sales_df
     )
     if sales_train.empty:
-        raise ValueError("No training demand rows available after applying 'train_end_day'.")
+        raise ValueError("No training demand rows available after applying 'train_end_period'.")
 
     prices_work = prices_df
     if price_is_log1p:
         prices_work = prices_df.copy()
         prices_work["sell_price"] = np.expm1(prices_work["sell_price"].to_numpy(dtype=np.float64))
-    if train_end_day is not None and period_col in prices_work.columns:
-        prices_train = prices_work[prices_work[period_col] <= int(train_end_day)]
+    if eff_cutoff is not None and period_col in prices_work.columns:
+        prices_train = _filter_up_to_period(prices_work, period_col, eff_cutoff)
         if prices_train.empty:
             prices_train = prices_work
     else:
@@ -630,9 +659,7 @@ def _prepare_causal_inputs(
         .to_numpy(dtype=np.float64)
     )
 
-    max_day = int(sales_train[period_col].max())
-    min_window_day = max_day - max(14, int(budget_window)) + 1
-    recent_sales = sales_train[sales_train[period_col] >= min_window_day][
+    recent_sales = _slice_trailing_budget_window(sales_train, period_col, budget_window)[
         ["store_id", "item_id", period_col, var_col]
     ].copy()
     return base_df, sku_table, recent_sales
@@ -643,7 +670,7 @@ def generate_economic_scenario(
     prices_df: pd.DataFrame,
     scenario: str = "retail_realistic",
     seed: int = 42,
-    train_end_day: int | None = None,
+    train_end_period: Any = None,
     cycle_time: int = 1,
     lead_time: DiscreteDistribution | dict[Any, DiscreteDistribution] | int | float = 2,
     lead_time_keys: list[str] | None = None,
@@ -654,6 +681,8 @@ def generate_economic_scenario(
     period_col: str = "day",
     var_col: str = "demand",
     _precomputed_inputs: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] | None = None,
+    *,
+    train_end_day: Any = None,
 ) -> EconomicScenarioBundle:
     """
     Generate causally calibrated SKU-store unit economics and store working-capital budgets.
@@ -669,9 +698,11 @@ def generate_economic_scenario(
         Scenario name from :data:`ECONOMIC_SCENARIOS`.
     seed : int, default 42
         Random seed for reproducible SKU- and state-level draws.
-    train_end_day : int, optional
-        Causal cutoff period: only demand and price observations with ``period_col <= train_end_day``
-        are used to estimate SKU velocity, SBC regime, reference prices, and store budgets.
+    train_end_period : Any, optional
+        Causal cutoff period: only demand and price observations with ``period_col <= train_end_period``
+        are used to estimate SKU velocity, SBC regime, reference prices, and store budgets
+        (supports integer period indices and timestamps; ``train_end_day`` is accepted as a
+        backward-compatible keyword alias).
     cycle_time : int, default 1
         Replenishment review period ``R >= 1`` used to set ``salvage_value = max(0, c - h * R)``.
     lead_time : DiscreteDistribution | dict | int | float, default 2
@@ -699,6 +730,7 @@ def generate_economic_scenario(
     spec = SCENARIO_SPECS[scenario]
     rng = np.random.default_rng(int(seed))
 
+    eff_cutoff = train_end_day if train_end_day is not None else train_end_period
     if _precomputed_inputs is not None:
         base_df, sku_table, recent_sales = (
             _precomputed_inputs[0].copy(),
@@ -709,7 +741,7 @@ def generate_economic_scenario(
         base_df, sku_table, recent_sales = _prepare_causal_inputs(
             sales_df=sales_df,
             prices_df=prices_df,
-            train_end_day=train_end_day,
+            train_end_period=eff_cutoff,
             budget_window=budget_window,
             price_is_log1p=price_is_log1p,
             period_col=period_col,
@@ -980,7 +1012,7 @@ def generate_economic_scenario_suite(
     prices_df: pd.DataFrame,
     scenarios: tuple[str, ...] | list[str] = ECONOMIC_SCENARIOS,
     seeds: tuple[int, ...] | list[int] = (42, 43, 44),
-    train_end_day: int | None = None,
+    train_end_period: Any = None,
     cycle_time: int = 1,
     lead_time: DiscreteDistribution | dict[Any, DiscreteDistribution] | int | float = 2,
     lead_time_keys: list[str] | None = None,
@@ -989,15 +1021,18 @@ def generate_economic_scenario_suite(
     price_is_log1p: bool = False,
     period_col: str = "day",
     var_col: str = "demand",
+    *,
+    train_end_day: Any = None,
 ) -> dict[tuple[str, int], EconomicScenarioBundle]:
     """
     Generate the full multi-scenario x multi-seed synthetic economic benchmark suite.
     Precomputes causal training statistics once across all ``(scenario, seed)`` combinations.
     """
+    eff_cutoff = train_end_day if train_end_day is not None else train_end_period
     precomputed = _prepare_causal_inputs(
         sales_df=sales_df,
         prices_df=prices_df,
-        train_end_day=train_end_day,
+        train_end_period=eff_cutoff,
         budget_window=budget_window,
         price_is_log1p=price_is_log1p,
         period_col=period_col,
@@ -1011,7 +1046,7 @@ def generate_economic_scenario_suite(
                 prices_df=prices_df,
                 scenario=str(scen),
                 seed=int(sd),
-                train_end_day=train_end_day,
+                train_end_period=eff_cutoff,
                 cycle_time=cycle_time,
                 lead_time=lead_time,
                 lead_time_keys=lead_time_keys,

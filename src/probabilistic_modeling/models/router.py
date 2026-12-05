@@ -391,11 +391,13 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: Any = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Compute DDLT distributions or target inventories by dispatching each branch to its
@@ -403,10 +405,11 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         test_data, _, _, period_col = self._resolve_inference_inputs(ts=ts, df=df, period=period)
-        if pred_first_day and len(test_data) > 0 and period_col in test_data.columns:
-            first_day = test_data[period_col].min()
-            test_data = test_data[test_data[period_col] == first_day].copy()
+        if eff_first and len(test_data) > 0 and period_col in test_data.columns:
+            first_period = test_data[period_col].min()
+            test_data = test_data[test_data[period_col] == first_period].copy()
         if len(test_data) == 0:
             return test_data.copy()
 
@@ -428,7 +431,7 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
                     cycle_time=cycle_time,
                     service_levels=service_levels,
                     return_distribution=return_distribution,
-                    pred_first_day=False,
+                    pred_first_period=False,
                     max_service_level=max_service_level,
                 )
             )
@@ -441,7 +444,7 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
                     cycle_time=cycle_time,
                     service_levels=service_levels,
                     return_distribution=return_distribution,
-                    pred_first_day=False,
+                    pred_first_period=False,
                     max_service_level=max_service_level,
                 )
             )

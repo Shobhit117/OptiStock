@@ -41,7 +41,7 @@ Real retail tables rarely have every `(SKU, day)` row populated:
 
 - **Missing zero-sale days**: `DiscreteTimeSeries` automatically constructs the full Cartesian product of unique `ts_id_cols × periods` and fills missing entries with `default_value=0`.
 - **Pre-launch zeros**: if a SKU launched halfway through the dataset, pass `trim_leading_zeros=True` so leading zeros before its first positive sale do not bias its mean, variance, or SBC demand regime.
-- **Intermittent panels**: pass `include_zero_freq=True` to add trailing zero-frequency and `log_days_since_last_sale` features, and `downsample_zeros_frac=0.2` (or `None` to keep all rows) to speed up training on sparse panels.
+- **Intermittent panels**: pass `include_zero_freq=True` to add trailing zero-frequency and `log_periods_since_last_sale` features, and `downsample_zeros_frac=0.2` (or `None` to keep all rows) to speed up training on sparse panels.
 - **Native categoricals vs. one-hot**: set `use_one_hot_encoding=True` for `GLMForecaster` and `use_one_hot_encoding=False` for `CatBoostQuantileForecaster` / `XGBoostQuantileForecaster`.
 
 ```python
@@ -72,7 +72,7 @@ ts = DiscreteTimeSeries(
     lags=(1, 7, 14),
     rolling_windows=(7, 28),
     num_future_targets=14,       # must cover max(lead_time) + cycle_time
-    num_test_days=28,            # backtest mode (set 0 for production)
+    num_test_periods=28,         # backtest mode (set 0 for production)
     include_zero_freq=True,
     include_trend_features=True,
     trim_leading_zeros=True,
@@ -132,10 +132,10 @@ print("Total engineered features:", len(ts.feature_cols))
 
 ## 4. Backtest mode vs. production mode
 
-| Mode | `num_test_days` | When to use |
+| Mode | `num_test_periods` | When to use |
 |---|---|---|
 | **Backtest** | `> 0` (e.g. `28`) | Evaluating models, calibrating DDLT, running inventory simulations. Training rows whose future targets cross into the test window are masked automatically. |
-| **Production** | `0` | Training on 100% of available history to generate live forecasts from the latest observed date (`ts.end_period`). |
+| **Production** | `0` | Training on 100% of available history to generate live forecasts from the latest observed period (`ts.end_period`). |
 
 ---
 

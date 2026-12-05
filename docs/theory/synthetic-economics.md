@@ -42,7 +42,7 @@ When unconstrained ($k = 0$), $\alpha_{i,t}(0) = C_{u,i,t} / (C_{u,i,t} + C_{o,i
 
 ```mermaid
 flowchart LR
-    A["Training Sales & Prices<br/>(day <= train_end_day)"] --> B["Causal SBC Regime, Velocity<br/>& Reference Price p_ref"]
+    A["Training Sales & Prices<br/>(period <= train_end_period)"] --> B["Causal SBC Regime, Velocity<br/>& Reference Price p_ref"]
     B --> C["Dept Priors + 'Turns vs. Earns'<br/>SKU Draws (m_i, h_i, b_i)"]
     C --> D["State Logistics Jitter<br/>& Salvage Bridge v_i = c_i - h_i R"]
     D --> E["Dynamic M5 sell_price_{i,s,t}<br/>Joined at Decision Time"]
@@ -51,7 +51,7 @@ flowchart LR
     F --> G["Model-Independent Store<br/>Budgets B_s(beta)"]
 ```
 
-Every parameter is estimated strictly on training observations (`day <= train_end_day`) to ensure **zero look-ahead leakage**:
+Every parameter is estimated strictly on training observations (`period <= train_end_period`, with `train_end_day` accepted as an alias) to ensure **zero look-ahead leakage**:
 
 - **Dynamic selling price vs. causal wholesale cost**: M5's observed time-varying `sell_price` is preserved dynamically at decision time, while wholesale cost $c_{i,s}$ is anchored to each SKU's training-window median price multiplied by $(1 - m_i)$ and a small state logistics jitter, clamped at $c_{i,s} \le 0.92 \min(p^{\text{ref}}_{i,s}, p^{\text{train\_min}}_{i,s})$. Temporary retail rollbacks therefore naturally compress margin.
 - **Department priors (`DEFAULT_DEPARTMENT_PRIORS`) & "Turns vs. Earns"**: baseline gross margins $m_i$ are drawn from rescaled Beta priors per department, tilted by each SKU's within-department velocity percentile $u_i \in [0, 1]$ via $\Delta m_i = \tau_{\text{vel}}(0.5 - u_i)$ (high-turn traffic builders carry tighter margins; slow-moving C-items carry higher margins).
@@ -88,7 +88,7 @@ Every parameter is estimated strictly on training observations (`day <= train_en
 
 ## 5. Realized diagnostics on M5
 
-Calibrated on `CA_1`, `TX_1`, `WI_1` (`train_end_day = 1913`, `seed = 42`, 9,147 SKU-stores):
+Calibrated on `CA_1`, `TX_1`, `WI_1` (`train_end_period = 1913`, `seed = 42`, 9,147 SKU-stores):
 
 | Scenario | Mean gross margin | Mean daily holding rate | Mean goodwill ($) | $\alpha_0$ `p05` | $\alpha_0$ median | $\alpha_0$ `p95` |
 |---|---:|---:|---:|---:|---:|---:|

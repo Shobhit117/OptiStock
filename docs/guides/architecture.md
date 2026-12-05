@@ -53,7 +53,7 @@ OptiStock/
 │   │   └── legacy.py                # LegacyPerHorizonCatBoostForecaster (deprecated per-horizon model)
 │   ├── evaluation/
 │   │   ├── __init__.py
-│   │   ├── forecast_evaluation.py   # M5Section, WMAPE, non-randomized discrete PIT, WSPL
+│   │   ├── forecast_evaluation.py   # PanelSection / M5Section, WMAPE, non-randomized discrete PIT, WSPL
 │   │   └── ddlt_calibration.py      # Convolved DDLT PIT, coverage, dispersion ratio, CRPS
 │   └── inventory/
 │       ├── __init__.py
@@ -178,7 +178,7 @@ from probabilistic_modeling.inventory import generate_economic_scenario
 
 | Module | Key symbols | Role |
 |---|---|---|
-| [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py) | `M5Section`, `build_m5_sections`, `populate_model_quantiles`, `evaluate_quantile_wmape`, `evaluate_forecast_pit`, `evaluate_wspl` | Rolling-origin section builder, multi-quantile WMAPE, non-randomized discrete PIT, and M5 WSPL. |
+| [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py) | `PanelSection`, `build_panel_sections`, `M5Section`, `build_m5_sections`, `populate_model_quantiles`, `evaluate_quantile_wmape`, `evaluate_forecast_pit`, `evaluate_wspl` | Rolling-origin section builder, multi-quantile WMAPE, non-randomized discrete PIT, and M5 WSPL. |
 | [`evaluation/ddlt_calibration.py`](../../src/probabilistic_modeling/evaluation/ddlt_calibration.py) | `evaluate_ddlt_calibration`, `DDLTCalibrationResult` | Decision-level DDLT PIT, service-level coverage, dispersion ratio, pinball loss, and CRPS. |
 | [`inventory/economics.py`](../../src/probabilistic_modeling/inventory/economics.py) | `ECONOMIC_SCENARIOS`, `generate_economic_scenario`, `generate_economic_scenario_suite`, `attach_dynamic_economics`, `validate_economic_dataframe` | Causal hierarchical retail unit economics and scale-free working-capital store budgets. |
 | [`inventory/newsvendor.py`](../../src/probabilistic_modeling/inventory/newsvendor.py) | `PackedDDLTBundle`, `solve_multi_product_newsvendor`, `solve_multi_product_newsvendor_kings`, `solve_packed_newsvendor_matrix`, `solve_kings_newsvendor_matrix` | Budget-constrained multi-product newsvendor solvers via Numba Lagrangian bisection. |

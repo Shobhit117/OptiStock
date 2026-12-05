@@ -110,7 +110,7 @@ ddlt = compute_lead_time_demand(
     lead_time_keys=None,
     cycle_time=4,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 
 # Pass freq="h" and holding_cost_rate_unit="day" if your holding rate is quoted per day
@@ -163,9 +163,9 @@ When `CalendarFeatureBlock` is applied to a weekly or monthly panel, daily calen
 
 ## 4. Key rules to remember
 
-1. **Consistent units everywhere**: when `freq="h"`, lags, rolling windows, horizons, `num_test_periods`, `lead_time`, `cycle_time`, `kings_window`, and `warmup_days` are all measured in **periods** (hours).
+1. **Consistent units everywhere**: when `freq="h"`, lags, rolling windows, horizons, `num_test_periods`, `num_valid_periods`, `max_train_periods`, `lead_time`, `cycle_time`, `kings_window`, and `warmup_periods` are all measured in **periods** (hours).
 2. **Holding-cost conversion**: in `simulate_inventory`, `holding_cost_rate_unit="period"` (default) applies `holding_cost_rate` once per period; set `holding_cost_rate_unit="day"` with `freq="h"` or `"W"` to auto-scale a daily holding rate to your panel's step length.
-3. **Seasonal baselines**: `EmpiricalQuantileForecaster(method="seasonal")` and King's formula default to `granularity.primary_seasonal_period` (e.g. `168` for hourly, `7` for daily, `52` for weekly) unless overridden via `seasonal_period=`.
+3. **Seasonal baselines**: `EmpiricalQuantileForecaster(method="seasonal", n_seasons=8)` and King's formula default to `granularity.primary_seasonal_period` (e.g. `168` for hourly, `7` for daily, `52` for weekly) unless overridden via `seasonal_period=`.
 
 ## Next steps
 

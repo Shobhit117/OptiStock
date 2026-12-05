@@ -582,18 +582,20 @@ def stacked_fit_valid_indices(
     group_pos_arr: np.ndarray,
     stack_spec: HorizonStackSpec,
     test_start_pos: int,
-    num_valid_days: int,
+    num_valid_periods: int | None = None,
     stacked_zero_subsample_frac: float = 1.0,
     horizon_subsample_frac: float = 1.0,
     base_seed: int = 42,
     weight_col: str | None = "sample_weight",
+    *,
+    num_valid_days: int | None = None,
 ) -> tuple[list[np.ndarray], list[np.ndarray | None], list[np.ndarray]]:
     """
     Compute leak-free per-horizon training / validation row indices for a stacked multi-horizon panel.
 
-    For each horizon ``h`` the realization date is ``target_pos = group_pos + h``:
-    - Validation pairs: ``test_start_pos - num_valid_days <= target_pos < test_start_pos``.
-    - Training pairs: ``target_pos < test_start_pos - num_valid_days``.
+    For each horizon ``h`` the realization period is ``target_pos = group_pos + h``:
+    - Validation pairs: ``test_start_pos - num_valid_periods <= target_pos < test_start_pos``.
+    - Training pairs: ``target_pos < test_start_pos - num_valid_periods``.
 
     Training pairs are optionally thinned by staggered Horvitz-Thompson zero-target striding
     (all positive targets kept; every ``1 / stacked_zero_subsample_frac``-th zero target kept with
@@ -606,6 +608,7 @@ def stacked_fit_valid_indices(
         Positional indices into ``group_df`` per horizon, optional per-row weight multipliers for
         the training pairs, and validation indices per horizon.
     """
+    eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods or 0)
     n_horizons = len(stack_spec.target_cols)
     group_sw_arr = (
         group_df[weight_col].to_numpy(dtype=np.float64, copy=False)
@@ -619,8 +622,8 @@ def stacked_fit_valid_indices(
         target_pos = group_pos_arr + int(h_offset)
         not_na = group_df[target].notna().to_numpy(copy=False)
         has_target = not_na & (target_pos < test_start_pos)
-        if num_valid_days > 0:
-            valid_mask = has_target & (target_pos >= test_start_pos - num_valid_days)
+        if eff_valid > 0:
+            valid_mask = has_target & (target_pos >= test_start_pos - eff_valid)
         else:
             valid_mask = np.zeros_like(has_target, dtype=bool)
         fit_mask = has_target & ~valid_mask

@@ -23,7 +23,7 @@ Consider a periodic-review inventory system that reviews stock every $R$ periods
 
 $$D_t = \sum_{k=1}^{L + R} X_{t, k}$$
 
-where $X_{t, k}$ is the random demand on period $t + k - 1$ (if `pred_first_day=True`) or $t + k$ (if `pred_first_day=False`).
+where $X_{t, k}$ is the random demand on period $t + k - 1$ (`target_t_plus_0`, `target_t_plus_1`, …). Note that in `compute_lead_time_demand` / `DDLTCalculator`, `pred_first_period=True` evaluates only the first decision period in the panel, whereas `pred_first_period=False` evaluates every decision period in the panel (`pred_first_day` is accepted as an alias).
 
 Assuming daily demands are conditionally independent given the forecast features, for any fixed realization $N = l$ the conditional distribution of $S_l = \sum_{k=1}^{l} X_{t, k}$ is the **discrete convolution**:
 

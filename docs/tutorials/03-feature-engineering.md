@@ -113,7 +113,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=7,
-    num_test_days=28,
+    num_test_periods=28,
     include_zero_freq=True,
     use_one_hot_encoding=False,  # keep native categoricals for CatBoost / XGBoost
 )
@@ -161,7 +161,7 @@ ts_base = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=7,
-    num_test_days=28,
+    num_test_periods=28,
     use_one_hot_encoding=False,
 )
 ts_base.add_calendar_features(calendar_df, day_of_week_col="wday")

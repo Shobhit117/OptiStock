@@ -1339,10 +1339,10 @@ def _ddlt_from_quantiles_row_numba(
     return _random_sum_aligned_numba(lt_pmf, lt_min, rv_pmfs, rv_mins, 1, tail_tol)
 
 
-# Hard caps on daily PMF support bins (10,000 units/day; >13x M5's global max daily sale of 760)
-# to prevent runaway multi-gigabyte FFT convolution allocations on extreme outlier parameters.
+# Hard caps on per-period PMF support bins to prevent runaway multi-gigabyte FFT convolution
+# allocations on extreme outlier parameters while accommodating high-volume / weekly / monthly SKUs.
 _QUANTILE_PMF_MAX_SUPPORT = 10_000
-_COUNT_PMF_MAX_SUPPORT = 10_000
+_COUNT_PMF_MAX_SUPPORT = 250_000
 
 
 @njit(cache=True)
@@ -1400,9 +1400,10 @@ def _count_pmf_truncated_numba(mu: float, alpha: float, tol: float) -> np.ndarra
         sd = math.sqrt(mu)
 
     # Initial buffer size: mean + 12 standard deviations + 32 bins (clamped to _COUNT_PMF_MAX_SUPPORT)
+    max_sup = _COUNT_PMF_MAX_SUPPORT
     cap_est = mu + 12.0 * sd + 32.0
-    if not (cap_est < _COUNT_PMF_MAX_SUPPORT):
-        cap = _COUNT_PMF_MAX_SUPPORT
+    if not (cap_est < max_sup):
+        cap = max_sup
     else:
         cap = max(int(cap_est), 2)
     pmf = np.empty(cap, dtype=np.float64)
@@ -1411,10 +1412,10 @@ def _count_pmf_truncated_numba(mu: float, alpha: float, tol: float) -> np.ndarra
     while True:
         # Dynamically double buffer if heavy NB2 tail exceeds initial capacity:
         if k >= cap:
-            if cap >= _COUNT_PMF_MAX_SUPPORT:
+            if cap >= max_sup:
                 k -= 1
                 break
-            new_cap = min(cap * 2, _COUNT_PMF_MAX_SUPPORT)
+            new_cap = min(cap * 2, max_sup)
             grown = np.empty(new_cap, dtype=np.float64)
             grown[:cap] = pmf
             pmf = grown
@@ -1509,9 +1510,10 @@ def _hurdle_count_pmf_truncated_numba(pi: float, lam: float, alpha: float, tol: 
         return out_deg
 
     log_pos_mass = math.log(pos_mass)
+    max_sup = _COUNT_PMF_MAX_SUPPORT
     cap_est = lam + 12.0 * sd + 32.0
-    if not (cap_est < _COUNT_PMF_MAX_SUPPORT):
-        cap = _COUNT_PMF_MAX_SUPPORT
+    if not (cap_est < max_sup):
+        cap = max_sup
     else:
         cap = max(int(cap_est), 2)
     pmf = np.empty(cap, dtype=np.float64)
@@ -1520,10 +1522,10 @@ def _hurdle_count_pmf_truncated_numba(pi: float, lam: float, alpha: float, tol: 
     k = 1
     while True:
         if k >= cap:
-            if cap >= _COUNT_PMF_MAX_SUPPORT:
+            if cap >= max_sup:
                 k -= 1
                 break
-            new_cap = min(cap * 2, _COUNT_PMF_MAX_SUPPORT)
+            new_cap = min(cap * 2, max_sup)
             grown = np.empty(new_cap, dtype=np.float64)
             grown[:cap] = pmf
             pmf = grown
@@ -2019,8 +2021,10 @@ class DDLTCalculator:
         target_cols: list[str],
         quantiles: tuple[float, ...] | list[float] | np.ndarray,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         period_col: str = "day",
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Compute DDLT distributions or ``target_inventory`` from multi-horizon quantile columns
@@ -2028,7 +2032,8 @@ class DDLTCalculator:
 
         What it does
         ------------
-        1. Optionally filters ``gdf`` to the first decision period if ``pred_first_day=True``.
+        1. Optionally filters ``gdf`` to the first decision period if ``pred_first_period=True``
+           (`pred_first_day` is accepted as a backward-compatible keyword alias).
         2. Reshapes all ``horizon * len(quantiles)`` predicted quantile columns into a contiguous
            3D float64 tensor ``q_matrix`` of shape ``(n_rows, horizon, num_quantiles)``.
         3. Computes the effective support truncation tolerance ``tol_eff`` and prepares fallback
@@ -2041,9 +2046,10 @@ class DDLTCalculator:
         from probabilistic_modeling.distributions.quantile import validate_quantile_levels
 
         t0 = time.perf_counter()
-        if pred_first_day:
-            first_day = gdf[period_col].min()
-            gdf = gdf[gdf[period_col] == first_day].copy()
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
+        if eff_first:
+            first_period = gdf[period_col].min()
+            gdf = gdf[gdf[period_col] == first_period].copy()
         else:
             gdf = gdf.copy()
 
@@ -2134,10 +2140,12 @@ class DDLTCalculator:
         glm_mu_cols: list[str] | None = None,
         glm_alpha_cols: list[str] | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         period_col: str = "day",
         glm_pi_cols: list[str] | None = None,
         glm_lambda_cols: list[str] | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Compute DDLT distributions or ``target_inventory`` from GLM parameter columns
@@ -2155,9 +2163,10 @@ class DDLTCalculator:
            all rows and attaches either ``demand_distribution`` or ``target_inventory``.
         """
         t0 = time.perf_counter()
-        if pred_first_day:
-            first_day = gdf[period_col].min()
-            gdf = gdf[gdf[period_col] == first_day].copy()
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
+        if eff_first:
+            first_period = gdf[period_col].min()
+            gdf = gdf[gdf[period_col] == first_period].copy()
         else:
             gdf = gdf.copy()
 

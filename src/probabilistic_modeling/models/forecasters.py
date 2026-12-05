@@ -1490,8 +1490,8 @@ class ProbabilisticForecaster(ABC):
         calendar_df: pd.DataFrame | None = None,
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
-        num_test_days: int = 0,
-        num_test_periods: int | None = None,
+        num_test_periods: int = 0,
+        num_test_days: int | None = None,
     ) -> pd.DataFrame:
         """
         Transforms raw `sales_df` and external feature tables into an inference-ready
@@ -1506,8 +1506,8 @@ class ProbabilisticForecaster(ABC):
             calendar_df=calendar_df,
             external_features=external_features,
             period=period,
-            num_test_days=num_test_days,
             num_test_periods=num_test_periods,
+            num_test_days=num_test_days,
         )
 
     def predict_from_raw(
@@ -1526,7 +1526,7 @@ class ProbabilisticForecaster(ABC):
             calendar_df=calendar_df,
             external_features=external_features,
             period=period,
-            num_test_days=0,
+            num_test_periods=0,
         )
         return self.predict(df=inf_df)
 
@@ -1594,11 +1594,13 @@ class ProbabilisticForecaster(ABC):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: Any = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """Shared signature for all forecasters (`model` has the same meaning as in `predict`)."""
         ...
@@ -2147,11 +2149,13 @@ class GLMForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: pd.DataFrame | GLMModel | None = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
         model_data: pd.DataFrame | GLMModel | None = None,
     ) -> pd.DataFrame:
         """
@@ -2160,6 +2164,7 @@ class GLMForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         expected_targets = self.model.target_cols if self.model is not None else self.target_cols_
         expected_glm_cols = (
             [f"{t}_mu" for t in expected_targets] + [f"{t}_alpha" for t in expected_targets]
@@ -2193,7 +2198,7 @@ class GLMForecaster(ProbabilisticForecaster):
                 lt_distr,
                 target_cols,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=period_col,
             ),
         )
@@ -2303,14 +2308,17 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         quantiles: tuple[float, ...] | list[float] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | list[str] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         catboost_params: dict[str, Any] | None = None,
         tol: float = 1e-4,
         restrict_future_leads: bool = False,
         velocity_tiers: bool | str = False,
         horizon_subsample_frac: float = 1.0,
         stacked_zero_subsample_frac: float = 0.25,
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ):
         super().__init__()
         if not (0.0 < float(horizon_subsample_frac) <= 1.0):
@@ -2321,11 +2329,15 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
             raise ValueError(
                 f"stacked_zero_subsample_frac must be in (0.0, 1.0], got {stacked_zero_subsample_frac}."
             )
+        eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods)
+        eff_max_train = max_train_days if max_train_days is not None else max_train_periods
         self.quantiles = tuple(float(q) for q in validate_quantile_levels(quantiles))
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
-        self.num_valid_days = num_valid_days
-        self.max_train_days = max_train_days
+        self.num_valid_periods = eff_valid
+        self.num_valid_days = eff_valid
+        self.max_train_periods = eff_max_train
+        self.max_train_days = eff_max_train
         self.catboost_params = catboost_params
         self.tol = tol
         self.restrict_future_leads = restrict_future_leads
@@ -2421,8 +2433,8 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         )
         period_pos = ts._period_positions(ts.df)
         mask = ts.df["is_test"] == 0
-        if self.max_train_days is not None:
-            mask &= period_pos >= test_start_pos - self.num_valid_days - self.max_train_days
+        if self.max_train_periods is not None:
+            mask &= period_pos >= test_start_pos - self.num_valid_periods - self.max_train_periods
         train_df = ts.df[mask]
         train_pos = period_pos[mask]
 
@@ -2449,7 +2461,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                 group_pos_arr,
                 stack_spec,
                 test_start_pos,
-                self.num_valid_days,
+                self.num_valid_periods,
                 stacked_zero_subsample_frac=self.stacked_zero_subsample_frac,
                 horizon_subsample_frac=self.horizon_subsample_frac,
                 base_seed=base_seed,
@@ -2471,7 +2483,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                     include_targets=True,
                     weight_col="sample_weight",
                 )
-                if self.num_valid_days > 0
+                if self.num_valid_periods > 0
                 else (None, None, None)
             )
             logger.info(
@@ -2638,11 +2650,13 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: "CatBoostQuantileModel | None" = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """
         Generates CatBoost quantile predictions and propagates them through
@@ -2650,6 +2664,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
         """
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         cb_container = model if model is not None else self.model
         if cb_container is None:
             raise ValueError("CatBoostQuantileForecaster has not been fitted yet.")
@@ -2685,7 +2700,7 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                 target_cols,
                 cb_container.quantiles,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=period_col,
             ),
         )
@@ -2701,8 +2716,10 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                 "quantiles": list(self.quantiles),
                 "train_groups": self.train_groups,
                 "extra_cat_cols": list(self.extra_cat_cols),
-                "num_valid_days": self.num_valid_days,
-                "max_train_days": self.max_train_days,
+                "num_valid_periods": self.num_valid_periods,
+                "num_valid_days": self.num_valid_periods,
+                "max_train_periods": self.max_train_periods,
+                "max_train_days": self.max_train_periods,
                 "catboost_params": self.catboost_params,
                 "tol": self.tol,
                 "restrict_future_leads": self.restrict_future_leads,
@@ -2743,8 +2760,8 @@ class CatBoostQuantileForecaster(ProbabilisticForecaster):
                 ],
             ),
             extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
-            num_valid_days=int(meta.get("num_valid_days", 28)),
-            max_train_days=meta.get("max_train_days"),
+            num_valid_periods=int(meta.get("num_valid_periods", meta.get("num_valid_days", 28))),
+            max_train_periods=meta.get("max_train_periods", meta.get("max_train_days")),
             catboost_params=meta.get("catboost_params"),
             tol=float(meta.get("tol", 1e-4)),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),

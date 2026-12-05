@@ -577,3 +577,182 @@ def test_end_to_end_hourly_glm_seasonal_empirical_ddlt_and_simulation():
         freq="h",
     )
     assert (sim_kings.trajectory_df["target_inventory"] >= 0).all()
+
+
+# ---------------------------------------------------------------------------
+# 6. Period-generic API naming & legacy alias backward compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_period_generic_parameters_and_legacy_aliases_across_library(tmp_path):
+    from probabilistic_modeling import (
+        CatBoostCountForecaster,
+        CatBoostQuantileForecaster,
+        InventorySimulator,
+        PackedDDLTBundle,
+        PanelSection,
+        XGBoostMeanForecaster,
+        XGBoostQuantileForecaster,
+        build_panel_sections,
+        generate_economic_scenario,
+        load_forecaster,
+    )
+
+    ticks = pd.date_range("2025-01-01 00:00", periods=24 * 12, freq="h")
+    rng = np.random.default_rng(123)
+    rows = []
+    price_rows = []
+    for sku, p in [("SKU_1", 8.0), ("SKU_2", 14.0)]:
+        dem = rng.poisson(1.5, size=len(ticks))
+        rows.append(
+            pd.DataFrame(
+                {
+                    "store_id": "S1",
+                    "cat_id": "FOODS",
+                    "dept_id": "FOODS_3",
+                    "item_id": sku,
+                    "ts": ticks,
+                    "demand": dem,
+                }
+            )
+        )
+        price_rows.append(
+            pd.DataFrame({"store_id": "S1", "item_id": sku, "ts": ticks, "sell_price": p})
+        )
+    sales = pd.concat(rows, ignore_index=True)
+    prices = pd.concat(price_rows, ignore_index=True)
+
+    # 1. DiscreteTimeSeries canonical `num_test_periods` + `log_periods_since_last_sale` vs `num_test_days` alias:
+    ts_new = DiscreteTimeSeries(
+        sales,
+        ["store_id", "item_id"],
+        "ts",
+        "demand",
+        lags=(1, 24),
+        rolling_windows=(12, 24),
+        num_future_targets=4,
+        num_test_periods=24,
+        include_zero_freq=True,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        freq="h",
+    )
+    ts_alias = DiscreteTimeSeries(
+        sales,
+        ["store_id", "item_id"],
+        "ts",
+        "demand",
+        lags=(1, 24),
+        rolling_windows=(12, 24),
+        num_future_targets=4,
+        num_test_days=24,
+        include_zero_freq=True,
+        use_one_hot_encoding=False,
+        downsample_zeros_frac=None,
+        freq="h",
+    )
+    assert ts_new.num_test_periods == 24 and ts_new.num_test_days == 24
+    assert ts_alias.num_test_periods == 24 and ts_alias.test_start_period == ts_new.test_start_period
+    assert "log_periods_since_last_sale" in ts_new.feature_cols
+    assert "log_days_since_last_sale" not in ts_new.feature_cols
+
+    # Verify legacy saved feature_spec with `log_days_since_last_sale` still populates from `log_periods_since_last_sale`:
+    legacy_spec = TimeSeriesFeatureSpec.from_dict(
+        {
+            **ts_new.feature_spec.to_dict(),
+            "feature_cols": [
+                "log_days_since_last_sale" if c == "log_periods_since_last_sale" else c
+                for c in ts_new.feature_spec.feature_cols
+            ],
+        }
+    )
+    inf_legacy = legacy_spec.transform(sales, series_metadata=ts_new.series_metadata, num_test_periods=0)
+    inf_modern = ts_new.transform(sales, num_test_periods=0)
+    np.testing.assert_allclose(
+        inf_legacy["log_days_since_last_sale"].to_numpy(),
+        inf_modern["log_periods_since_last_sale"].to_numpy(),
+    )
+
+    # 2. classify_demand_regimes exposes both periods_* and days_* columns:
+    reg_df = classify_demand_regimes(sales, ["store_id", "item_id"], period_col="ts", var_col="demand", freq="h")
+    assert {"periods_available", "periods_with_sale", "days_available", "days_with_sale"}.issubset(reg_df.columns)
+
+    # 3. Forecasters accept canonical period args + legacy aliases + round-trip via save/load_forecaster:
+    cb = CatBoostQuantileForecaster(
+        quantiles=(0.1, 0.5, 0.9),
+        num_valid_periods=24,
+        max_train_periods=168,
+        catboost_params={"iterations": 20, "depth": 3, "verbose": 0},
+    )
+    cb.fit(ts_new)
+    cb_dir = cb.save(tmp_path / "cb_bundle")
+    cb_loaded = load_forecaster(cb_dir)
+    assert cb_loaded.num_valid_periods == 24 and cb_loaded.max_train_periods == 168
+
+    lt = DiscreteDistribution(np.array([0.5, 0.5]), min_value=1)
+    ddlt_first = cb_loaded.compute_ddlt(ts_new, lead_time=lt, cycle_time=1, return_distribution=True, pred_first_period=True)
+    ddlt_all = cb_loaded.compute_ddlt(ts_new, lead_time=lt, cycle_time=1, return_distribution=True, pred_first_period=False)
+    ddlt_alias = cb_loaded.compute_ddlt(ts_new, lead_time=lt, cycle_time=1, return_distribution=True, pred_first_day=False)
+    assert len(ddlt_first) == 2 and len(ddlt_all) == 48 and len(ddlt_alias) == 48
+
+    emp = EmpiricalQuantileForecaster(quantiles=(0.1, 0.5, 0.9), method="seasonal", n_seasons=2)
+    emp.fit(ts_new)
+    emp_dir = emp.save(tmp_path / "emp_bundle")
+    emp_loaded = load_forecaster(emp_dir)
+    assert emp_loaded.n_seasons == 2 and emp_loaded.n_weeks == 2
+
+    xgb_q = XGBoostQuantileForecaster(
+        quantiles=(0.1, 0.5, 0.9),
+        num_valid_periods=18,
+        max_train_periods=150,
+        xgboost_params={"num_boost_round": 10, "max_depth": 3, "device": "cpu", "verbose_eval": False},
+    )
+    assert xgb_q.num_valid_periods == 18 and xgb_q.num_valid_days == 18
+    xgb_m = XGBoostMeanForecaster(num_valid_periods=18, max_train_periods=150)
+    assert xgb_m.num_valid_periods == 18 and xgb_m.max_train_periods == 150
+    cbc = CatBoostCountForecaster(num_valid_periods=18, max_train_periods=150)
+    assert cbc.num_valid_periods == 18 and cbc.max_train_periods == 150
+
+    # 4. InventorySimulator, PackedDDLTBundle, and KPI summary columns:
+    sim_obj = InventorySimulator(lead_time=lt, initial_inventory="target_period_0", warmup_periods=4, freq="h")
+    lt_p = sim_obj.sample_lead_times(ddlt_all, n_periods=24, item_id_cols=["store_id", "item_id"])
+    lt_d = sim_obj.sample_lead_times(ddlt_all, n_days=24, item_id_cols=["store_id", "item_id"])
+    np.testing.assert_array_equal(lt_p, lt_d)
+
+    sim_res = simulate_inventory(
+        ddlt_all,
+        lead_time=lt,
+        policy="quantile",
+        service_level=0.9,
+        initial_inventory="target_period_0",
+        warmup_periods=4,
+        period_col="ts",
+        freq="h",
+    )
+    assert int(sim_res.summary_df["n_periods"].iloc[0]) == 20
+    assert int(sim_res.summary_df["n_item_periods"].iloc[0]) == 40
+    assert int(sim_res.item_summary_df["n_periods"].iloc[0]) == 20
+
+    ddlt_sorted = ddlt_all.sort_values(["store_id", "item_id", "ts"], ignore_index=True)
+    packed = PackedDDLTBundle.from_distributions(ddlt_sorted["demand_distribution"], n_items=2, n_periods=24)
+    assert packed.n_periods == 24 and packed.n_days == 24
+
+    # 5. Causal economics with datetime `train_end_period`:
+    cutoff_ts = ticks[-25]
+    econ = generate_economic_scenario(
+        sales_df=sales,
+        prices_df=prices,
+        scenario="retail_realistic",
+        seed=42,
+        train_end_period=cutoff_ts,
+        budget_window=48,
+        period_col="ts",
+        var_col="demand",
+    )
+    assert len(econ.sku_economics_df) == 2 and len(econ.store_budgets_df) > 0
+
+    # 6. PanelSection & build_panel_sections:
+    secs = build_panel_sections(min_period=1, max_period=300, train_periods=120, test_periods=24, step_periods=60)
+    assert len(secs) >= 2 and isinstance(secs[0], PanelSection)
+    assert secs[0].train_periods == 120 and secs[0].test_periods == 24
+    assert secs[0].train_end_period + 1 == secs[0].test_start_period

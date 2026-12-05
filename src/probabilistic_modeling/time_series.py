@@ -217,6 +217,8 @@ def classify_demand_regimes(
     vel_tier = np.where(p_pos_eff >= 0.75, 2, np.where(p_pos_eff >= 0.25, 1, 0)).astype(int)
 
     out = agg[id_cols].copy()
+    out["periods_available"] = days_avail.astype(int)
+    out["periods_with_sale"] = days_sale.astype(int)
     out["days_available"] = days_avail.astype(int)
     out["days_with_sale"] = days_sale.astype(int)
     out["adi"] = adi_eff
@@ -501,8 +503,8 @@ class TimeSeriesFeatureSpec:
         calendar_df: pd.DataFrame | None = None,
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
-        num_test_days: int = 0,
-        num_test_periods: int | None = None,
+        num_test_periods: int = 0,
+        num_test_days: int | None = None,
     ) -> pd.DataFrame:
         """
         Reconstructs the engineered feature panel on a new `sales_df` using this specification
@@ -518,7 +520,7 @@ class TimeSeriesFeatureSpec:
             lags=tuple(self.lags),
             rolling_windows=tuple(self.rolling_windows),
             num_future_targets=self.num_future_targets,
-            num_test_days=num_test_days,
+            num_test_periods=num_test_periods,
             include_std_dev=self.include_std_dev,
             include_zero_freq=self.include_zero_freq,
             include_trend_features=self.include_trend_features,
@@ -529,7 +531,7 @@ class TimeSeriesFeatureSpec:
             trim_leading_zeros=self.trim_leading_zeros,
             pretrained_series_metadata=series_metadata,
             freq=self.freq,
-            num_test_periods=num_test_periods,
+            num_test_days=num_test_days,
         )
         if calendar_df is not None:
             for cal_spec in self.calendar_specs:
@@ -570,6 +572,13 @@ class TimeSeriesFeatureSpec:
 
             for block_cfg in self.block_specs:
                 ts_new.add_feature_block(feature_block_from_config(block_cfg), calendar_df=calendar_df)
+        # Support saved bundles created before `log_days_since_last_sale` -> `log_periods_since_last_sale`:
+        if (
+            "log_days_since_last_sale" in self.feature_cols
+            and "log_days_since_last_sale" not in ts_new.df.columns
+            and "log_periods_since_last_sale" in ts_new.df.columns
+        ):
+            ts_new.df["log_days_since_last_sale"] = ts_new.df["log_periods_since_last_sale"]
         # Ensure all expected training feature columns exist (e.g. missing one-hot dummy levels filled with 0):
         for col in self.feature_cols:
             if col not in ts_new.df.columns:
@@ -689,9 +698,10 @@ class DiscreteTimeSeries:
     2. **Pre-Launch Zero Trimming** (optional, `trim_leading_zeros=True`): Drops leading
        zero-demand rows before each series' first positive demand observation so pre-launch
        structural zeros do not bias mean/variance or autoregressive features.
-    3. **Train / Test Split Flagging**: Marks the last `num_test_days` periods with
+    3. **Train / Test Split Flagging**: Marks the last `num_test_periods` periods with
        `is_test = 1` (backtesting mode) or sets `is_test = 0` everywhere when
-       `num_test_days = 0` (production mode).
+       `num_test_periods = 0` (production mode). `num_test_days` is accepted as a
+       backward-compatible keyword alias.
     4. **Leak-Free Series Metadata**: Computes per-series `overdispersion` (`var > mean`
        on training rows) and optionally fits historical method-of-moments fallback
        distributions (`best_fit`, `distr_param_0..2`) strictly on training rows (`is_test == 0`).
@@ -723,7 +733,7 @@ class DiscreteTimeSeries:
         lags: tuple[int, ...] = (1, 7, 14),
         rolling_windows: tuple[int, ...] = (7, 28),
         num_future_targets: int = 7,
-        num_test_days: int = 1,
+        num_test_periods: int = 1,
         include_std_dev: bool = False,
         include_zero_freq: bool = False,
         include_trend_features: bool = False,
@@ -734,7 +744,7 @@ class DiscreteTimeSeries:
         trim_leading_zeros: bool = False,
         pretrained_series_metadata: pd.DataFrame | None = None,
         freq: str | TimeGranularity = "D",
-        num_test_periods: int | None = None,
+        num_test_days: int | None = None,
         complete_periods: bool | None = None,
     ):
         t0 = time.perf_counter()
@@ -744,9 +754,9 @@ class DiscreteTimeSeries:
         self.var_col = var_col
         self.period_col = period_col
         self.num_future_targets = num_future_targets
-        eff_test = int(num_test_periods) if num_test_periods is not None else (num_test_days or 0)
-        self.num_test_days = eff_test
+        eff_test = int(num_test_days) if num_test_days is not None else (num_test_periods or 0)
         self.num_test_periods = eff_test
+        self.num_test_days = eff_test
         self.downsample_zeros_frac = downsample_zeros_frac
         self.trim_leading_zeros = bool(trim_leading_zeros)
         self.df = df[self.ts_id_cols + [period_col, var_col]].copy()
@@ -830,7 +840,7 @@ class DiscreteTimeSeries:
             self._trim_pre_launch_zeros()
 
         # Step 3: Flag test periods and compute/attach series-level metadata:
-        self._add_test_flag(self.num_test_days)
+        self._add_test_flag(self.num_test_periods)
         if pretrained_series_metadata is not None and not pretrained_series_metadata.empty:
             self._attach_pretrained_series_metadata(
                 pretrained_series_metadata, use_best_fit_feature, use_one_hot_encoding
@@ -983,21 +993,21 @@ class DiscreteTimeSeries:
         self.feature_spec.future_lead_horizon_map = dict(self.future_lead_horizon_map)
         self.feature_spec.target_horizon_map = dict(self.target_horizon_map)
 
-    def _add_test_flag(self, num_test_days: int):
+    def _add_test_flag(self, num_test_periods: int):
         """
         Adds the binary `is_test` indicator column to `self.df`.
 
         What it does
         ------------
-        - When `num_test_days > 0` (backtesting mode): sets `self.test_start_period` to the
-          `num_test_days`-th period from the end of `self.periods` and marks rows with
+        - When `num_test_periods > 0` (backtesting mode): sets `self.test_start_period` to the
+          `num_test_periods`-th period from the end of `self.periods` and marks rows with
           `period >= test_start_period` as `is_test = 1` (else `0`).
-        - When `num_test_days == 0` (production mode): sets `self.test_start_period = None`
+        - When `num_test_periods == 0` (production mode): sets `self.test_start_period = None`
           and marks all rows as `is_test = 0` so the entire observed history is available
           for training.
         """
-        if num_test_days is not None and num_test_days > 0:
-            self.test_start_period = self.periods[-num_test_days]
+        if num_test_periods is not None and num_test_periods > 0:
+            self.test_start_period = self.periods[-num_test_periods]
             self.df["is_test"] = np.where(self.df[self.period_col] >= self.test_start_period, 1, 0)
         else:
             # Production mode: all observed periods are training history
@@ -1008,8 +1018,8 @@ class DiscreteTimeSeries:
         """
         Returns the subset of rows in `self.df` to generate forecasts for:
         - If `period` is a scalar or collection of periods, returns rows matching `period`.
-        - In backtesting mode (`num_test_days > 0`), returns rows with `is_test == 1`.
-        - In production mode (`num_test_days == 0`), returns rows at the latest observed
+        - In backtesting mode (`num_test_periods > 0`), returns rows with `is_test == 1`.
+        - In production mode (`num_test_periods == 0`), returns rows at the latest observed
           period (`self.end_period`) so future demand `t, ..., t+H-1` can be predicted.
 
         Where it is used
@@ -1057,8 +1067,8 @@ class DiscreteTimeSeries:
         calendar_df: pd.DataFrame | None = None,
         external_features: dict[str, pd.DataFrame] | pd.DataFrame | None = None,
         period: Any = None,
-        num_test_days: int = 0,
-        num_test_periods: int | None = None,
+        num_test_periods: int = 0,
+        num_test_days: int | None = None,
     ) -> pd.DataFrame:
         """
         Applies this panel's learned feature specification and training `series_metadata`
@@ -1070,8 +1080,8 @@ class DiscreteTimeSeries:
             calendar_df=calendar_df,
             external_features=external_features,
             period=period,
-            num_test_days=num_test_days,
             num_test_periods=num_test_periods,
+            num_test_days=num_test_days,
         )
 
     def _engineer_features(
@@ -1163,9 +1173,9 @@ class DiscreteTimeSeries:
                 .cummax()
                 .to_numpy(dtype=np.int64)
             )
-            days_since = np.maximum(step_idx - cummax_sale_step, 0)
-            feature_df["log_days_since_last_sale"] = np.log1p(days_since.astype(np.float64))
-            self.feature_cols.append("log_days_since_last_sale")
+            periods_since = np.maximum(step_idx - cummax_sale_step, 0)
+            feature_df["log_periods_since_last_sale"] = np.log1p(periods_since.astype(np.float64))
+            self.feature_cols.append("log_periods_since_last_sale")
 
         if include_trend_features and len(rolling_windows) >= 2:
             w_sorted = sorted(set(int(w) for w in rolling_windows))
@@ -1723,11 +1733,13 @@ class DiscreteTimeSeries:
         glm_mu_cols: list[str] | None = None,
         glm_alpha_cols: list[str] | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         glm_pi_cols: list[str] | None = None,
         glm_lambda_cols: list[str] | None = None,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """Delegates single-group GLM DDLT calculation to `DDLTCalculator.from_glm_group`."""
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         return DDLTCalculator(lead_time, cycle_time).from_glm_group(
             gdf,
             lead_time,
@@ -1735,7 +1747,7 @@ class DiscreteTimeSeries:
             glm_mu_cols=glm_mu_cols,
             glm_alpha_cols=glm_alpha_cols,
             return_distribution=return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             period_col=self.period_col,
             glm_pi_cols=glm_pi_cols,
             glm_lambda_cols=glm_lambda_cols,
@@ -1746,17 +1758,20 @@ class DiscreteTimeSeries:
         quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         catboost_params: dict[str, Any] | None = None,
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ) -> "CatBoostQuantileModel":
         """Convenience method delegating to `CatBoostQuantileForecaster(...).fit(self)`."""
         forecaster = CatBoostQuantileForecaster(
             quantiles=quantiles,
             train_groups=train_groups,
             extra_cat_cols=extra_cat_cols,
-            num_valid_days=num_valid_days,
-            max_train_days=max_train_days,
+            num_valid_periods=num_valid_periods if num_valid_days is None else num_valid_days,
+            max_train_periods=max_train_periods if max_train_days is None else max_train_days,
             catboost_params=catboost_params,
         )
         return forecaster.fit(self)
@@ -1770,9 +1785,12 @@ class DiscreteTimeSeries:
         quantiles: tuple[float, ...] = DEFAULT_QUANTILES,
         train_groups: tuple[str, ...] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         xgboost_params: dict[str, Any] | None = None,
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ) -> "XGBoostQuantileModel":
         """Convenience method delegating to `XGBoostQuantileForecaster(...).fit(self)`."""
         from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
@@ -1781,8 +1799,8 @@ class DiscreteTimeSeries:
             quantiles=quantiles,
             train_groups=train_groups,
             extra_cat_cols=extra_cat_cols,
-            num_valid_days=num_valid_days,
-            max_train_days=max_train_days,
+            num_valid_periods=num_valid_periods if num_valid_days is None else num_valid_days,
+            max_train_periods=max_train_periods if max_train_days is None else max_train_days,
             xgboost_params=xgboost_params,
         )
         return forecaster.fit(self)
@@ -1809,17 +1827,20 @@ class DiscreteTimeSeries:
         cycle_time: int,
         quantiles: tuple[float, ...],
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         tol: float = 1e-4,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """Delegates single-group CatBoost quantile DDLT calculation to `DDLTCalculator.from_quantiles_group`."""
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         return DDLTCalculator(lead_time, cycle_time, tol=tol).from_quantiles_group(
             gdf,
             lead_time,
             self.target_cols,
             quantiles=quantiles,
             return_distribution=return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             period_col=self.period_col,
         )
 
@@ -1833,10 +1854,12 @@ def compute_lead_time_demand(
     service_levels: pd.DataFrame | None = None,
     model_type: str = "glm",
     return_distribution: bool = False,
-    pred_first_day: bool = True,
+    pred_first_period: bool = True,
     period: Any = None,
     df: pd.DataFrame | None = None,
     max_service_level: float | None = None,
+    *,
+    pred_first_day: bool | None = None,
 ) -> pd.DataFrame:
     """
     Unified functional dispatcher that computes Demand During Lead Time (DDLT) distributions
@@ -1862,6 +1885,7 @@ def compute_lead_time_demand(
     Exported at the top-level package (`probabilistic_modeling.compute_lead_time_demand`)
     and used across scripts and tests.
     """
+    eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
     if isinstance(model_data, ProbabilisticForecaster):
         return model_data.compute_ddlt(
             ts,
@@ -1870,7 +1894,7 @@ def compute_lead_time_demand(
             cycle_time=cycle_time,
             service_levels=service_levels,
             return_distribution=return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             df=df,
             period=period,
             max_service_level=max_service_level,
@@ -1883,7 +1907,7 @@ def compute_lead_time_demand(
             cycle_time=cycle_time,
             service_levels=service_levels,
             return_distribution=return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             df=df,
             period=period,
             model=model_data,
@@ -1897,7 +1921,7 @@ def compute_lead_time_demand(
             cycle_time=cycle_time,
             service_levels=service_levels,
             return_distribution=service_levels is None if return_distribution else return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             df=df,
             period=period,
             model=model_data,
@@ -1913,7 +1937,7 @@ def compute_lead_time_demand(
             cycle_time=cycle_time,
             service_levels=service_levels,
             return_distribution=service_levels is None if return_distribution else return_distribution,
-            pred_first_day=pred_first_day,
+            pred_first_period=eff_first,
             df=df,
             period=period,
             model=model_data,

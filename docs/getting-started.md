@@ -135,7 +135,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=7,
-    num_test_days=28,
+    num_test_periods=28,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -155,7 +155,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 
 # 5. Simulate a 95% service-level quantile replenishment policy

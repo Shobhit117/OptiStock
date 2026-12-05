@@ -10,7 +10,7 @@ A better forecast only matters if it improves real inventory decisions: higher f
 
 ## 1. Prepare forecasts and DDLT on the demo panel
 
-We use a 42-day test window so we can run a **14-day steady-state warm-up** (`warmup_days=14`) and measure KPIs cleanly on the remaining 28 days.
+We use a 42-period test window so we can run a **14-period steady-state warm-up** (`warmup_periods=14`) and measure KPIs cleanly on the remaining 28 periods.
 
 ```python
 import numpy as np
@@ -55,7 +55,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=14,
-    num_test_days=42,
+    num_test_periods=42,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -83,7 +83,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 ```
 
@@ -102,7 +102,7 @@ common_sim = dict(
     cycle_time=1,
     service_level=0.95,
     ts_id_cols=["store_id", "item_id"],
-    warmup_days=14,
+    warmup_periods=14,
     random_seed=42,
 )
 
@@ -164,7 +164,7 @@ for sl in (0.80, 0.90, 0.95, 0.99):
             policy=pol,
             service_level=sl,
             ts_id_cols=["store_id", "item_id"],
-            warmup_days=14,
+            warmup_periods=14,
             random_seed=42,
             **extra,
         )
@@ -197,7 +197,7 @@ sim_mc = simulate_inventory(
     policy="quantile",
     service_level=0.95,
     ts_id_cols=["store_id", "item_id"],
-    warmup_days=14,
+    warmup_periods=14,
     allow_backlog=False,
     n_mc_simulations=100,
     random_seed=42,

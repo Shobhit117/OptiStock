@@ -59,7 +59,7 @@ Constructing [`DiscreteTimeSeries`](../../src/probabilistic_modeling/time_series
 | `lags` | `(1, 7, 14)` | `lag_<k>` |
 | `rolling_windows` | `(7, 28)` | `rolling_mean_<w>` (1-step shifted) |
 | `include_std_dev` | `False` | `rolling_std_<w>` |
-| `include_zero_freq` | `False` | `zero_freq_<w>`, `log_days_since_last_sale` |
+| `include_zero_freq` | `False` | `zero_freq_<w>`, `log_periods_since_last_sale` |
 | `include_trend_features` | `False` | `trend_<short>_vs_<long>` |
 | `use_best_fit_feature` | `False` | Per-series historical best-fit distribution parameters as features |
 | `use_one_hot_encoding` | `True` | One-hot encodes categoricals (for GLMs) vs. keeps native categoricals (for CatBoost / XGBoost) |

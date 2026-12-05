@@ -168,45 +168,80 @@ def _kings_quantiles_vec_numba(
     return out
 
 
-@dataclass
+@dataclass(init=False)
 class PackedDDLTBundle:
     """
-    Compressed Sparse Row (CSR) packed representation of an ``(n_items, n_days)`` grid of
-    :class:`DiscreteDistribution` DDLT PMFs.
+    Compressed Sparse Row (CSR) packed representation of an ``(n_items, n_periods)`` grid of
+    :class:`DiscreteDistribution` DDLT PMFs (`n_days` is preserved as a backward-compatible alias).
 
     Why it is useful
     ----------------
-    Packing a forecaster's ``n_items * n_days`` DDLT PMFs once into contiguous 1D arrays allows
+    Packing a forecaster's ``n_items * n_periods`` DDLT PMFs once into contiguous 1D arrays allows
     :func:`solve_packed_newsvendor_matrix` to solve multi-product newsvendor problems across
     dozens of economic scenarios and budget regimes in parallel Numba machine code (``~1-3 ms``
-    per 42-day x 3,049-SKU panel) without re-running model inference, DDLT convolution, or
+    per 42-period x 3,049-SKU panel) without re-running model inference, DDLT convolution, or
     Python object / ``NumbaList`` boxing.
     """
 
     n_items: int
-    n_days: int
+    n_periods: int
     flat_pmfs: np.ndarray
     offsets: np.ndarray
     lengths: np.ndarray
     mins: np.ndarray
     bin_sizes: np.ndarray
 
+    def __init__(
+        self,
+        n_items: int,
+        n_periods: int | None = None,
+        flat_pmfs: np.ndarray | None = None,
+        offsets: np.ndarray | None = None,
+        lengths: np.ndarray | None = None,
+        mins: np.ndarray | None = None,
+        bin_sizes: np.ndarray | None = None,
+        *,
+        n_days: int | None = None,
+    ):
+        eff_p = int(n_days) if n_days is not None else (int(n_periods) if n_periods is not None else None)
+        if eff_p is None:
+            raise TypeError("PackedDDLTBundle requires 'n_periods' (or 'n_days').")
+        if any(x is None for x in (flat_pmfs, offsets, lengths, mins, bin_sizes)):
+            raise TypeError("PackedDDLTBundle requires flat_pmfs, offsets, lengths, mins, and bin_sizes.")
+        self.n_items = int(n_items)
+        self.n_periods = eff_p
+        self.flat_pmfs = flat_pmfs
+        self.offsets = offsets
+        self.lengths = lengths
+        self.mins = mins
+        self.bin_sizes = bin_sizes
+
+    @property
+    def n_days(self) -> int:
+        """Backward-compatible alias for `n_periods`."""
+        return self.n_periods
+
     @classmethod
     def from_distributions(
         cls,
         distributions: list[DiscreteDistribution] | pd.Series,
         n_items: int,
-        n_days: int,
+        n_periods: int | None = None,
+        *,
+        n_days: int | None = None,
     ) -> "PackedDDLTBundle":
         """
-        Pack ``n_items * n_days`` distributions ordered in canonical C-contiguous ``(item, day)``
+        Pack ``n_items * n_periods`` distributions ordered in canonical C-contiguous ``(item, period)``
         layout into a :class:`PackedDDLTBundle`.
         """
+        eff_periods = int(n_days) if n_days is not None else (int(n_periods) if n_periods is not None else None)
+        if eff_periods is None:
+            raise TypeError("PackedDDLTBundle.from_distributions requires 'n_periods' (or 'n_days').")
         dist_list = list(distributions)
-        expected = int(n_items) * int(n_days)
+        expected = int(n_items) * eff_periods
         if len(dist_list) != expected:
             raise ValueError(
-                f"Expected n_items * n_days = {n_items} * {n_days} = {expected} distributions, "
+                f"Expected n_items * n_periods = {n_items} * {eff_periods} = {expected} distributions, "
                 f"got {len(dist_list)}."
             )
         lengths_1d = np.fromiter((len(d.pmf) for d in dist_list), dtype=np.int64, count=expected)
@@ -226,12 +261,12 @@ class PackedDDLTBundle:
 
         return cls(
             n_items=int(n_items),
-            n_days=int(n_days),
+            n_periods=eff_periods,
             flat_pmfs=np.ascontiguousarray(flat_pmfs, dtype=np.float64),
-            offsets=np.ascontiguousarray(offsets_1d.reshape(n_items, n_days)),
-            lengths=np.ascontiguousarray(lengths_1d.reshape(n_items, n_days)),
-            mins=np.ascontiguousarray(mins_1d.reshape(n_items, n_days)),
-            bin_sizes=np.ascontiguousarray(bins_1d.reshape(n_items, n_days)),
+            offsets=np.ascontiguousarray(offsets_1d.reshape(n_items, eff_periods)),
+            lengths=np.ascontiguousarray(lengths_1d.reshape(n_items, eff_periods)),
+            mins=np.ascontiguousarray(mins_1d.reshape(n_items, eff_periods)),
+            bin_sizes=np.ascontiguousarray(bins_1d.reshape(n_items, eff_periods)),
         )
 
 
@@ -481,7 +516,7 @@ def solve_packed_newsvendor_matrix(
     r_norm = str(quantile_rounding).strip().lower()
     if r_norm not in ("ceil", "round"):
         raise ValueError(f"quantile_rounding must be 'ceil' or 'round', got {quantile_rounding!r}.")
-    n_items, n_days = packed.n_items, packed.n_days
+    n_items, n_periods = packed.n_items, packed.n_periods
     sp_mat = np.ascontiguousarray(sell_price_mat, dtype=np.float64)
     pc_vec = np.ascontiguousarray(purchase_cost_vec, dtype=np.float64)
     sh_vec = np.ascontiguousarray(shortage_penalty_vec, dtype=np.float64)
@@ -490,8 +525,8 @@ def solve_packed_newsvendor_matrix(
         if salvage_value_vec is None
         else np.ascontiguousarray(salvage_value_vec, dtype=np.float64)
     )
-    if sp_mat.shape != (n_items, n_days):
-        raise ValueError(f"Expected sell_price_mat shape ({n_items}, {n_days}), got {sp_mat.shape}.")
+    if sp_mat.shape != (n_items, n_periods):
+        raise ValueError(f"Expected sell_price_mat shape ({n_items}, {n_periods}), got {sp_mat.shape}.")
     return _solve_packed_newsvendor_matrix_numba(
         packed.flat_pmfs,
         packed.offsets,

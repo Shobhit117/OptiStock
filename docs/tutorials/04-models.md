@@ -60,7 +60,7 @@ common = dict(
     period_col="day",
     var_col="demand",
     num_future_targets=7,
-    num_test_days=28,
+    num_test_periods=28,
     include_zero_freq=True,
 )
 ts_ohe = DiscreteTimeSeries(sales_df, use_one_hot_encoding=True, **common)

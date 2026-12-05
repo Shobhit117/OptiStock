@@ -262,7 +262,7 @@ def _simulate_inventory_mc_numba(
     u_cube: np.ndarray,
     cycle_time: int = 1,
     allow_backlog: bool = False,
-    warmup_days: int = 0,
+    warmup_periods: int = 0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Parallel Monte Carlo kernel simulating `n_sims` independent stochastic lead-time
@@ -270,10 +270,10 @@ def _simulate_inventory_mc_numba(
 
     What it does
     ------------
-    Executes the exact same daily order-up-to replenishment logic as
+    Executes the exact same period-by-period order-up-to replenishment logic as
     `_simulate_inventory_trajectory_numba` across `prange(n_sims)`, drawing lead times
     on the fly from `u_cube[sim, i, t]` via `_pmf_quantile_scalar_numba`, and accumulates
-    only per-`(sim, item)` summary totals over the post-warm-up window `t >= warmup_days`:
+    only per-`(sim, item)` summary totals over the post-warm-up window `t >= warmup_periods`:
     `(tot_sold, tot_lost, tot_ordered, sum_closing_inv, stockout_days)`.
 
     Why it is needed
@@ -332,7 +332,7 @@ def _simulate_inventory_mc_numba(
                         q = 0
                 else:
                     q = 0
-                if t >= warmup_days:
+                if t >= warmup_periods:
                     o_acc += q
 
                 if q > 0:
@@ -359,7 +359,7 @@ def _simulate_inventory_mc_numba(
                     if allow_backlog:
                         backlog = unfulfilled
 
-                if t >= warmup_days:
+                if t >= warmup_periods:
                     s_acc += s
                     l_acc += unfulfilled
                     c_acc += on_hand
@@ -1232,6 +1232,8 @@ def compute_simulation_kpis(
         row: dict[str, Any] = {
             **dict(zip(valid_groups, g_key)),
             "n_items": int(n_items),
+            "n_periods": int(n_days),
+            "n_item_periods": int(n_item_days),
             "n_days": int(n_days),
             "n_item_days": int(n_item_days),
             "total_demand": tot_demand,
@@ -1336,21 +1338,22 @@ class InventorySimulator:
     lead_time_keys : list[str], optional
         Columns mapping each item to its corresponding distribution when `lead_time` is a dict.
     cycle_time : int, default 1
-        Review period `R` in days (orders are placed when `day_idx % cycle_time == 0`).
+        Review period `R` in periods (orders are placed when `period_idx % cycle_time == 0`).
     lead_time_mode : str, default "sample"
-        How lead times are generated on each order day:
+        How lead times are generated on each order period:
         - `"sample"`: drawn stochastically from `lead_time` using `random_seed`.
         - `"mean"`: deterministic rounded expected value `round(E[L])`.
         - `"median"`: deterministic median `L.quantile(0.5)`.
-    initial_inventory : str | int | np.ndarray, default "target_day_0"
-        Initial on-hand stock at the start of the first simulated day (day 0 of warm-up
-        when `warmup_days > 0`):
-        - `"target_day_0"`: starts at day 0's `target_inventory` (steady-state backtest).
+    initial_inventory : str | int | np.ndarray, default "target_period_0"
+        Initial on-hand stock at the start of the first simulated period (period 0 of warm-up
+        when `warmup_periods > 0`):
+        - `"target_period_0"` (or legacy alias `"target_day_0"`): starts at period 0's `target_inventory`.
         - `"zero"` or `int` (e.g. `0`): starts every item at that fixed integer quantity.
         - 1D `np.ndarray`: custom initial inventory per item.
-    warmup_days : int, default 0
-        Number of leading simulated days used purely to populate the in-transit pipeline
-        and steady-state on-hand inventory before scoring KPIs. Warm-up days are simulated
+    warmup_periods : int, default 0
+        Number of leading simulated periods used purely to populate the in-transit pipeline
+        and steady-state on-hand inventory before scoring KPIs (`warmup_days` is accepted as a
+        backward-compatible keyword alias). Warm-up periods are simulated
         with full replenishment physics and excluded from `trajectory_df`, `summary_df`,
         `item_summary_df`, `group_summary_df`, and `mc_summary_df` (saved separately on
         `warmup_trajectory_df`).
@@ -1373,8 +1376,8 @@ class InventorySimulator:
         lead_time_keys: list[str] | None = None,
         cycle_time: int = 1,
         lead_time_mode: str = "sample",
-        initial_inventory: str | int | float | np.ndarray = "target_day_0",
-        warmup_days: int = 0,
+        initial_inventory: str | int | float | np.ndarray = "target_period_0",
+        warmup_periods: int = 0,
         allow_backlog: bool = False,
         holding_cost_per_unit: float = 0.0,
         holding_cost_rate: float = 0.0,
@@ -1391,13 +1394,16 @@ class InventorySimulator:
         group_cols: list[str] | None = None,
         freq: str = "D",
         holding_cost_rate_unit: str = "period",
+        *,
+        warmup_days: int | None = None,
     ):
         if cycle_time < 1:
             raise ValueError("'cycle_time' must be >= 1.")
         if lead_time_mode not in ("sample", "mean", "median"):
             raise ValueError("'lead_time_mode' must be 'sample', 'mean', or 'median'.")
-        if int(warmup_days) < 0:
-            raise ValueError("'warmup_days' must be >= 0.")
+        eff_warmup = int(warmup_days) if warmup_days is not None else int(warmup_periods)
+        if eff_warmup < 0:
+            raise ValueError("'warmup_periods' ('warmup_days') must be >= 0.")
         rate_unit_norm = str(holding_cost_rate_unit).strip().lower()
         if rate_unit_norm not in ("period", "day"):
             raise ValueError("'holding_cost_rate_unit' must be 'period' or 'day'.")
@@ -1409,7 +1415,8 @@ class InventorySimulator:
         self.cycle_time = int(cycle_time)
         self.lead_time_mode = lead_time_mode
         self.initial_inventory = initial_inventory
-        self.warmup_days = int(warmup_days)
+        self.warmup_periods = eff_warmup
+        self.warmup_days = eff_warmup
         self.allow_backlog = bool(allow_backlog)
         self.holding_cost_per_unit = float(holding_cost_per_unit)
         self.holding_cost_rate = float(holding_cost_rate)
@@ -1511,16 +1518,19 @@ class InventorySimulator:
     def sample_lead_times(
         self,
         items_or_panel_df: pd.DataFrame,
-        n_days: int,
+        n_periods: int | None = None,
         item_id_cols: list[str] | None = None,
+        *,
+        n_days: int | None = None,
     ) -> np.ndarray:
         """
-        Pre-samples a canonical ``(n_items, n_days)`` integer lead-time matrix sorted by
-        ``item_id_cols`` so multiple policies can be simulated under identical item-by-day
+        Pre-samples a canonical ``(n_items, n_periods)`` integer lead-time matrix sorted by
+        ``item_id_cols`` so multiple policies can be simulated under identical item-by-period
         lead-time realizations via ``lead_times=...``.
         """
-        if int(n_days) < 1:
-            raise ValueError("'n_days' must be >= 1.")
+        eff_periods = int(n_days) if n_days is not None else (int(n_periods) if n_periods is not None else 0)
+        if eff_periods < 1:
+            raise ValueError("'n_periods' must be >= 1.")
         id_cols = item_id_cols or self.default_item_id_cols
         if id_cols is None:
             id_cols = [c for c in ("store_id", "item_id") if c in items_or_panel_df.columns]
@@ -1539,7 +1549,7 @@ class InventorySimulator:
         items_df.sort_values(by=list(id_cols), inplace=True, ignore_index=True)
         pmfs, mins, bin_sizes, item_lt_idx = self._prepare_lead_time_Lookup(items_df)
         rng = np.random.default_rng(self.random_seed)
-        return self._generate_lead_times_matrix(pmfs, mins, bin_sizes, item_lt_idx, int(n_days), rng)
+        return self._generate_lead_times_matrix(pmfs, mins, bin_sizes, item_lt_idx, eff_periods, rng)
 
     def run(
         self,
@@ -1562,9 +1572,11 @@ class InventorySimulator:
         forecast_cols: list[str] | tuple[str, ...] | None = None,
         forecast_prefix: str = "target_t_plus_",
         forecast_suffix: str = "_mu",
-        warmup_days: int | None = None,
+        warmup_periods: int | None = None,
         lead_times: np.ndarray | None = None,
         seasonal_period: int | None = None,
+        *,
+        warmup_days: int | None = None,
     ) -> InventorySimulationResult:
         """
         Runs the multi-period inventory simulation over `predictions_df`.
@@ -1593,9 +1605,10 @@ class InventorySimulator:
         service_level = self.default_service_level if service_level is None else service_level
         budget = self.default_budget if budget is None else budget
         group_cols = group_cols or self.default_group_cols
-        w_days = self.warmup_days if warmup_days is None else int(warmup_days)
+        eff_warmup_arg = warmup_days if warmup_days is not None else warmup_periods
+        w_days = self.warmup_periods if eff_warmup_arg is None else int(eff_warmup_arg)
         if w_days < 0:
-            raise ValueError("'warmup_days' must be >= 0.")
+            raise ValueError("'warmup_periods' ('warmup_days') must be >= 0.")
         if item_id_cols is None:
             item_id_cols = [c for c in ("store_id", "item_id") if c in predictions_df.columns]
             if not item_id_cols and "id" in predictions_df.columns:
@@ -1651,7 +1664,7 @@ class InventorySimulator:
         n_days = len(periods)
         if n_days > 0 and w_days >= n_days:
             raise ValueError(
-                f"'warmup_days' ({w_days}) must be strictly less than total simulated periods ({n_days})."
+                f"'warmup_periods' ('warmup_days'={w_days}) must be strictly less than total simulated periods ({n_days})."
             )
         item_meta_cols = list(item_id_cols)
         if self.lead_time_keys is not None:
@@ -1679,14 +1692,14 @@ class InventorySimulator:
 
         # Resolve initial on-hand inventory per item:
         if isinstance(self.initial_inventory, str):
-            if self.initial_inventory == "target_day_0":
+            if self.initial_inventory in ("target_period_0", "target_day_0"):
                 init_oh = np.ascontiguousarray(target_mat[:, 0], dtype=np.int64)
             elif self.initial_inventory == "zero":
                 init_oh = np.zeros(n_items, dtype=np.int64)
             else:
                 raise ValueError(
                     f"Unsupported initial_inventory string '{self.initial_inventory}'. "
-                    "Use 'target_day_0', 'zero', an int, or a 1D array."
+                    "Use 'target_period_0' (or 'target_day_0'), 'zero', an int, or a 1D array."
                 )
         elif isinstance(self.initial_inventory, (int, float, np.integer, np.floating)):
             init_oh = np.full(n_items, int(self.initial_inventory), dtype=np.int64)
@@ -1875,6 +1888,8 @@ class InventorySimulator:
         )
         item_summary_df = items_df[summary_cols_keep].copy()
         item_summary_df["n_items"] = 1
+        item_summary_df["n_periods"] = int(n_eval_days)
+        item_summary_df["n_item_periods"] = int(n_eval_days)
         item_summary_df["n_days"] = int(n_eval_days)
         item_summary_df["n_item_days"] = int(n_eval_days)
         item_summary_df["total_demand"] = tot_d_item.astype(np.int64)
@@ -1935,7 +1950,7 @@ class InventorySimulator:
                 u_cube,
                 cycle_time=self.cycle_time,
                 allow_backlog=self.allow_backlog,
-                warmup_days=w_days,
+                warmup_periods=w_days,
             )
             total_dem_all = float(d_eval.sum())
             sim_fill_rates = tot_s.sum(axis=1) / max(1.0, total_dem_all)
@@ -2001,8 +2016,8 @@ def simulate_inventory(
     policy: str = "auto",
     service_level: float = 0.95,
     budget: float | None = None,
-    initial_inventory: str | int | float | np.ndarray = "target_day_0",
-    warmup_days: int = 0,
+    initial_inventory: str | int | float | np.ndarray = "target_period_0",
+    warmup_periods: int = 0,
     lead_times: np.ndarray | None = None,
     lead_time_mode: str = "sample",
     allow_backlog: bool = False,
@@ -2028,6 +2043,8 @@ def simulate_inventory(
     freq: str = "D",
     holding_cost_rate_unit: str = "period",
     seasonal_period: int | None = None,
+    *,
+    warmup_days: int | None = None,
 ) -> InventorySimulationResult:
     """
     Functional convenience wrapper around `InventorySimulator(...).run(predictions_df, ...)`.
@@ -2037,13 +2054,14 @@ def simulate_inventory(
     Exported at the package root (`probabilistic_modeling.simulate_inventory`) for one-line
     inventory backtesting.
     """
+    eff_warmup = int(warmup_days) if warmup_days is not None else int(warmup_periods)
     simulator = InventorySimulator(
         lead_time=lead_time,
         lead_time_keys=lead_time_keys,
         cycle_time=cycle_time,
         lead_time_mode=lead_time_mode,
         initial_inventory=initial_inventory,
-        warmup_days=warmup_days,
+        warmup_periods=eff_warmup,
         allow_backlog=allow_backlog,
         holding_cost_per_unit=holding_cost_per_unit,
         holding_cost_rate=holding_cost_rate,
@@ -2071,7 +2089,7 @@ def simulate_inventory(
         forecast_cols=forecast_cols,
         forecast_prefix=forecast_prefix,
         forecast_suffix=forecast_suffix,
-        warmup_days=warmup_days,
+        warmup_periods=eff_warmup,
         lead_times=lead_times,
         seasonal_period=seasonal_period,
     )

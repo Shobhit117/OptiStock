@@ -75,22 +75,27 @@ from probabilistic_modeling.models.catboost_quantile import quantile_col_name
 @dataclass(frozen=True)
 class M5Section:
     """
-    Specification of a single train/test temporal section on a daily panel.
+    Specification of a single train/test temporal section on an integer-indexed panel.
+
+    Period-generic properties (`train_start_period`, `train_end_period`, `test_start_period`,
+    `test_end_period`, `train_periods`, `test_periods`) are exposed alongside the legacy M5
+    `*_day` / `*_days` attributes. `PanelSection` is provided as the canonical granularity-neutral
+    type alias.
 
     Attributes
     ----------
     section_id : int
         1-based section index.
     name : str
-        Human-readable identifier (e.g. ``"sec_01_d1_379"``).
+        Human-readable identifier (e.g. ``"sec_01_p1_379"`` or ``"sec_01_d1_379"``).
     train_start_day : int
-        First inclusive training day in the section.
+        First inclusive training period in the section.
     train_end_day : int
-        Last inclusive training day in the section (`train_start_day + train_days - 1`).
+        Last inclusive training period in the section (`train_start_day + train_days - 1`).
     test_start_day : int
-        First inclusive test day (`train_end_day + 1`).
+        First inclusive test period (`train_end_day + 1`).
     test_end_day : int
-        Last inclusive test day (`test_start_day + test_days - 1`).
+        Last inclusive test period (`test_start_day + test_days - 1`).
     """
 
     section_id: int
@@ -101,14 +106,102 @@ class M5Section:
     test_end_day: int
 
     @property
-    def train_days(self) -> int:
-        """Number of days in the training window."""
+    def train_start_period(self) -> int:
+        """First inclusive training period in the section."""
+        return self.train_start_day
+
+    @property
+    def train_end_period(self) -> int:
+        """Last inclusive training period in the section."""
+        return self.train_end_day
+
+    @property
+    def test_start_period(self) -> int:
+        """First inclusive test period in the section."""
+        return self.test_start_day
+
+    @property
+    def test_end_period(self) -> int:
+        """Last inclusive test period in the section."""
+        return self.test_end_day
+
+    @property
+    def train_periods(self) -> int:
+        """Number of periods in the training window."""
         return self.train_end_day - self.train_start_day + 1
 
     @property
-    def test_days(self) -> int:
-        """Number of days in the test window."""
+    def test_periods(self) -> int:
+        """Number of periods in the test window."""
         return self.test_end_day - self.test_start_day + 1
+
+    @property
+    def train_days(self) -> int:
+        """Number of days/periods in the training window (alias for `train_periods`)."""
+        return self.train_periods
+
+    @property
+    def test_days(self) -> int:
+        """Number of days/periods in the test window (alias for `test_periods`)."""
+        return self.test_periods
+
+
+PanelSection = M5Section
+
+
+def build_panel_sections(
+    min_period: int = 1,
+    max_period: int = 1941,
+    train_periods: int = 365,
+    test_periods: int = 14,
+    step_periods: int | None = None,
+    max_sections: int | None = None,
+    start_period: int | None = None,
+    *,
+    prefix: str = "p",
+) -> list[PanelSection]:
+    """
+    Partition the integer period range ``[min_period, max_period]`` into ``PanelSection``
+    windows, each with ``train_periods`` of training data followed by ``test_periods`` of
+    forecast evaluation.
+    """
+    if train_periods < 1 or test_periods < 1:
+        raise ValueError("'train_periods' and 'test_periods' must be >= 1.")
+    stride = int(step_periods) if step_periods is not None else int(train_periods)
+    if stride < 1:
+        raise ValueError("'step_periods' must be >= 1.")
+
+    cur_start = int(start_period) if start_period is not None else int(min_period)
+    if cur_start < min_period:
+        raise ValueError(f"'start_period' ({cur_start}) cannot be less than 'min_period' ({min_period}).")
+
+    sections: list[PanelSection] = []
+    sec_id = 1
+    while cur_start + train_periods + test_periods - 1 <= max_period:
+        train_end = cur_start + train_periods - 1
+        test_start = train_end + 1
+        test_end = test_start + test_periods - 1
+        sections.append(
+            M5Section(
+                section_id=sec_id,
+                name=f"sec_{sec_id:02d}_{prefix}{cur_start}_{test_end}",
+                train_start_day=cur_start,
+                train_end_day=train_end,
+                test_start_day=test_start,
+                test_end_day=test_end,
+            )
+        )
+        if max_sections is not None and len(sections) >= int(max_sections):
+            break
+        cur_start += stride
+        sec_id += 1
+
+    if not sections:
+        raise ValueError(
+            f"Cannot build any section with train_periods={train_periods}, test_periods={test_periods} "
+            f"within [{cur_start}, {max_period}]."
+        )
+    return sections
 
 
 def build_m5_sections(

@@ -361,8 +361,8 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         hurdle: bool = False,
         train_groups: tuple[str, ...] | list[str] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         catboost_params: dict[str, Any] | None = None,
         restrict_future_leads: bool = False,
         stacked_zero_subsample_frac: float = 0.25,
@@ -370,6 +370,9 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         alpha_horizon_edges: tuple[int, ...] = (0, 1, 4, 8),
         alpha_group_col: str | None = "demand_regime",
         min_alpha_rows: int = 200,
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ):
         super().__init__()
         dist = str(distribution).strip().lower()
@@ -384,12 +387,16 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
             if not (0.0 < float(val) <= 1.0):
                 raise ValueError(f"{name} must be in (0.0, 1.0], got {val}.")
         edges = sorted({int(e) for e in alpha_horizon_edges} | {0})
+        eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods)
+        eff_max_train = max_train_days if max_train_days is not None else max_train_periods
         self.distribution = dist
         self.hurdle = bool(hurdle)
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
-        self.num_valid_days = int(num_valid_days)
-        self.max_train_days = max_train_days
+        self.num_valid_periods = eff_valid
+        self.num_valid_days = eff_valid
+        self.max_train_periods = eff_max_train
+        self.max_train_days = eff_max_train
         self.catboost_params = catboost_params
         self.restrict_future_leads = bool(restrict_future_leads)
         self.stacked_zero_subsample_frac = float(stacked_zero_subsample_frac)
@@ -477,8 +484,8 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         test_start_pos = len(ts.periods) if ts.test_start_period is None else ts.periods.index(ts.test_start_period)
         period_pos = ts._period_positions(ts.df)
         mask = ts.df["is_test"] == 0
-        if self.max_train_days is not None:
-            mask &= period_pos >= test_start_pos - self.num_valid_days - self.max_train_days
+        if self.max_train_periods is not None:
+            mask &= period_pos >= test_start_pos - self.num_valid_periods - self.max_train_periods
         train_df = ts.df[mask]
         train_pos = period_pos[mask]
         groups = list(train_df.groupby(partition_cols, observed=True)) if partition_cols else [((), train_df)]
@@ -501,7 +508,7 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                 group_pos_arr,
                 stack_spec,
                 test_start_pos,
-                self.num_valid_days,
+                self.num_valid_periods,
                 stacked_zero_subsample_frac=self.stacked_zero_subsample_frac,
                 horizon_subsample_frac=self.horizon_subsample_frac,
                 base_seed=base_seed,
@@ -701,15 +708,18 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         cycle_time: int = 1,
         service_levels: pd.DataFrame | None = None,
         return_distribution: bool = False,
-        pred_first_day: bool = True,
+        pred_first_period: bool = True,
         df: pd.DataFrame | None = None,
         model: CatBoostCountModel | None = None,
         period: Any = None,
         max_service_level: float | None = None,
+        *,
+        pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
         """Predict and convolve exact Poisson / NB2 / hurdle daily PMFs over the lead time via `DDLTCalculator.from_glm_group`."""
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
+        eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         cm = model if model is not None else self.model
         if cm is None:
             raise ValueError("CatBoostCountForecaster has not been fitted yet.")
@@ -730,7 +740,7 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                 lt_distr,
                 target_cols,
                 return_distribution=return_distribution,
-                pred_first_day=pred_first_day,
+                pred_first_period=eff_first,
                 period_col=period_col,
             ),
         )
@@ -747,8 +757,10 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                 "hurdle": self.hurdle,
                 "train_groups": self.train_groups,
                 "extra_cat_cols": list(self.extra_cat_cols),
-                "num_valid_days": self.num_valid_days,
-                "max_train_days": self.max_train_days,
+                "num_valid_periods": self.num_valid_periods,
+                "num_valid_days": self.num_valid_periods,
+                "max_train_periods": self.max_train_periods,
+                "max_train_days": self.max_train_periods,
                 "catboost_params": self.catboost_params,
                 "restrict_future_leads": self.restrict_future_leads,
                 "stacked_zero_subsample_frac": self.stacked_zero_subsample_frac,
@@ -773,8 +785,8 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
             hurdle=bool(meta.get("hurdle", cm.hurdle)),
             train_groups=meta.get("train_groups", cm.train_groups),
             extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
-            num_valid_days=int(meta.get("num_valid_days", 28)),
-            max_train_days=meta.get("max_train_days"),
+            num_valid_periods=int(meta.get("num_valid_periods", meta.get("num_valid_days", 28))),
+            max_train_periods=meta.get("max_train_periods", meta.get("max_train_days")),
             catboost_params=meta.get("catboost_params"),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),
             stacked_zero_subsample_frac=float(meta.get("stacked_zero_subsample_frac", 0.25)),

@@ -51,7 +51,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=14,
-    num_test_days=28,
+    num_test_periods=28,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -128,7 +128,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
 )
 
 ddlt_calib = evaluate_ddlt_calibration(
@@ -151,23 +151,23 @@ Look closely at `dispersion_ratio` in the report: values close to `1.0` indicate
 
 ## 6. Rolling-origin multi-section backtesting
 
-A single 28-day test split can be noisy or seasonal. Use `build_m5_sections` (which works on any integer day index, not just M5) to evaluate across multiple rolling windows:
+A single 28-period test split can be noisy or seasonal. Use `build_panel_sections` (or its M5 daily alias `build_m5_sections`) to evaluate across multiple rolling windows:
 
 ```python
-from probabilistic_modeling import build_m5_sections
+from probabilistic_modeling import build_panel_sections
 
-sections = build_m5_sections(
-    min_day=int(sales_df["day"].min()),
-    max_day=int(sales_df["day"].max()),
-    train_days=250,
-    test_days=14,
-    step_days=60,
+sections = build_panel_sections(
+    min_period=int(sales_df["day"].min()),
+    max_period=int(sales_df["day"].max()),
+    train_periods=250,
+    test_periods=14,
+    step_periods=60,
 )
 
 section_scores = []
 for sec in sections:
-    sub_sales = sales_df[(sales_df["day"] >= sec.train_start) & (sales_df["day"] <= sec.test_end)]
-    sub_cal = calendar_df[(calendar_df["day"] >= sec.train_start) & (calendar_df["day"] <= sec.test_end)]
+    sub_sales = sales_df[(sales_df["day"] >= sec.train_start_period) & (sales_df["day"] <= sec.test_end_period)]
+    sub_cal = calendar_df[(calendar_df["day"] >= sec.train_start_period) & (calendar_df["day"] <= sec.test_end_period)]
 
     ts_sec = DiscreteTimeSeries(
         sub_sales,
@@ -175,14 +175,14 @@ for sec in sections:
         period_col="day",
         var_col="demand",
         num_future_targets=14,
-        num_test_days=sec.test_days,
+        num_test_periods=sec.test_periods,
     )
     ts_sec.add_calendar_features(sub_cal, day_of_week_col="wday")
     m = GLMForecaster(train_groups=["store_id"], hurdle=True)
     m.fit(ts_sec)
     p = m.predict(ts_sec)
     wmape = float(p["abs_diff"].sum() / p["actual"].sum())
-    section_scores.append({"section": sec.section_id, "test_start": sec.test_start, "wmape": round(wmape, 4)})
+    section_scores.append({"section": sec.section_id, "test_start": sec.test_start_period, "wmape": round(wmape, 4)})
 
 print(pd.DataFrame(section_scores).to_string(index=False))
 ```

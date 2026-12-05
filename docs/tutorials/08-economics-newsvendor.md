@@ -10,7 +10,7 @@ A fixed 95% service level treats a low-margin perishable item and a high-margin 
 
 ## 1. Build a demo panel with selling prices and departments
 
-`generate_economic_scenario` uses department priors (`FOODS_1..3`, `HOUSEHOLD_1..2`, `HOBBIES_1..2` — or sensible defaults for custom departments) together with historical sales and selling prices strictly up to `train_end_day` so there is zero leakage.
+`generate_economic_scenario` uses department priors (`FOODS_1..3`, `HOUSEHOLD_1..2`, `HOBBIES_1..2` — or sensible defaults for custom departments) together with historical sales and selling prices strictly up to `train_end_period` so there is zero leakage.
 
 ```python
 import numpy as np
@@ -65,7 +65,7 @@ ts = DiscreteTimeSeries(
     period_col="day",
     var_col="demand",
     num_future_targets=14,
-    num_test_days=42,
+    num_test_periods=42,
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
@@ -83,7 +83,7 @@ ddlt_df = compute_lead_time_demand(
     lead_time_keys=["store_id"],
     cycle_time=1,
     return_distribution=True,
-    pred_first_day=False,
+    pred_first_period=False,
     max_service_level=0.995,
 )
 ```
@@ -92,7 +92,7 @@ ddlt_df = compute_lead_time_demand(
 
 ## 2. Generate causal unit economics and store budgets
 
-Use `generate_economic_scenario` on the training window (`day <= train_end_day`), inspect the summary with `summarize_economic_scenario`, and validate invariants with `validate_economic_dataframe`:
+Use `generate_economic_scenario` on the training window (`period <= train_end_period`), inspect the summary with `summarize_economic_scenario`, and validate invariants with `validate_economic_dataframe`:
 
 ```python
 from probabilistic_modeling import (
@@ -102,14 +102,14 @@ from probabilistic_modeling import (
     validate_economic_dataframe,
 )
 
-train_end_day = int(ts.df.loc[ts.df["is_test"] == 0, "day"].max())
+train_end_period = int(ts.df.loc[ts.df["is_test"] == 0, "day"].max())
 
 econ_bundle = generate_economic_scenario(
     sales_df=sales_df,
     prices_df=prices_df,
     scenario="retail_realistic",
     seed=42,
-    train_end_day=train_end_day,
+    train_end_period=train_end_period,
     cycle_time=1,
     lead_time=lead_time,
     lead_time_keys=["store_id"],
@@ -147,7 +147,7 @@ for beta in DEFAULT_BUDGET_TIGHTNESS_GRID:
         budget=store_budgets,
         ts_id_cols=["store_id", "item_id"],
         group_cols=["store_id", "day"],   # budget enforced per store per day
-        warmup_days=14,
+        warmup_periods=14,
         random_seed=42,
     )
     r = sim.summary_df.iloc[0]

@@ -10,7 +10,7 @@ Reference for all forecast accuracy, probabilistic calibration, and rolling-orig
 4. [Weighted Scaled Pinball Loss (`evaluate_wspl`)](#4-weighted-scaled-pinball-loss-evaluate_wspl)
 5. [Non-randomized discrete PIT (`evaluate_forecast_pit`)](#5-non-randomized-discrete-pit-evaluate_forecast_pit)
 6. [DDLT calibration (`evaluate_ddlt_calibration`)](#6-ddlt-calibration-evaluate_ddlt_calibration)
-7. [Rolling-origin evaluation sections (`build_m5_sections`)](#7-rolling-origin-evaluation-sections-build_m5_sections)
+7. [Rolling-origin evaluation sections (`build_panel_sections` / `build_m5_sections`)](#7-rolling-origin-evaluation-sections-build_panel_sections--build_m5_sections)
 8. [Interpreting PIT histograms and dispersion ratios](#8-interpreting-pit-histograms-and-dispersion-ratios)
 
 ---
@@ -87,11 +87,11 @@ Evaluates predicted **compound DDLT distributions** (`demand_distribution` colum
 
 ---
 
-## 7. Rolling-origin evaluation sections (`build_m5_sections`)
+## 7. Rolling-origin evaluation sections (`build_panel_sections` / `build_m5_sections`)
 
 Source: [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py)
 
-`build_m5_sections(min_day, max_day, train_days=365, test_days=14, step_days=None, max_sections=None)` partitions any integer day index into a list of `M5Section` windows (each with `train_start`, `train_end`, `test_start`, `test_end`, `section_id`). Use `step_days=train_days` (default) for non-overlapping blocks or a smaller stride (e.g. `180` or `90`) for overlapping rolling-origin backtests.
+`build_panel_sections(min_period, max_period, train_periods=365, test_periods=14, step_periods=None, max_sections=None)` (and its M5 daily alias `build_m5_sections(...)`) partitions any integer period index into a list of `PanelSection` (`M5Section`) windows (each exposing `train_start_period`, `train_end_period`, `test_start_period`, `test_end_period`, `train_periods`, `test_periods`, and `section_id`). Use `step_periods=train_periods` (default) for non-overlapping blocks or a smaller stride (e.g. `180` or `90`) for overlapping rolling-origin backtests.
 
 ---
 

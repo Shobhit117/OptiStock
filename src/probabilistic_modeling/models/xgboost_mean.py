@@ -587,14 +587,17 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
         objective: str = "count:poisson",
         train_groups: tuple[str, ...] | list[str] | None = None,
         extra_cat_cols: tuple[str, ...] = ("item_id", "dept_id", "cat_id"),
-        num_valid_days: int = 28,
-        max_train_days: int | None = None,
+        num_valid_periods: int = 28,
+        max_train_periods: int | None = None,
         xgboost_params: dict[str, Any] | None = None,
         restrict_future_leads: bool = False,
         velocity_tiers: bool | str = False,
         horizon_subsample_frac: float = 1.0,
         stacked_zero_subsample_frac: float = 0.25,
         anchor_col: str | None = "auto",
+        *,
+        num_valid_days: int | None = None,
+        max_train_days: int | None = None,
     ):
         super().__init__()
         if objective not in SUPPORTED_MEAN_OBJECTIVES:
@@ -607,11 +610,15 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
             raise ValueError(
                 f"stacked_zero_subsample_frac must be in (0.0, 1.0], got {stacked_zero_subsample_frac}."
             )
+        eff_valid = int(num_valid_days) if num_valid_days is not None else int(num_valid_periods)
+        eff_max_train = max_train_days if max_train_days is not None else max_train_periods
         self.objective = str(objective)
         self.train_groups = list(train_groups) if train_groups else []
         self.extra_cat_cols = tuple(extra_cat_cols)
-        self.num_valid_days = int(num_valid_days)
-        self.max_train_days = max_train_days
+        self.num_valid_periods = eff_valid
+        self.num_valid_days = eff_valid
+        self.max_train_periods = eff_max_train
+        self.max_train_days = eff_max_train
         self.xgboost_params = xgboost_params
         self.restrict_future_leads = bool(restrict_future_leads)
         self.velocity_tiers = velocity_tiers
@@ -678,8 +685,8 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
         )
         period_pos = ts._period_positions(ts.df)
         mask = ts.df["is_test"] == 0
-        if self.max_train_days is not None:
-            mask &= period_pos >= test_start_pos - self.num_valid_days - self.max_train_days
+        if self.max_train_periods is not None:
+            mask &= period_pos >= test_start_pos - self.num_valid_periods - self.max_train_periods
         train_df = ts.df[mask]
         train_pos = period_pos[mask]
 
@@ -707,7 +714,7 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
                 group_pos_arr,
                 stack_spec,
                 test_start_pos,
-                self.num_valid_days,
+                self.num_valid_periods,
                 stacked_zero_subsample_frac=self.stacked_zero_subsample_frac,
                 horizon_subsample_frac=self.horizon_subsample_frac,
                 base_seed=base_seed,
@@ -729,7 +736,7 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
                     include_targets=True,
                     weight_col="sample_weight",
                 )
-                if self.num_valid_days > 0
+                if self.num_valid_periods > 0
                 else (None, None, None)
             )
             logger.info(
@@ -856,8 +863,10 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
                 "objective": self.objective,
                 "train_groups": self.train_groups,
                 "extra_cat_cols": list(self.extra_cat_cols),
-                "num_valid_days": self.num_valid_days,
-                "max_train_days": self.max_train_days,
+                "num_valid_periods": self.num_valid_periods,
+                "num_valid_days": self.num_valid_periods,
+                "max_train_periods": self.max_train_periods,
+                "max_train_days": self.max_train_periods,
                 "xgboost_params": self.xgboost_params,
                 "restrict_future_leads": self.restrict_future_leads,
                 "velocity_tiers": self.velocity_tiers,
@@ -886,8 +895,8 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
             objective=str(meta.get("objective", xgb_model.objective)),
             train_groups=meta.get("train_groups", list(xgb_model.train_groups)),
             extra_cat_cols=tuple(meta.get("extra_cat_cols", ("item_id", "dept_id", "cat_id"))),
-            num_valid_days=int(meta.get("num_valid_days", 28)),
-            max_train_days=meta.get("max_train_days"),
+            num_valid_periods=int(meta.get("num_valid_periods", meta.get("num_valid_days", 28))),
+            max_train_periods=meta.get("max_train_periods", meta.get("max_train_days")),
             xgboost_params=meta.get("xgboost_params"),
             restrict_future_leads=bool(meta.get("restrict_future_leads", False)),
             velocity_tiers=meta.get("velocity_tiers", False),
