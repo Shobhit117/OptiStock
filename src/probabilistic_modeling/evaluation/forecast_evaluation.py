@@ -64,7 +64,11 @@ from probabilistic_modeling.evaluation.ddlt_calibration import (
     DEFAULT_CALIBRATION_LEVELS,
     _pit_cdf,
 )
-from probabilistic_modeling.models.catboost_quantile import quantile_col_name
+from probabilistic_modeling.models.contracts import (
+    ForecastRepresentation,
+    ForecastSchema,
+    quantile_col_name,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -72,15 +76,15 @@ from probabilistic_modeling.models.catboost_quantile import quantile_col_name
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class M5Section:
     """
     Specification of a single train/test temporal section on an integer-indexed panel.
 
-    Period-generic properties (`train_start_period`, `train_end_period`, `test_start_period`,
-    `test_end_period`, `train_periods`, `test_periods`) are exposed alongside the legacy M5
-    `*_day` / `*_days` attributes. `PanelSection` is provided as the canonical granularity-neutral
-    type alias.
+    Period-generic properties and keyword arguments (`train_start_period`, `train_end_period`,
+    `test_start_period`, `test_end_period`, `warmup_periods`, `eval_start_period`, `train_periods`,
+    `test_periods`, `eval_periods`) are exposed alongside the legacy M5 `*_day` / `*_days`
+    attributes. `PanelSection` is provided as the canonical granularity-neutral type alias.
 
     Attributes
     ----------
@@ -93,9 +97,12 @@ class M5Section:
     train_end_day : int
         Last inclusive training period in the section (`train_start_day + train_days - 1`).
     test_start_day : int
-        First inclusive test period (`train_end_day + 1`).
+        First inclusive out-of-sample test period (`train_end_day + 1`).
     test_end_day : int
-        Last inclusive test period (`test_start_day + test_days - 1`).
+        Last inclusive out-of-sample test period (`test_start_day + test_days - 1`).
+    warmup_periods : int, default 0
+        Optional simulation warm-up (transient) periods at the start of the test window before
+        scored evaluation begins (`0 <= warmup_periods < test_periods`).
     """
 
     section_id: int
@@ -104,6 +111,46 @@ class M5Section:
     train_end_day: int
     test_start_day: int
     test_end_day: int
+    warmup_periods: int = 0
+
+    def __init__(
+        self,
+        section_id: int,
+        name: str,
+        train_start_day: int | None = None,
+        train_end_day: int | None = None,
+        test_start_day: int | None = None,
+        test_end_day: int | None = None,
+        warmup_periods: int = 0,
+        *,
+        train_start_period: int | None = None,
+        train_end_period: int | None = None,
+        test_start_period: int | None = None,
+        test_end_period: int | None = None,
+        warmup_days: int | None = None,
+    ) -> None:
+        tr_s = train_start_period if train_start_period is not None else train_start_day
+        tr_e = train_end_period if train_end_period is not None else train_end_day
+        te_s = test_start_period if test_start_period is not None else test_start_day
+        te_e = test_end_period if test_end_period is not None else test_end_day
+        if tr_s is None or tr_e is None or te_s is None or te_e is None:
+            raise TypeError(
+                "M5Section / PanelSection requires train_start, train_end, test_start, and test_end "
+                "(via *_period or *_day arguments)."
+            )
+        w_per = int(warmup_days) if warmup_days is not None else int(warmup_periods)
+        n_test = int(te_e) - int(te_s) + 1
+        if w_per < 0 or w_per >= n_test:
+            raise ValueError(
+                f"'warmup_periods' ({w_per}) must satisfy 0 <= warmup_periods < test_periods ({n_test})."
+            )
+        object.__setattr__(self, "section_id", int(section_id))
+        object.__setattr__(self, "name", str(name))
+        object.__setattr__(self, "train_start_day", int(tr_s))
+        object.__setattr__(self, "train_end_day", int(tr_e))
+        object.__setattr__(self, "test_start_day", int(te_s))
+        object.__setattr__(self, "test_end_day", int(te_e))
+        object.__setattr__(self, "warmup_periods", w_per)
 
     @property
     def train_start_period(self) -> int:
@@ -117,7 +164,7 @@ class M5Section:
 
     @property
     def test_start_period(self) -> int:
-        """First inclusive test period in the section."""
+        """First inclusive test period in the section (includes any simulation warm-up window)."""
         return self.test_start_day
 
     @property
@@ -126,14 +173,34 @@ class M5Section:
         return self.test_end_day
 
     @property
+    def warmup_days(self) -> int:
+        """Backward-compatible alias for :attr:`warmup_periods`."""
+        return self.warmup_periods
+
+    @property
+    def eval_start_period(self) -> int:
+        """First inclusive scored evaluation period after `warmup_periods` (`test_start_period + warmup_periods`)."""
+        return self.test_start_day + self.warmup_periods
+
+    @property
+    def eval_start_day(self) -> int:
+        """Backward-compatible alias for :attr:`eval_start_period`."""
+        return self.eval_start_period
+
+    @property
     def train_periods(self) -> int:
         """Number of periods in the training window."""
         return self.train_end_day - self.train_start_day + 1
 
     @property
     def test_periods(self) -> int:
-        """Number of periods in the test window."""
+        """Total number of periods in the out-of-sample test window (including `warmup_periods`)."""
         return self.test_end_day - self.test_start_day + 1
+
+    @property
+    def eval_periods(self) -> int:
+        """Number of scored evaluation periods after excluding `warmup_periods`."""
+        return self.test_periods - self.warmup_periods
 
     @property
     def train_days(self) -> int:
@@ -144,6 +211,11 @@ class M5Section:
     def test_days(self) -> int:
         """Number of days/periods in the test window (alias for `test_periods`)."""
         return self.test_periods
+
+    @property
+    def eval_days(self) -> int:
+        """Number of scored evaluation days/periods (alias for `eval_periods`)."""
+        return self.eval_periods
 
 
 PanelSection = M5Section
@@ -157,16 +229,22 @@ def build_panel_sections(
     step_periods: int | None = None,
     max_sections: int | None = None,
     start_period: int | None = None,
+    warmup_periods: int = 0,
     *,
     prefix: str = "p",
+    warmup_days: int | None = None,
 ) -> list[PanelSection]:
     """
     Partition the integer period range ``[min_period, max_period]`` into ``PanelSection``
     windows, each with ``train_periods`` of training data followed by ``test_periods`` of
-    forecast evaluation.
+    out-of-sample evaluation (whose first ``warmup_periods`` periods are reserved as optional
+    simulation warm-up).
     """
     if train_periods < 1 or test_periods < 1:
         raise ValueError("'train_periods' and 'test_periods' must be >= 1.")
+    w_per = int(warmup_days) if warmup_days is not None else int(warmup_periods)
+    if w_per < 0 or w_per >= int(test_periods):
+        raise ValueError(f"'warmup_periods' ({w_per}) must satisfy 0 <= warmup_periods < test_periods ({test_periods}).")
     stride = int(step_periods) if step_periods is not None else int(train_periods)
     if stride < 1:
         raise ValueError("'step_periods' must be >= 1.")
@@ -185,10 +263,11 @@ def build_panel_sections(
             M5Section(
                 section_id=sec_id,
                 name=f"sec_{sec_id:02d}_{prefix}{cur_start}_{test_end}",
-                train_start_day=cur_start,
-                train_end_day=train_end,
-                test_start_day=test_start,
-                test_end_day=test_end,
+                train_start_period=cur_start,
+                train_end_period=train_end,
+                test_start_period=test_start,
+                test_end_period=test_end,
+                warmup_periods=w_per,
             )
         )
         if max_sections is not None and len(sections) >= int(max_sections):
@@ -212,6 +291,9 @@ def build_m5_sections(
     step_days: int | None = None,
     max_sections: int | None = None,
     start_day: int | None = None,
+    warmup_days: int = 0,
+    *,
+    warmup_periods: int | None = None,
 ) -> list[M5Section]:
     """
     Partition the day range ``[min_day, max_day]`` into ``M5Section`` windows, each with
@@ -236,9 +318,15 @@ def build_m5_sections(
         Maximum number of sections to return.
     start_day : int, optional
         Explicit starting day for the first section (defaults to ``min_day``).
+    warmup_days : int, default 0
+        Optional simulation warm-up days at the start of each test window (`warmup_periods` alias
+        is also accepted).
     """
+    w_per = int(warmup_periods) if warmup_periods is not None else int(warmup_days)
     if train_days < 1 or test_days < 1:
         raise ValueError("'train_days' and 'test_days' must be >= 1.")
+    if w_per < 0 or w_per >= int(test_days):
+        raise ValueError(f"'warmup_days' ({w_per}) must satisfy 0 <= warmup_days < test_days ({test_days}).")
     stride = int(step_days) if step_days is not None else int(train_days)
     if stride < 1:
         raise ValueError("'step_days' must be >= 1.")
@@ -261,6 +349,7 @@ def build_m5_sections(
                 train_end_day=train_end,
                 test_start_day=test_start,
                 test_end_day=test_end,
+                warmup_periods=w_per,
             )
         )
         if max_sections is not None and len(sections) >= int(max_sections):
@@ -382,7 +471,8 @@ def populate_model_quantiles(
                 out[col] = np.nan
         return out
 
-    is_hurdle = all(
+    schema = ForecastSchema.from_dataframe(out, target_cols=target_list, quantiles=q_arr)
+    is_hurdle = schema.is_hurdle or all(
         f"{t}_pi" in out.columns and f"{t}_lambda" in out.columns for t in target_list
     )
     alpha_mat = np.column_stack(
@@ -963,11 +1053,12 @@ def evaluate_forecast_pit(
     n_bins = int(n_pit_bins)
 
     q_arr = validate_quantile_levels(quantiles)
+    schema = ForecastSchema.from_dataframe(pred_df, target_cols=target_list, quantiles=q_arr)
     has_hurdle_cols = all(
-        f"{t}_pi" in pred_df.columns and f"{t}_lambda" in pred_df.columns for t in target_list
+        schema.pi_col(t) in pred_df.columns and schema.lambda_col(t) in pred_df.columns for t in target_list
     )
-    has_glm_alpha = any(f"{t}_alpha" in pred_df.columns for t in target_list)
-    has_mu_cols = all(f"{t}_mu" in pred_df.columns for t in target_list)
+    has_glm_alpha = any(schema.alpha_col(t) in pred_df.columns for t in target_list)
+    has_mu_cols = all(schema.mean_col(t) in pred_df.columns for t in target_list)
     has_q_cols = all(
         quantile_col_name(t, float(q)) in pred_df.columns for t in target_list for q in q_arr
     )
@@ -1022,20 +1113,31 @@ def evaluate_forecast_pit(
             um_f[idx_h], usq_f[idx_h], cov_f[idx_h], pitcov_f[idx_h], pit_f[idx_h] = um1, usq1, cv1, pcv1, pt1
             assigned[idx_h] = True
 
-    # 2. Quantile-grid entries (pure quantile models, or quantile branch in RegimeRouterForecaster):
-    explicit_q_flag = (
-        np.repeat(pred_df["_pit_use_quantiles"].fillna(False).to_numpy(dtype=bool), n_horizons)
-        if "_pit_use_quantiles" in pred_df.columns
-        else None
-    )
+    # 2. Quantile-grid entries (resolved from typed ForecastSchema, hybrid route_map, or legacy fallback):
+    schema_q_flag: np.ndarray | None = None
+    if schema.is_quantiles:
+        schema_q_flag = np.ones(n_total, dtype=bool)
+    elif schema.is_parametric:
+        schema_q_flag = np.zeros(n_total, dtype=bool)
+    elif schema.is_hybrid and schema.route_col and schema.route_col in pred_df.columns:
+        route_map = schema.route_map
+        row_routes = pred_df[schema.route_col].astype(str).to_numpy()
+        row_is_q = np.array(
+            [route_map.get(r) == ForecastRepresentation.QUANTILES.value for r in row_routes],
+            dtype=bool,
+        )
+        schema_q_flag = np.repeat(row_is_q, n_horizons)
+    elif "_pit_use_quantiles" in pred_df.columns:
+        schema_q_flag = np.repeat(pred_df["_pit_use_quantiles"].fillna(False).to_numpy(dtype=bool), n_horizons)
+
     is_router_intermittent = (
         np.repeat((pred_df["model_route"].astype(str).to_numpy() == "intermittent"), n_horizons)
         if "model_route" in pred_df.columns
         else np.zeros(n_total, dtype=bool)
     )
     prefer_q = (
-        explicit_q_flag
-        if explicit_q_flag is not None
+        schema_q_flag
+        if schema_q_flag is not None
         else (is_router_intermittent | (~np.isfinite(alpha_flat) & has_hurdle_cols) | np.full(n_total, not has_glm_alpha, dtype=bool))
     )
     if has_q_cols and np.any(~assigned & (prefer_q | (not has_mu_cols))):

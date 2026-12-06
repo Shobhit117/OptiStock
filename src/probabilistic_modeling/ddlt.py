@@ -1838,10 +1838,10 @@ class DDLTCalculator:
 
     What it does
     ------------
-    Combines multi-horizon daily demand forecasts in a DataFrame (represented either as
+    Combines multi-horizon per-period demand forecasts in a DataFrame (represented either as
     predicted quantile columns ``target_t_plus_<h>_q<tau>`` or as GLM ``(mu, alpha)`` columns
     ``target_t_plus_<h>_mu`` / ``target_t_plus_<h>_alpha``) with a replenishment lead-time
-    distribution ``L`` and review period ``R = cycle_time``.
+    distribution ``L`` and review period ``R = cycle_time`` (measured in forecast periods).
 
     Depending on ``return_distribution``:
     - ``return_distribution=True``: attaches a ``demand_distribution`` column containing a
@@ -1853,7 +1853,7 @@ class DDLTCalculator:
 
     Why it is needed
     ----------------
-    Decouples uncertainty propagation (convolving daily forecasts across random lead times,
+    Decouples uncertainty propagation (convolving per-period forecasts across random lead times,
     handling fallback distributions when ``max(L + R) > H``, and tightening support truncation
     for high service levels) from the specific forecasting model family.
 
@@ -1861,6 +1861,7 @@ class DDLTCalculator:
     ----------------
     - :meth:`GLMForecaster.compute_ddlt` (calls :meth:`from_glm_group`)
     - :meth:`CatBoostQuantileForecaster.compute_ddlt` (calls :meth:`from_quantiles_group`)
+    - :meth:`XGBoostQuantileForecaster.compute_ddlt` (calls :meth:`from_quantiles_group`)
     - :meth:`EmpiricalQuantileForecaster.compute_ddlt` (calls :meth:`from_quantiles_group`)
     - :meth:`DiscreteTimeSeries.compute_lead_time_demand_glm` and
       :meth:`DiscreteTimeSeries.compute_lead_time_demand_catboost`
@@ -1888,8 +1889,8 @@ class DDLTCalculator:
 
     def effective_tol(self, n_terms: int, service_levels: np.ndarray | None = None) -> float:
         """
-        Compute the per-day upper-tail support tolerance ``tol`` that keeps DDLT quantiles
-        accurate up to the highest requested service level across ``n_terms = max(L + R)`` days.
+        Compute the per-period upper-tail support tolerance ``tol`` that keeps DDLT quantiles
+        accurate up to the highest requested service level across ``n_terms = max(L + R)`` periods.
 
         Uses the maximum of ``self.max_service_level`` and any finite values in ``service_levels``,
         then delegates to :func:`support_tol_for_service_level`. Never loosens ``self.tol``.
@@ -2042,8 +2043,8 @@ class DDLTCalculator:
            all rows and attaches either ``demand_distribution`` (:class:`DiscreteDistribution`)
            or ``target_inventory`` (`int`).
         """
-        from probabilistic_modeling.models.catboost_quantile import quantile_col_name
         from probabilistic_modeling.distributions.quantile import validate_quantile_levels
+        from probabilistic_modeling.models.contracts import quantile_col_name
 
         t0 = time.perf_counter()
         eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
@@ -2099,7 +2100,7 @@ class DDLTCalculator:
         bad_q = ~np.isfinite(q_matrix)
         if np.any(bad_q):
             row_num = int(np.argmax(bad_q.any(axis=(1, 2))))
-            raise ValueError(f"Invalid CatBoost quantile forecast for row {row_num}: {q_matrix[row_num]}.")
+            raise ValueError(f"Invalid quantile forecast for row {row_num}: {q_matrix[row_num]}.")
 
         default_pmf_flat, default_offsets, default_mins, row_default_idx = self._default_demand_packed(
             gdf, int(lt_with_cycle.max), horizon, tol_eff, needs_default
@@ -2278,3 +2279,61 @@ class DDLTCalculator:
             gdf["target_inventory"] = targets
         logger.info("DDLT from GLM completed for %d rows in %.2fs", len(gdf), time.perf_counter() - t0)
         return gdf
+
+    def from_schema_group(
+        self,
+        gdf: pd.DataFrame,
+        lead_time: DiscreteDistribution,
+        schema: Any = None,
+        return_distribution: bool = False,
+        pred_first_period: bool = True,
+        period_col: str = "day",
+        *,
+        pred_first_day: bool | None = None,
+    ) -> pd.DataFrame:
+        """
+        Compute DDLT distributions or ``target_inventory`` by dispatching automatically on
+        a typed :class:`~probabilistic_modeling.models.contracts.ForecastSchema` (or the schema
+        attached to ``gdf.attrs['forecast_schema']``).
+        """
+        from probabilistic_modeling.models.contracts import ForecastRepresentation, ForecastSchema
+
+        resolved = (
+            schema
+            if isinstance(schema, ForecastSchema)
+            else ForecastSchema.from_dataframe(gdf)
+        )
+        if not resolved.supports_ddlt:
+            raise TypeError(
+                f"Cannot compute DDLT from ForecastSchema with representation={resolved.representation!r} "
+                f"(forecaster_type={resolved.forecaster_type!r}); point forecasts predict conditional means only."
+            )
+        if resolved.representation == ForecastRepresentation.QUANTILES.value:
+            return self.from_quantiles_group(
+                gdf,
+                lead_time,
+                list(resolved.target_cols),
+                resolved.quantiles,
+                return_distribution=return_distribution,
+                pred_first_period=pred_first_period,
+                period_col=period_col,
+                pred_first_day=pred_first_day,
+            )
+        if resolved.is_parametric:
+            return self.from_glm_group(
+                gdf,
+                lead_time,
+                list(resolved.target_cols),
+                glm_mu_cols=resolved.mean_cols(),
+                glm_alpha_cols=resolved.alpha_cols(),
+                return_distribution=return_distribution,
+                pred_first_period=pred_first_period,
+                period_col=period_col,
+                glm_pi_cols=resolved.pi_cols() if resolved.is_hurdle else None,
+                glm_lambda_cols=resolved.lambda_cols() if resolved.is_hurdle else None,
+                pred_first_day=pred_first_day,
+            )
+        raise ValueError(
+            f"DDLTCalculator.from_schema_group requires a homogeneous parametric or quantile schema; "
+            f"for hybrid schemas ({resolved.representation!r}), call the router's compute_ddlt()."
+        )

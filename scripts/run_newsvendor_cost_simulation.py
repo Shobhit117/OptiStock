@@ -293,8 +293,10 @@ def evaluate_simulated_matrices(
     shadow_prices: np.ndarray,
     store_budget_cap: float,
     cycle_time: int,
-    warmup_days: int,
+    warmup_days: int = 14,
     group_codes_dict: dict[str, tuple[list[str], np.ndarray]] | None = None,
+    *,
+    warmup_periods: int | None = None,
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     (
         _opening_inv,
@@ -316,7 +318,7 @@ def evaluate_simulated_matrices(
         allow_backlog=False,
     )
 
-    w = int(warmup_days)
+    w = int(warmup_periods if warmup_periods is not None else warmup_days)
     d_ev = demand_mat[:, w:]
     t_ev = target_mat[:, w:]
     o_ev = order_placed[:, w:]
@@ -668,7 +670,14 @@ def parse_args() -> argparse.Namespace:
         choices=[*DEFAULT_LEAD_TIME_PROFILES.keys(), "all"],
     )
     parser.add_argument("--train-days", type=int, default=365)
-    parser.add_argument("--warmup-days", type=int, default=14)
+    parser.add_argument(
+        "--warmup-periods",
+        "--warmup-days",
+        dest="warmup_days",
+        type=int,
+        default=14,
+        help="Simulation warm-up (transient) periods before scored --test-days (default: 14).",
+    )
     parser.add_argument("--test-days", type=int, default=28)
     parser.add_argument("--step-days", type=int, default=365)
     parser.add_argument("--max-sections", type=int, default=2)

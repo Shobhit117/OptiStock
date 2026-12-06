@@ -34,22 +34,23 @@ Sources: [`time_series.py`](../../src/probabilistic_modeling/time_series.py), [`
 
 ---
 
-## 2. Target-inventory policies (`resolve_target_inventory`)
+## 2. Target-inventory policies (`ReplenishmentPolicy` & `resolve_target_inventory`)
 
-Source: [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py)
+Sources: [`inventory/policies.py`](../../src/probabilistic_modeling/inventory/policies.py), [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py)
 
-`resolve_target_inventory(df, policy="auto", ...)` computes integer order-up-to levels `target_inventory` on each `(item, period)` row:
+Target order-up-to levels `target_inventory` can be configured cleanly with composable `ReplenishmentPolicy` strategy objects (recommended) or legacy string names:
 
-| Policy | Requirements on `df` / args | How `target_inventory` is computed |
+| Strategy class | Legacy string | How `target_inventory` is computed |
 |---|---|---|
-| `"quantile"` | `demand_distribution` (DDLT) + `service_level` | $\tau$-quantile of the exact DDLT PMF (`quantile_rounding="ceil"`, `"round"`, or per-regime dict such as `REGIME_ADAPTIVE_ROUNDING`). Also accepts per-regime `service_level` dicts. |
-| `"kings"` | `history` + `lead_time` + `cycle_time` + `service_level` | Classical King's formula (`compute_kings_target_inventory`): trailing (`kings_window=56`) or seasonal (`kings_method="seasonal"`) mean $\hat{\mu}$ and std $\hat{\sigma}$ combined via normal approximation $\mu_D + z_\alpha \sigma_D$, rounded with `kings_rounding` (`"round"`, `"ceil"`, or regime dict). |
-| `"forecast_kings"` | Forecast mean columns (`target_t_plus_<h>_mu`) + `history` + `lead_time` | Hybrid policy (`compute_forecast_kings_target_inventory`): sums ML multi-horizon means over $E[L] + R$ periods for **cycle stock**, plus King's normal **safety stock** $z_\alpha \sigma_D$. |
-| `"newsvendor"` | `demand_distribution` + `sell_price`, `purchase_cost`, `shortage_penalty` (optional `salvage_value`) + `budget` | Solves the daily per-group budget-constrained multi-product newsvendor via Lagrangian bisection (`solve_multi_product_newsvendor`). |
-| `"precomputed"` | Existing `target_inventory` column | Uses precomputed targets directly (for custom external policies). |
-| `"auto"` | — | Uses `target_inventory` if present; else `"newsvendor"` if `budget` and economic columns exist; else `"quantile"`. |
+| `QuantilePolicy(service_level=0.95, rounding="auto")` | `"quantile"` | $\tau$-quantile of `demand_distribution` (`DiscreteDistribution` or `ContinuousQuantileDistribution`). Supports per-regime `service_level` and `rounding` dicts (`REGIME_ADAPTIVE_ROUNDING`). |
+| `KingsPolicy(service_level=0.95, window=56, method="trailing", rounding="auto")` | `"kings"` | Classical King's formula (`compute_kings_target_inventory`) combining trailing, seasonal, or model moments via $\mu_D + z_\alpha \sigma_D$. |
+| `ForecastKingsPolicy(service_level=0.95, window=56, method="trailing", rounding="auto")` | `"forecast_kings"` | Sums forward-looking multi-horizon point forecasts (`target_t_plus_<h>_mu`) over $E[L] + R$ periods for **cycle stock**, paired with King's normal **safety stock** $z_\alpha \sigma_D$. |
+| `NewsvendorPolicy(budget=..., solver="exact", rounding="auto")` | `"newsvendor"` / `"newsvendor_kings"` / `"newsvendor_forecast_kings"` | Solves the per-group budget-constrained multi-product newsvendor via Lagrangian bisection (`solver="exact"`, `"kings"`, or `"forecast_kings"`). |
+| `PrecomputedPolicy()` | `"precomputed"` | Uses an existing `target_inventory` column directly. |
+| `AutoPolicy(service_level=0.95, budget=None)` | `"auto"` | Uses `target_inventory` if present; else `NewsvendorPolicy` if `budget` and economic columns exist; else `QuantilePolicy`. |
 
-**`REGIME_ADAPTIVE_ROUNDING`**: a preset dict mapping SBC regimes to rounding modes — uses `"round"` on sparse/intermittent/lumpy SKUs (avoiding discrete `+1` ceiling dead-stock bloat) and `"ceil"` on smooth/erratic SKUs.
+- **`rounding="auto"`**: defaults to discrete integer rounding (`"ceil"` for exact quantile/newsvendor, `"round"` for King's) when `quantity_dtype="int"`, and continuous `"none"` (`float64`) when `quantity_dtype="float"`.
+- **`REGIME_ADAPTIVE_ROUNDING`**: preset dict mapping SBC regimes to `"round"` on intermittent/lumpy SKUs and `"ceil"` on smooth/erratic SKUs.
 
 ---
 
@@ -80,12 +81,17 @@ Source: [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/s
 |---|---|---|
 | `lead_time` / `lead_time_keys` | `1` / `None` | Stochastic lead-time distribution(s) or deterministic integer |
 | `cycle_time` | `1` | Review interval $R$ in periods |
-| `policy` | `"auto"` | `"quantile"`, `"kings"`, `"forecast_kings"`, `"newsvendor"`, `"precomputed"`, `"auto"` |
+| `policy` | `"auto"` | `ReplenishmentPolicy` instance (e.g. `QuantilePolicy(0.95)`, `NewsvendorPolicy(budget=500)`) or legacy string name |
+| `quantity_dtype` | `"int"` | `"int"` (discrete `int64` units), `"float"` (continuous `float64` quantities such as kg/liters), or `"auto"` (inferred from demand values) |
+| `min_order_qty` | `None` | Optional scalar or column name for Minimum Order Quantity (MOQ) |
+| `order_multiple` | `None` | Optional scalar or column name for case-pack / lot-size rounding multiple |
+| `reorder_point` | `None` | Optional scalar or column name for `(R, s, S)` reorder threshold $s_i$ |
 | `service_level` | `0.95` | Target quantile $\tau$ (scalar or per-regime dict) |
 | `budget` | `None` | Purchasing budget (scalar or dict per group) for `"newsvendor"` |
 | `initial_inventory` | `"target_period_0"` | Initial stock: `"target_period_0"` (or alias `"target_day_0"`), `"zero"`, scalar, or per-item array |
-| `warmup_periods` | `0` | Burn-in periods excluded from KPIs (`warmup_days` accepted as alias) |
-| `lead_time_mode` | `"sample"` | `"sample"` (stochastic draws) or `"expected"` (fixed rounded mean) |
+| `warmup_periods` | `0` | Burn-in periods excluded from KPIs: integer `>= 0` or `"auto"` (`max(L) + cycle_time`; `warmup_days` accepted as alias) |
+| `lead_time_mode` | `"sample"` | `"sample"` (stochastic draws), `"mean"` (rounded mean), or `"median"` (rounded median) |
+| `holding_cost_per_unit` | `0.0` | Scalar holding cost per unit-period or name of a column in `df` (when `unit_holding_cost` is absent) |
 | `allow_backlog` | `False` | `False` = lost sales; `True` = backorders |
 | `n_mc_simulations` | `0` | Number of Monte Carlo lead-time replications for KPI confidence bands |
 | `lead_times` | `None` | Optional pre-sampled lead-time matrix (enables Common Random Numbers across competing policies) |

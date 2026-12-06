@@ -33,7 +33,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import pandas as pd
@@ -42,17 +42,23 @@ from probabilistic_modeling._panel import DenseHistory
 from probabilistic_modeling.ddlt import DEFAULT_SUPPORT_TOL, DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
 from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES, validate_quantile_levels
-from probabilistic_modeling.models.catboost_quantile import quantile_col_name
-from probabilistic_modeling.time_granularity import parse_time_granularity
-from probabilistic_modeling.models.forecasters import (
+from probabilistic_modeling.models.base import (
     ProbabilisticForecaster,
     _apply_ddlt_across_groups,
-    compute_forecasting_metrics,
+    register_forecaster,
 )
+from probabilistic_modeling.models.contracts import (
+    ForecastRepresentation,
+    ForecastSchema,
+    quantile_col_name,
+)
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
+from probabilistic_modeling.time_granularity import parse_time_granularity
 
 logger = logging.getLogger(__name__)
 
 
+@register_forecaster("empirical")
 class EmpiricalQuantileForecaster(ProbabilisticForecaster):
     """
     Covariate-free baseline forecaster using per-series empirical quantiles of recent demand.
@@ -244,14 +250,25 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
                 new_cols[quantile_col_name(target, lv)] = q_mat[:, k]
             new_cols[f"{target}_mu"] = mu
 
+        schema = self.forecast_schema(target_cols=self.target_cols_)
         out = pd.concat([test_data.reset_index(drop=True), pd.DataFrame(new_cols)], axis=1)
         if all(t in out.columns for t in self.target_cols_):
-            compute_forecasting_metrics(out, list(self.target_cols_), [f"{t}_mu" for t in self.target_cols_])
+            compute_forecasting_metrics(out, list(self.target_cols_), schema.mean_cols(self.target_cols_))
+        schema.attach(out)
         logger.info(
             "Empirical %s baseline predicted %d rows x %d horizons in %.2fs",
             self.method, len(out), len(self.target_cols_), time.perf_counter() - t0,
         )
         return out
+
+    def forecast_schema(self, target_cols: Sequence[str] | None = None) -> ForecastSchema:
+        targets = tuple(target_cols) if target_cols is not None else tuple(self.target_cols_)
+        return ForecastSchema(
+            target_cols=targets,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=self.quantiles,
+            forecaster_type=self.forecaster_type,
+        )
 
     def compute_ddlt(
         self,
@@ -276,7 +293,11 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
         eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
-        predictions = self.predict(ts, df=df, period=period)
+        schema = self.forecast_schema(target_cols=self.target_cols_)
+        if df is not None and period is None and schema.has_predictions(df):
+            predictions = df.copy()
+        else:
+            predictions = self.predict(ts, df=df, period=period)
         target_cols = list(self.target_cols_)
         return _apply_ddlt_across_groups(
             predictions=predictions,

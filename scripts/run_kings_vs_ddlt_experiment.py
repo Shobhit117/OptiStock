@@ -333,11 +333,13 @@ def parse_args() -> argparse.Namespace:
         help="Scored simulation evaluation window length in days per section (default: 28).",
     )
     parser.add_argument(
+        "--warmup-periods",
         "--warmup-days",
+        dest="warmup_days",
         type=int,
         default=14,
         help=(
-            "Out-of-sample burn-in days simulated immediately before the scored --test-days "
+            "Out-of-sample burn-in periods simulated immediately before the scored --test-days "
             "window to populate on-hand and in-transit inventory without counting toward KPIs "
             "(default: 14; set 0 to disable)."
         ),

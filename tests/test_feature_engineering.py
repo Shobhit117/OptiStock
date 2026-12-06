@@ -155,7 +155,7 @@ def _panel(seed: int = 0):
     diwali = set(HinduCalendar(festival_names=["diwali"]).festival_events(dates.min(), dates.max())["date"])
     rows = []
     for item, cat, base in [("a", "x", 3.0), ("b", "x", 1.0), ("c", "y", 0.4)]:
-        lam = np.where(dates.isin(list(diwali)), base * 6, base) * (1 + 0.3 * (dates.dayofweek >= 5))
+        lam = np.where(dates.isin(list(diwali)), base * 6, base) * (1 + 0.3 * (dates.day_of_week >= 5))
         rows.append(pd.DataFrame({"item_id": item, "cat_id": cat, "date": dates, "demand": rng.poisson(lam)}))
     sales = pd.concat(rows, ignore_index=True)
     sales["day"] = (sales["date"] - dates[0]).dt.days + 1

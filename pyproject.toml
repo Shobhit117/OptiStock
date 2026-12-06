@@ -9,22 +9,23 @@ description = "Probabilistic demand forecasting, discrete distribution algebra, 
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "numpy",
-    "pandas",
-    "scipy",
-    "statsmodels",
-    "matplotlib",
-    "numba",
-    "catboost",
-    "xgboost",
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "scipy>=1.10",
+    "numba>=0.58",
 ]
 
 [project.optional-dependencies]
+catboost = ["catboost"]
+xgboost = ["xgboost"]
+glm = ["statsmodels"]
+plot = ["matplotlib"]
 # Extra dependencies for the M5 example scripts (download + Polars preprocessing + Parquet I/O)
 m5 = ["polars", "pyarrow", "requests"]
 # Optional: makes NumPy FFT available inside Numba kernels (otherwise a pure-Numba radix-2 FFT is used)
 fft = ["rocket-fft"]
-dev = ["pytest", "polars", "pyarrow", "requests"]
+all = ["catboost", "xgboost", "statsmodels", "matplotlib", "polars", "pyarrow", "requests", "rocket-fft"]
+dev = ["pytest", "catboost", "statsmodels", "matplotlib", "polars", "pyarrow", "requests"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

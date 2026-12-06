@@ -202,7 +202,11 @@ sim_mc = simulate_inventory(
     n_mc_simulations=100,
     random_seed=42,
 )
-print(sim_mc.mc_summary_df[["fill_rate", "cycle_service_level", "avg_on_hand"]].describe().loc[["mean", "std", "min", "max"]])
+print(
+    sim_mc.mc_summary_df[
+        sim_mc.mc_summary_df["metric"].isin(["fill_rate", "cycle_service_level", "avg_on_hand"])
+    ].to_string(index=False)
+)
 ```
 
 ---

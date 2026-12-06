@@ -1,0 +1,441 @@
+"""
+Composable replenishment target-inventory policy strategies (`inventory/policies.py`).
+
+What this module does
+---------------------
+Eliminates the 20+ parameter sprawl across :func:`resolve_target_inventory`,
+:class:`InventorySimulator`, and :func:`simulate_inventory` by encapsulating each replenishment
+rule into a self-contained, immutable :class:`ReplenishmentPolicy` strategy object:
+
+- :class:`PrecomputedPolicy` (`"precomputed"`): Uses an existing `target_inventory` column.
+- :class:`QuantilePolicy` (`"quantile"`): Evaluates DDLT quantiles `F^{-1}(alpha)` across
+  discrete (`DiscreteDistribution`) or continuous (`ContinuousQuantileDistribution`) distributions.
+- :class:`KingsPolicy` (`"kings"`): Classical Gaussian King's formula safety stock with trailing,
+  seasonal, or model moments.
+- :class:`ForecastKingsPolicy` (`"forecast_kings"`): Forward-looking multi-horizon ML/GLM forecast
+  cycle stock paired with King's safety stock.
+- :class:`NewsvendorPolicy` (`"newsvendor"`, `"newsvendor_kings"`, `"newsvendor_forecast_kings"`):
+  Budget-constrained multi-product newsvendor optimization via Lagrangian bisection (`solver="exact"`,
+  `"kings"`, or `"forecast_kings"`).
+- :class:`AutoPolicy` (`"auto"`): Automatically selects `PrecomputedPolicy`, `NewsvendorPolicy`,
+  or `QuantilePolicy` based on the columns present in `df`.
+
+All legacy string policy names (`policy="quantile"`, `policy="forecast_kings"`, etc.) continue to
+work seamlessly via :func:`coerce_policy`.
+"""
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Any
+
+import pandas as pd
+
+from probabilistic_modeling.distributions.discrete import DiscreteDistribution
+
+
+@dataclass(frozen=True)
+class PolicyContext:
+    """Shared structural environment passed by the simulator or `resolve_target_inventory` to a policy."""
+
+    lead_time: DiscreteDistribution | dict[Any, DiscreteDistribution] | int | float = 1
+    lead_time_keys: list[str] | None = None
+    cycle_time: int = 1
+    target_col: str = "target_inventory"
+    dist_col: str = "demand_distribution"
+    group_cols: list[str] | None = None
+    history: pd.DataFrame | None = None
+    ts_id_cols: list[str] | None = None
+    period_col: str = "day"
+    var_col: str = "demand"
+    freq: str = "D"
+    quantity_dtype: str = "int"  # "int" or "float"
+
+
+def _effective_rounding(
+    rounding: str | dict[Any, str],
+    quantity_dtype: str,
+    default_int_mode: str,
+) -> str | dict[Any, str]:
+    """Resolve `'auto'` rounding to `'none'` in float mode and `default_int_mode` in int mode."""
+    if isinstance(rounding, str):
+        r_norm = rounding.strip().lower()
+        if r_norm == "auto":
+            return "none" if quantity_dtype == "float" else default_int_mode
+        if r_norm in ("exact", "continuous"):
+            return "none"
+        return r_norm
+    return rounding
+
+
+class ReplenishmentPolicy(ABC):
+    """Abstract base strategy computing per-period order-up-to target inventory on a DataFrame."""
+
+    policy_name: str = "custom"
+
+    @abstractmethod
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        """Return a DataFrame with `context.target_col` populated."""
+        ...
+
+
+@dataclass(frozen=True)
+class PrecomputedPolicy(ReplenishmentPolicy):
+    """Use an already-computed `target_inventory` column on `df`."""
+
+    policy_name: str = "precomputed"
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        out = df.copy()
+        if context.target_col not in out.columns:
+            raise ValueError(f"Column '{context.target_col}' is required when policy='precomputed'.")
+        return out
+
+
+@dataclass(frozen=True)
+class QuantilePolicy(ReplenishmentPolicy):
+    """
+    Service-level quantile policy ``S_{i,t} = F_{i,t}^{-1}(alpha_i)``.
+
+    Parameters
+    ----------
+    service_level : float | dict[Any, float] | None, default 0.95
+        Target cycle service level in `[0, 1]` (scalar, per-regime dict, or `None` to read
+        `df['service_level']`).
+    rounding : str | dict[Any, str], default "auto"
+        `"ceil"`, `"round"`, `"regime_adaptive"`, `"none"` (continuous `float64`), per-regime dict,
+        or `"auto"` (`"ceil"` for integer mode, `"none"` for float mode).
+    """
+
+    service_level: float | dict[Any, float] | None = 0.95
+    rounding: str | dict[Any, str] = "auto"
+    policy_name: str = "quantile"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.rounding, str):
+            r = self.rounding.strip().lower()
+            if r not in ("auto", "ceil", "round", "regime_adaptive", "none", "exact", "continuous"):
+                raise ValueError(
+                    f"Unsupported QuantilePolicy rounding {self.rounding!r}. "
+                    "Choose from 'auto', 'ceil', 'round', 'regime_adaptive', 'none', or a dict."
+                )
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        from probabilistic_modeling.inventory.simulation import _resolve_quantile_targets
+
+        eff_round = _effective_rounding(self.rounding, context.quantity_dtype, default_int_mode="ceil")
+        return _resolve_quantile_targets(
+            df,
+            service_level=self.service_level,
+            quantile_rounding=eff_round,
+            target_col=context.target_col,
+            dist_col=context.dist_col,
+        )
+
+
+@dataclass(frozen=True)
+class KingsPolicy(ReplenishmentPolicy):
+    """
+    Classical Gaussian King's safety-stock policy ``S = (E[L]+R)*mu_D + z_alpha * sigma_King``.
+
+    Parameters
+    ----------
+    service_level : float | dict[Any, float], default 0.95
+        Target service level strictly in `(0, 1)` (scalar or per-regime dict).
+    window : int, default 56
+        Trailing lookback window in periods (`n_seasons = window // seasonal_period` for `"seasonal"`).
+    method : {"trailing", "seasonal", "model"}, default "trailing"
+        Moment estimation method.
+    rounding : str | dict[Any, str], default "auto"
+        `"round"`, `"ceil"`, `"regime_adaptive"`, `"none"` (continuous `float64`), per-regime dict,
+        or `"auto"` (`"round"` for integer mode, `"none"` for float mode).
+    seasonal_period : int | None, default None
+        Explicit seasonal cycle override when `method="seasonal"`.
+    """
+
+    service_level: float | dict[Any, float] = 0.95
+    window: int = 56
+    method: str = "trailing"
+    rounding: str | dict[Any, str] = "auto"
+    seasonal_period: int | None = None
+    policy_name: str = "kings"
+
+    def __post_init__(self) -> None:
+        m = self.method.strip().lower()
+        if m not in ("trailing", "seasonal", "model"):
+            raise ValueError(
+                f"Unsupported KingsPolicy method {self.method!r}. Choose from 'trailing', 'seasonal', 'model'."
+            )
+        if int(self.window) < 1:
+            raise ValueError("'window' must be >= 1.")
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        from probabilistic_modeling.inventory.simulation import compute_kings_target_inventory
+
+        eff_round = _effective_rounding(self.rounding, context.quantity_dtype, default_int_mode="round")
+        return compute_kings_target_inventory(
+            df,
+            lead_time=context.lead_time,
+            lead_time_keys=context.lead_time_keys,
+            cycle_time=context.cycle_time,
+            service_level=0.95 if self.service_level is None else self.service_level,
+            history=context.history,
+            ts_id_cols=context.ts_id_cols,
+            period_col=context.period_col,
+            var_col=context.var_col,
+            window=self.window,
+            method=self.method,
+            rounding=eff_round,
+            target_col=context.target_col,
+            dist_col=context.dist_col,
+            seasonal_period=self.seasonal_period,
+            freq=context.freq,
+        )
+
+
+@dataclass(frozen=True)
+class ForecastKingsPolicy(ReplenishmentPolicy):
+    """
+    Hybrid policy pairing forward-looking multi-horizon point forecasts over ``E[L] + R`` periods
+    for cycle stock with King's historical safety stock ``z_alpha * sigma_King``.
+    """
+
+    service_level: float | dict[Any, float] = 0.95
+    window: int = 56
+    method: str = "trailing"
+    rounding: str | dict[Any, str] = "auto"
+    forecast_cols: tuple[str, ...] | list[str] | None = None
+    forecast_prefix: str = "target_t_plus_"
+    forecast_suffix: str = "_mu"
+    seasonal_period: int | None = None
+    policy_name: str = "forecast_kings"
+
+    def __post_init__(self) -> None:
+        m = self.method.strip().lower()
+        if m not in ("trailing", "seasonal", "model"):
+            raise ValueError(
+                f"Unsupported ForecastKingsPolicy method {self.method!r}. Choose from 'trailing' or 'seasonal'."
+            )
+        if int(self.window) < 1:
+            raise ValueError("'window' must be >= 1.")
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        from probabilistic_modeling.inventory.simulation import compute_forecast_kings_target_inventory
+
+        eff_method = "trailing" if self.method.strip().lower() == "model" else self.method
+        eff_round = _effective_rounding(self.rounding, context.quantity_dtype, default_int_mode="round")
+        return compute_forecast_kings_target_inventory(
+            df,
+            lead_time=context.lead_time,
+            lead_time_keys=context.lead_time_keys,
+            cycle_time=context.cycle_time,
+            service_level=0.95 if self.service_level is None else self.service_level,
+            history=context.history,
+            ts_id_cols=context.ts_id_cols,
+            period_col=context.period_col,
+            var_col=context.var_col,
+            window=self.window,
+            kings_method=eff_method,
+            rounding=eff_round,
+            forecast_cols=list(self.forecast_cols) if self.forecast_cols is not None else None,
+            forecast_prefix=self.forecast_prefix,
+            forecast_suffix=self.forecast_suffix,
+            target_col=context.target_col,
+            seasonal_period=self.seasonal_period,
+            freq=context.freq,
+        )
+
+
+@dataclass(frozen=True)
+class NewsvendorPolicy(ReplenishmentPolicy):
+    """
+    Budget-constrained multi-product newsvendor policy via Lagrangian shadow-price bisection.
+
+    Parameters
+    ----------
+    budget : float | dict[Any, float], default float("inf")
+        Available procurement budget per group (`float("inf")` solves unconstrained critical fractiles).
+    solver : {"exact", "kings", "forecast_kings"}, default "exact"
+        - `"exact"`: Solves over `df[dist_col]` (`DiscreteDistribution` or `ContinuousQuantileDistribution`).
+        - `"kings"`: Solves over trailing/seasonal Gaussian King's DDLT quantiles.
+        - `"forecast_kings"`: Solves over multi-horizon forecast cycle stock + King's Gaussian sigma.
+    rounding : str, default "auto"
+        `"ceil"`, `"round"`, `"none"` (continuous `float64`), or `"auto"` (`"ceil"` for `"exact"`
+        in int mode, `"round"` for King's in int mode, `"none"` in float mode).
+    """
+
+    budget: float | dict[Any, float] = float("inf")
+    solver: str = "exact"
+    rounding: str = "auto"
+    window: int = 56
+    method: str = "trailing"
+    forecast_cols: tuple[str, ...] | list[str] | None = None
+    forecast_prefix: str = "target_t_plus_"
+    forecast_suffix: str = "_mu"
+    seasonal_period: int | None = None
+    policy_name: str = "newsvendor"
+
+    def __post_init__(self) -> None:
+        if self.budget is None:
+            raise ValueError("'budget' must be provided for NewsvendorPolicy (use float('inf') if unconstrained).")
+        s_norm = self.solver.strip().lower()
+        if s_norm not in ("exact", "kings", "forecast_kings"):
+            raise ValueError(
+                f"Unsupported NewsvendorPolicy solver {self.solver!r}. Choose from 'exact', 'kings', 'forecast_kings'."
+            )
+        if not isinstance(self.rounding, str) or self.rounding.strip().lower() not in (
+            "auto",
+            "ceil",
+            "round",
+            "none",
+            "exact",
+            "continuous",
+        ):
+            raise ValueError(
+                f"Unsupported NewsvendorPolicy rounding {self.rounding!r}. Choose from 'auto', 'ceil', 'round', 'none'."
+            )
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        from probabilistic_modeling.inventory.simulation import (
+            _normalize_economic_aliases,
+            _resolve_newsvendor_exact,
+            _resolve_newsvendor_kings,
+        )
+
+        out = _normalize_economic_aliases(df)
+        s_norm = self.solver.strip().lower()
+        default_int = "ceil" if s_norm == "exact" else "round"
+        eff_round = str(_effective_rounding(self.rounding, context.quantity_dtype, default_int_mode=default_int))
+        if s_norm == "exact":
+            return _resolve_newsvendor_exact(
+                out,
+                budget=self.budget,
+                quantile_rounding=eff_round,
+                target_col=context.target_col,
+                dist_col=context.dist_col,
+                group_cols=context.group_cols,
+            )
+        return _resolve_newsvendor_kings(
+            out,
+            use_forecast=(s_norm == "forecast_kings"),
+            budget=self.budget,
+            kings_rounding=eff_round,
+            kings_window=self.window,
+            kings_method=self.method,
+            forecast_cols=list(self.forecast_cols) if self.forecast_cols is not None else None,
+            forecast_prefix=self.forecast_prefix,
+            forecast_suffix=self.forecast_suffix,
+            seasonal_period=self.seasonal_period,
+            context=context,
+        )
+
+
+@dataclass(frozen=True)
+class AutoPolicy(ReplenishmentPolicy):
+    """
+    Automatic policy selector: uses existing `target_inventory` if present, else `NewsvendorPolicy`
+    when `budget` and economic columns exist, else `QuantilePolicy`.
+    """
+
+    service_level: float | dict[Any, float] | None = 0.95
+    budget: float | dict[Any, float] | None = None
+    rounding: str | dict[Any, str] = "auto"
+    policy_name: str = "auto"
+
+    def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
+        from probabilistic_modeling.inventory.simulation import _normalize_economic_aliases
+
+        out = _normalize_economic_aliases(df)
+        if context.target_col in out.columns and out[context.target_col].notna().all():
+            return out
+        has_econ = all(c in out.columns for c in ("sell_price", "purchase_cost", "shortage_penalty"))
+        if self.budget is not None and has_econ and context.dist_col in out.columns:
+            nv_round = self.rounding if isinstance(self.rounding, str) else "auto"
+            return NewsvendorPolicy(budget=self.budget, solver="exact", rounding=nv_round).resolve(out, context)
+        if context.dist_col in out.columns:
+            return QuantilePolicy(service_level=self.service_level, rounding=self.rounding).resolve(out, context)
+        raise ValueError(
+            f"Cannot auto-resolve '{context.target_col}': provide either '{context.target_col}' or '{context.dist_col}'."
+        )
+
+
+def coerce_policy(
+    policy: str | ReplenishmentPolicy,
+    *,
+    service_level: float | dict[Any, float] | None = 0.95,
+    budget: float | dict[Any, float] | None = None,
+    quantile_rounding: str | dict[Any, str] = "auto",
+    kings_window: int = 56,
+    kings_method: str = "trailing",
+    kings_rounding: str | dict[Any, str] = "auto",
+    forecast_cols: list[str] | tuple[str, ...] | None = None,
+    forecast_prefix: str = "target_t_plus_",
+    forecast_suffix: str = "_mu",
+    seasonal_period: int | None = None,
+) -> ReplenishmentPolicy:
+    """Normalize either a :class:`ReplenishmentPolicy` instance or a legacy string name into a policy object."""
+    if isinstance(policy, ReplenishmentPolicy):
+        return policy
+    if not isinstance(policy, str):
+        raise TypeError(f"'policy' must be a str or ReplenishmentPolicy, got {type(policy).__name__}.")
+
+    p_norm = policy.strip().lower()
+    fc_tuple = tuple(forecast_cols) if forecast_cols is not None else None
+    if p_norm == "auto":
+        return AutoPolicy(service_level=service_level, budget=budget, rounding=quantile_rounding)
+    if p_norm == "precomputed":
+        return PrecomputedPolicy()
+    if p_norm == "quantile":
+        return QuantilePolicy(service_level=service_level, rounding=quantile_rounding)
+    if p_norm == "kings":
+        return KingsPolicy(
+            service_level=0.95 if service_level is None else service_level,
+            window=kings_window,
+            method=kings_method,
+            rounding=kings_rounding,
+            seasonal_period=seasonal_period,
+        )
+    if p_norm == "forecast_kings":
+        return ForecastKingsPolicy(
+            service_level=0.95 if service_level is None else service_level,
+            window=kings_window,
+            method=kings_method,
+            rounding=kings_rounding,
+            forecast_cols=fc_tuple,
+            forecast_prefix=forecast_prefix,
+            forecast_suffix=forecast_suffix,
+            seasonal_period=seasonal_period,
+        )
+    if p_norm == "newsvendor":
+        if budget is None:
+            raise ValueError("'budget' must be provided when policy='newsvendor'.")
+        nv_r = quantile_rounding if isinstance(quantile_rounding, str) else "ceil"
+        return NewsvendorPolicy(budget=budget, solver="exact", rounding=nv_r)
+    if p_norm in ("newsvendor_kings", "newsvendor_forecast_kings"):
+        if budget is None:
+            raise ValueError(f"'budget' must be provided when policy='{p_norm}'.")
+        if not isinstance(kings_rounding, str) or kings_rounding.strip().lower() not in (
+            "auto",
+            "ceil",
+            "round",
+            "none",
+            "exact",
+            "continuous",
+        ):
+            raise ValueError(f"kings_rounding must be 'ceil', 'round', or 'none' when policy='{p_norm}'.")
+        return NewsvendorPolicy(
+            budget=budget,
+            solver="forecast_kings" if p_norm == "newsvendor_forecast_kings" else "kings",
+            rounding=kings_rounding,
+            window=kings_window,
+            method=kings_method,
+            forecast_cols=fc_tuple,
+            forecast_prefix=forecast_prefix,
+            forecast_suffix=forecast_suffix,
+            seasonal_period=seasonal_period,
+        )
+    raise ValueError(
+        f"Unsupported policy '{policy}'. Choose from 'auto', 'quantile', 'kings', "
+        f"'forecast_kings', 'newsvendor', 'newsvendor_kings', 'newsvendor_forecast_kings', "
+        f"'precomputed', or pass a ReplenishmentPolicy object."
+    )

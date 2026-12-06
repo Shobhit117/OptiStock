@@ -27,11 +27,14 @@ from probabilistic_modeling import (
     HierarchyBlock,
     HinduCalendar,
     IntradayFeatureBlock,
+    PanelSection,
     TimeGranularity,
     TimeSeriesFeatureSpec,
+    build_panel_sections,
     classify_demand_regimes,
     compute_lead_time_demand,
     evaluate_ddlt_calibration,
+    generate_economic_scenario,
     load_forecaster,
     parse_time_granularity,
     simulate_inventory,
@@ -446,7 +449,7 @@ def test_stacked_wday_shifts_only_across_midnight_for_hourly():
     ticks = pd.date_range("2024-01-01 22:00", periods=30, freq="h")  # 2024-01-01 is Monday (dayofweek=0)
     df = pd.DataFrame({"item_id": "a", "ts": ticks, "demand": 2})
     cal = pd.DataFrame({"ts": pd.date_range("2024-01-01 00:00", periods=72, freq="h")})
-    cal["wday"] = cal["ts"].dt.dayofweek  # 0..6
+    cal["wday"] = cal["ts"].dt.day_of_week  # 0..6
 
     ts = DiscreteTimeSeries(
         df,
@@ -478,7 +481,7 @@ def test_end_to_end_hourly_glm_seasonal_empirical_ddlt_and_simulation():
     ticks = pd.date_range("2024-06-01 00:00", periods=24 * n_days, freq="h")
     rng = np.random.default_rng(99)
     # Strong weekly-hourly spike at Monday 10:00 (period mod 168 == 58 since 2024-06-01 is Saturday):
-    is_peak = (ticks.dayofweek == 0) & (ticks.hour == 10)
+    is_peak = (ticks.day_of_week == 0) & (ticks.hour == 10)
     rows = []
     for sku, scale in [("sku_1", 1.0), ("sku_2", 2.0)]:
         lam = scale * np.where(is_peak, 12.0, np.where((ticks.hour >= 8) & (ticks.hour < 20), 2.0, 0.2))
@@ -756,3 +759,158 @@ def test_period_generic_parameters_and_legacy_aliases_across_library(tmp_path):
     assert len(secs) >= 2 and isinstance(secs[0], PanelSection)
     assert secs[0].train_periods == 120 and secs[0].test_periods == 24
     assert secs[0].train_end_period + 1 == secs[0].test_start_period
+
+
+# ---------------------------------------------------------------------------
+# 10. Configurable warm-up ("auto" & integer), native SBC counts, & freq economics
+# ---------------------------------------------------------------------------
+
+
+def test_warmup_auto_and_holding_cost_column_and_panel_section_warmup():
+    lt = DiscreteDistribution(np.array([0.2, 0.5, 0.3]), min_value=2)  # max(L) = 4
+    rows = []
+    for item_id, h_cost in (("A", 0.15), ("B", 0.40)):
+        for p in range(1, 21):
+            rows.append(
+                {
+                    "store_id": "S1",
+                    "item_id": item_id,
+                    "period": p,
+                    "target_t_plus_0": 3,
+                    "target_inventory": 15,
+                    "custom_hold": h_cost,
+                }
+            )
+    panel = pd.DataFrame(rows)
+
+    # 1. warmup_periods="auto" resolves to max(L) + cycle_time = 4 + 2 = 6 periods:
+    res_auto = simulate_inventory(
+        panel,
+        lead_time=lt,
+        cycle_time=2,
+        policy="precomputed",
+        warmup_periods="auto",
+        holding_cost_per_unit="custom_hold",
+        period_col="period",
+        freq="W",
+        random_seed=7,
+    )
+    assert res_auto.warmup_periods == 6 and res_auto.warmup_days == 6
+    assert int(res_auto.summary_df["n_periods"].iloc[0]) == 20 - 6
+    assert float(res_auto.summary_df["total_holding_cost"].iloc[0]) > 0.0
+
+    # Verify per-item holding_cost_per_unit column name matches explicit unit_holding_cost:
+    panel_explicit = panel.assign(unit_holding_cost=panel["custom_hold"])
+    res_exp = simulate_inventory(
+        panel_explicit,
+        lead_time=lt,
+        cycle_time=2,
+        policy="precomputed",
+        warmup_periods=6,
+        period_col="period",
+        freq="W",
+        random_seed=7,
+    )
+    assert float(res_auto.summary_df["total_holding_cost"].iloc[0]) == pytest.approx(
+        float(res_exp.summary_df["total_holding_cost"].iloc[0])
+    )
+
+    with pytest.raises(ValueError, match="warmup_periods='auto'"):
+        simulate_inventory(
+            panel[panel["period"] <= 5],
+            lead_time=lt,
+            cycle_time=2,
+            policy="precomputed",
+            warmup_periods="auto",
+            period_col="period",
+        )
+
+    # 2. PanelSection accepts period-neutral keyword construction and warmup_periods:
+    sec = PanelSection(
+        section_id=1,
+        name="sec_01",
+        train_start_period=1,
+        train_end_period=52,
+        test_start_period=53,
+        test_end_period=68,
+        warmup_periods=4,
+    )
+    assert sec.warmup_periods == 4 and sec.warmup_days == 4
+    assert sec.eval_start_period == 57 and sec.eval_start_day == 57
+    assert sec.test_periods == 16 and sec.eval_periods == 12 and sec.eval_days == 12
+
+    secs_w = build_panel_sections(min_period=1, max_period=120, train_periods=52, test_periods=16, warmup_periods=4)
+    assert secs_w[0].warmup_periods == 4 and secs_w[0].eval_periods == 12
+
+
+def test_sbc_native_periods_and_superdaily_launch_and_economics_freq_scaling():
+    # 1. Sub-daily ("h") panel reports native hourly periods_available alongside daily days_available:
+    ticks_h = pd.date_range("2024-06-01 00:00", periods=24 * 10, freq="h")
+    dem_h = np.where(ticks_h.hour == 12, 5, 0)  # 1 sale hour per day across all 10 days
+    df_h = pd.DataFrame({"store_id": "S1", "item_id": "SKU_H", "ts": ticks_h, "demand": dem_h})
+    reg_h = classify_demand_regimes(df_h, ["store_id", "item_id"], period_col="ts", var_col="demand", freq="h")
+    # First sale is at hour 12 of day 1 -> 240 - 12 = 228 native hourly periods available, 10 sale hours, 10 sale days:
+    assert int(reg_h["periods_available"].iloc[0]) == 228
+    assert int(reg_h["periods_with_sale"].iloc[0]) == 10
+    assert int(reg_h["days_available"].iloc[0]) == 10
+    assert int(reg_h["days_with_sale"].iloc[0]) == 10
+    assert str(reg_h["demand_regime_name"].iloc[0]) == "smooth"
+
+    # 2. Monthly ("MS") panel: SKU launched 6 months ago selling steadily every month is "smooth", not intermittent:
+    months = pd.date_range("2022-01-01", periods=24, freq="MS")
+    dem_m = np.array([0] * 18 + [10, 11, 9, 10, 12, 10])
+    df_m = pd.DataFrame({"store_id": "S1", "item_id": "SKU_M", "month": months, "demand": dem_m})
+    reg_m = classify_demand_regimes(df_m, ["store_id", "item_id"], period_col="month", var_col="demand", freq="MS")
+    assert int(reg_m["periods_available"].iloc[0]) == 6
+    assert float(reg_m["adi"].iloc[0]) == pytest.approx(1.0)
+    assert str(reg_m["demand_regime_name"].iloc[0]) == "smooth"
+
+    # 3. Economics scales daily department holding rates to native period rates (hourly vs daily vs weekly):
+    prices_m = pd.DataFrame({"store_id": "S1", "item_id": "SKU_M", "month": months, "sell_price": 20.0})
+    econ_m = generate_economic_scenario(
+        sales_df=df_m,
+        prices_df=prices_m,
+        scenario="retail_realistic",
+        seed=42,
+        cycle_time=1,
+        lead_time=1,
+        budget_window=6,
+        period_col="month",
+        var_col="demand",
+        freq="MS",
+    )
+    assert econ_m.freq == "MS"
+    assert "period_holding_rate" in econ_m.sku_economics_df.columns
+    # Monthly period_holding_rate is ~30.4375x daily_holding_rate:
+    ratio_ms = float(
+        econ_m.sku_economics_df["period_holding_rate"].iloc[0]
+        / econ_m.sku_economics_df["daily_holding_rate"].iloc[0]
+    )
+    assert ratio_ms == pytest.approx(30.4375, rel=1e-3)
+
+    prices_h = pd.DataFrame({"store_id": "S1", "item_id": "SKU_H", "ts": ticks_h, "sell_price": 10.0})
+    df_d = (
+        df_h.assign(day=df_h["ts"].dt.floor("D"))
+        .groupby(["store_id", "item_id", "day"], as_index=False)["demand"]
+        .sum()
+    )
+    prices_d = pd.DataFrame({"store_id": "S1", "item_id": "SKU_H", "day": df_d["day"], "sell_price": 10.0})
+    econ_d = generate_economic_scenario(
+        sales_df=df_d, prices_df=prices_d, scenario="retail_realistic", seed=11, period_col="day", freq="D"
+    )
+    econ_h = generate_economic_scenario(
+        sales_df=df_h, prices_df=prices_h, scenario="retail_realistic", seed=11, period_col="ts", freq="h"
+    )
+    # Hourly unit_holding_cost per hour is 1/24 of the daily holding cost on the same underlying daily-smooth SKU:
+    assert float(econ_h.sku_economics_df["daily_holding_rate"].iloc[0]) == pytest.approx(
+        float(econ_d.sku_economics_df["daily_holding_rate"].iloc[0]), rel=1e-6
+    )
+    assert float(econ_h.sku_economics_df["period_holding_rate"].iloc[0]) == pytest.approx(
+        float(econ_d.sku_economics_df["daily_holding_rate"].iloc[0]) / 24.0, rel=1e-6
+    )
+    # Homogeneous control preserves exact target critical fractile (0.90) on any frequency:
+    econ_hom_h = generate_economic_scenario(
+        sales_df=df_h, prices_df=prices_h, scenario="homogeneous_control", seed=11, cycle_time=24, period_col="ts", freq="h"
+    )
+    assert float(econ_hom_h.sku_economics_df["unconstrained_crit_fractile"].iloc[0]) == pytest.approx(0.90, abs=1e-5)
+

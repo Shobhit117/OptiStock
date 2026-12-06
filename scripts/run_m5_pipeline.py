@@ -142,7 +142,18 @@ def parse_args():
         "--baseline-window",
         type=int,
         default=56,
-        help="Trailing window (days) for --baseline trailing; seasonal uses window // 7 weeks (default: 56).",
+        help="Trailing window (periods) for --baseline trailing; seasonal uses window // 7 seasons (default: 56).",
+    )
+    parser.add_argument(
+        "--warmup-periods",
+        "--warmup-days",
+        dest="warmup_periods",
+        type=lambda s: "auto" if str(s).strip().lower() == "auto" else int(s),
+        default=0,
+        help=(
+            "Simulation warm-up (transient) periods excluded from KPI summaries: integer >= 0 "
+            "or 'auto' for max(L) + cycle_time (default: 0)."
+        ),
     )
     return parser.parse_args()
 
@@ -192,6 +203,7 @@ def main(
     evaluate_ddlt=False,
     baseline="none",
     baseline_window=56,
+    warmup_periods=0,
 ):
     setup_logging(log_file=log_file, level=log_level)
     pipeline_t0 = time.perf_counter()
@@ -252,6 +264,7 @@ def main(
             lead_time_keys=lead_time_keys,
             cycle_time=cycle_time,
             policy="precomputed",
+            warmup_periods=warmup_periods,
             group_cols=['store_id', 'cat_id'],
         )
         sim_store.append(sim_result.summarize(group_cols=['store_id']).assign(model=label))
@@ -450,4 +463,5 @@ if __name__ == '__main__':
         evaluate_ddlt=args.evaluate_ddlt,
         baseline=args.baseline,
         baseline_window=args.baseline_window,
+        warmup_periods=args.warmup_periods,
     )

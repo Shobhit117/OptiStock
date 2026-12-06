@@ -40,7 +40,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, TYPE_CHECKING
+from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -49,6 +49,11 @@ from scipy.special import gammaln
 
 from probabilistic_modeling.ddlt import DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
+from probabilistic_modeling.models.base import (
+    ProbabilisticForecaster,
+    _apply_ddlt_across_groups,
+    register_forecaster,
+)
 from probabilistic_modeling.models.catboost_quantile import (
     DEFAULT_CATBOOST_PARAMS,
     HorizonStackSpec,
@@ -56,11 +61,8 @@ from probabilistic_modeling.models.catboost_quantile import (
     prepare_features,
     stacked_fit_valid_indices,
 )
-from probabilistic_modeling.models.forecasters import (
-    ProbabilisticForecaster,
-    _apply_ddlt_across_groups,
-    compute_forecasting_metrics,
-)
+from probabilistic_modeling.models.contracts import ForecastRepresentation, ForecastSchema
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
 
 if TYPE_CHECKING:
     from probabilistic_modeling.time_series import DiscreteTimeSeries
@@ -331,6 +333,7 @@ class CatBoostCountModel:
 # ---------------------------------------------------------------------------
 
 
+@register_forecaster("catboost_count")
 class CatBoostCountForecaster(ProbabilisticForecaster):
     """
     Single global multi-horizon CatBoost forecaster with an exact parametric count distribution
@@ -405,6 +408,28 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         self.alpha_group_col = alpha_group_col
         self.min_alpha_rows = int(min_alpha_rows)
         self.model: CatBoostCountModel | None = None
+
+    def forecast_schema(
+        self,
+        target_cols: Sequence[str] | None = None,
+        *,
+        hurdle: bool | None = None,
+    ) -> ForecastSchema:
+        targets = (
+            tuple(target_cols)
+            if target_cols is not None
+            else tuple(self.model.target_cols if self.model is not None else self.target_cols_)
+        )
+        use_hurdle = (self.model.hurdle if self.model is not None else self.hurdle) if hurdle is None else bool(hurdle)
+        return ForecastSchema(
+            target_cols=targets,
+            representation=(
+                ForecastRepresentation.PARAMETRIC_HURDLE
+                if use_hurdle
+                else ForecastRepresentation.PARAMETRIC_GLM
+            ),
+            forecaster_type=self.forecaster_type,
+        )
 
     # ------------------------------------------------------------------
     def _bucket_of(self, h: int) -> int:
@@ -685,18 +710,20 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                     mu[idx] = (pi_flat * m_flat).reshape(n_h, m_rows).T
                 alpha[idx] = a_mat
 
+        schema = self.forecast_schema(target_cols=spec.target_cols, hurdle=cm.hurdle)
         new_cols: dict[str, np.ndarray] = {}
         for h_i, t in enumerate(spec.target_cols):
             if cm.hurdle:
-                new_cols[f"{t}_pi"] = pi[:, h_i]
-                new_cols[f"{t}_lambda"] = lam[:, h_i]
-            new_cols[f"{t}_mu"] = mu[:, h_i]
-            new_cols[f"{t}_alpha"] = alpha[:, h_i]
+                new_cols[schema.pi_col(t)] = pi[:, h_i]
+                new_cols[schema.lambda_col(t)] = lam[:, h_i]
+            new_cols[schema.mean_col(t)] = mu[:, h_i]
+            new_cols[schema.alpha_col(t)] = alpha[:, h_i]
         test_data = pd.concat(
             [test_data.drop(columns=[c for c in new_cols if c in test_data.columns]), pd.DataFrame(new_cols, index=test_data.index)],
             axis=1,
         )
-        compute_forecasting_metrics(test_data, target_cols, [f"{t}_mu" for t in spec.target_cols])
+        compute_forecasting_metrics(test_data, target_cols, schema.mean_cols(spec.target_cols))
+        schema.attach(test_data)
         logger.info("CatBoost count predictions for %d rows completed in %.2fs", n, time.perf_counter() - t0)
         return test_data
 
@@ -716,14 +743,18 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
         *,
         pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
-        """Predict and convolve exact Poisson / NB2 / hurdle daily PMFs over the lead time via `DDLTCalculator.from_glm_group`."""
+        """Predict and convolve exact Poisson / NB2 / hurdle per-period PMFs over the lead time via `DDLTCalculator.from_glm_group`."""
         if lead_time is None:
             raise ValueError("'lead_time' distribution must be provided.")
         eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         cm = model if model is not None else self.model
         if cm is None:
             raise ValueError("CatBoostCountForecaster has not been fitted yet.")
-        predictions = self.predict(ts, df=df, model=cm, period=period)
+        schema = self.forecast_schema(target_cols=cm.target_cols, hurdle=cm.hurdle)
+        if df is not None and period is None and schema.has_predictions(df):
+            predictions = df.copy()
+        else:
+            predictions = self.predict(ts, df=df, model=cm, period=period)
         _, target_cols, _, period_col = self._resolve_inference_inputs(
             ts=ts, df=predictions, fallback_target_cols=cm.target_cols
         )

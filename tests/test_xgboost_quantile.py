@@ -150,6 +150,7 @@ def test_xgboost_validation_and_unseen_categorical_alignment():
 
 @pytest.mark.parametrize("multi_strategy", ["multi_output_tree", "one_output_per_tree"])
 def test_global_xgboost_multi_quantile_persistence_ddlt_and_simulation(tmp_path, multi_strategy: str):
+    pytest.importorskip("xgboost")
     sales_df, cal_df, price_df = _make_panel(num_days=48)
     ts = _build_ts(sales_df, cal_df, price_df, horizon=3, num_test_days=4)
 
@@ -254,6 +255,7 @@ def test_global_xgboost_multi_quantile_persistence_ddlt_and_simulation(tmp_path,
 
 
 def test_xgboost_cpu_and_regime_router_integration(tmp_path):
+    pytest.importorskip("xgboost")
     sales_df, cal_df, price_df = _make_panel(num_days=45)
     ts = _build_ts(sales_df, cal_df, price_df, horizon=3, num_test_days=3)
 

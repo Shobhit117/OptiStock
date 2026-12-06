@@ -44,7 +44,7 @@ import numpy as np
 import pandas as pd
 from numba import njit, prange
 from numba.typed import List as NumbaList
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution
+from probabilistic_modeling.distributions.discrete import DiscreteDistribution, PredictiveDistribution
 from probabilistic_modeling.ddlt import (
     _batch_pmf_quantiles_numba,
     _batch_pmf_quantiles_round_numba,
@@ -135,17 +135,23 @@ def _ndtri_scalar_numba(p: float) -> float:
 
 
 @njit(cache=True)
+def _kings_quantile_float_scalar_numba(mu: float, sigma: float, alpha: float) -> float:
+    """Evaluate continuous float64 King's target inventory at critical fractile ``alpha``."""
+    if alpha <= 0.0:
+        return 0.0
+    if sigma <= 0.0:
+        return mu if mu > 0.0 else 0.0
+    a_clamped = alpha if alpha < 1.0 - 1e-12 else (1.0 - 1e-12)
+    raw = mu + _ndtri_scalar_numba(a_clamped) * sigma
+    return raw if raw > 0.0 else 0.0
+
+
+@njit(cache=True)
 def _kings_quantile_scalar_numba(mu: float, sigma: float, alpha: float, use_round: bool) -> int:
     """Evaluate integer King's target inventory at critical fractile ``alpha``."""
     if alpha <= 0.0:
         return 0
-    if sigma <= 0.0:
-        raw = mu if mu > 0.0 else 0.0
-    else:
-        a_clamped = alpha if alpha < 1.0 - 1e-12 else (1.0 - 1e-12)
-        raw = mu + _ndtri_scalar_numba(a_clamped) * sigma
-        if raw < 0.0:
-            raw = 0.0
+    raw = _kings_quantile_float_scalar_numba(mu, sigma, alpha)
     if use_round:
         return int(np.rint(raw))
     return int(math.ceil(raw))
@@ -164,6 +170,22 @@ def _kings_quantiles_vec_numba(
     for i in range(n):
         out[i] = _kings_quantile_scalar_numba(
             float(mu_vec[i]), float(sigma_vec[i]), float(alpha_vec[i]), use_round
+        )
+    return out
+
+
+@njit(cache=True)
+def _kings_quantiles_float_vec_numba(
+    mu_vec: np.ndarray,
+    sigma_vec: np.ndarray,
+    alpha_vec: np.ndarray,
+) -> np.ndarray:
+    """Batch-evaluate continuous float64 King's target inventory across ``N`` products."""
+    n = len(mu_vec)
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = _kings_quantile_float_scalar_numba(
+            float(mu_vec[i]), float(sigma_vec[i]), float(alpha_vec[i])
         )
     return out
 
@@ -630,7 +652,7 @@ def _validate_newsvendor_economics(
 
 
 def solve_multi_product_newsvendor(
-    demand_distributions: list[DiscreteDistribution] | pd.Series,
+    demand_distributions: list[PredictiveDistribution] | pd.Series,
     selling_price: list[float] | np.ndarray,
     purchase_cost: list[float] | np.ndarray,
     shortage_penalty: list[float] | np.ndarray,
@@ -643,36 +665,18 @@ def solve_multi_product_newsvendor(
     """
     Solve a single budget-constrained multi-product newsvendor problem over ``num_products`` items.
 
-    Parameters
-    ----------
-    demand_distributions : sequence of DiscreteDistribution
-        Per-product DDLT distributions ``F_i``.
-    selling_price : array-like of float
-        Per-unit selling price ``p_i > 0``.
-    purchase_cost : array-like of float
-        Per-unit purchase/procurement cost ``c_i > 0``.
-    shortage_penalty : array-like of float
-        Per-unit lost-goodwill / stockout penalty ``b_i >= 0``.
-    available_budget : float
-        Maximum total procurement spend ``B >= 0`` across all products.
-    salvage_value : array-like of float, optional
-        Per-unit salvage value ``v_i < c_i`` for leftover inventory (defaults to ``0.0``).
-    max_iters : int, default 200
-        Maximum binary-search iterations over the shadow price ``k``.
-    tol : float, default 1e-4
-        Stopping tolerance on the bracket width ``k_ub - k_lb``.
-    quantile_rounding : {"ceil", "round"}, default "ceil"
-        Discrete quantile lookup mode (``"ceil"`` evaluates standard ``min{y : F(y) >= alpha}``;
-        ``"round"`` evaluates nearest-integer interpolated discrete quantile).
-
-    Returns
-    -------
-    np.ndarray (1D int64)
-        Optimal integer target inventory quantities ``q_i`` satisfying ``sum(q_i * c_i) <= available_budget``.
+    Supports both discrete integer DDLT distributions (:class:`DiscreteDistribution` with
+    ``quantile_rounding in ("ceil", "round")``) and continuous predictive distributions
+    (such as :class:`ContinuousQuantileDistribution`, or ``quantile_rounding="none"``, returning
+    ``float64`` quantities).
     """
     r_norm = str(quantile_rounding).strip().lower()
-    if r_norm not in ("ceil", "round"):
-        raise ValueError(f"quantile_rounding must be 'ceil' or 'round', got {quantile_rounding!r}.")
+    if r_norm in ("exact", "continuous"):
+        r_norm = "none"
+    if r_norm not in ("ceil", "round", "none"):
+        raise ValueError(
+            f"quantile_rounding must be 'ceil', 'round', or 'none', got {quantile_rounding!r}."
+        )
     use_round = r_norm == "round"
 
     demand_list = list(demand_distributions)
@@ -681,17 +685,25 @@ def solve_multi_product_newsvendor(
         num_products, selling_price, purchase_cost, shortage_penalty, available_budget, salvage_value
     )
 
-    mins = np.array([distr.min for distr in demand_list], dtype=np.int64)
-    if np.any(mins < 0):
-        raise ValueError("Demand must be non-negative.")
+    all_discrete = all(isinstance(distr, DiscreteDistribution) for distr in demand_list)
+    use_continuous = (r_norm == "none") or (not all_discrete)
 
-    if available_budget == 0 or num_products == 0:
-        return np.zeros(num_products, dtype=np.int64)
-
-    bin_sizes = np.array([distr.bin_size for distr in demand_list], dtype=np.int64)
-    pmfs = NumbaList()
-    for distr in demand_list:
-        pmfs.append(distr.pmf)
+    if not use_continuous:
+        mins = np.array([distr.min for distr in demand_list], dtype=np.int64)
+        if np.any(mins < 0):
+            raise ValueError("Demand must be non-negative.")
+        if available_budget == 0 or num_products == 0:
+            return np.zeros(num_products, dtype=np.int64)
+        bin_sizes = np.array([distr.bin_size for distr in demand_list], dtype=np.int64)
+        pmfs = NumbaList()
+        for distr in demand_list:
+            pmfs.append(distr.pmf)
+    else:
+        for distr in demand_list:
+            if isinstance(distr, DiscreteDistribution) and distr.min < 0:
+                raise ValueError("Demand must be non-negative.")
+        if available_budget == 0 or num_products == 0:
+            return np.zeros(num_products, dtype=np.float64)
 
     # Denominator of the critical fractile: C_u + C_o = (p - c + b) + (c - v) = p - v + b
     denom = selling_price - salvage_value + shortage_penalty
@@ -699,12 +711,18 @@ def solve_multi_product_newsvendor(
     safe_denom = np.where(denom > 1e-12, denom, 1.0)
 
     def opt_inventory(k: float) -> np.ndarray:
-        # Evaluate shadow-price-adjusted critical fractiles and look up each product's quantile in O(1) memory.
-        # Guard dynamic promotional markdowns where num <= 0 or denom <= 0 so loss-leaders receive 0 units
-        # even when leading near-zero PMF bins were trimmed (`distr.min > 0`):
         num = base_num - purchase_cost * (1.0 + k)
         zero_mask = (num <= 0.0) | (denom <= 0.0)
         alpha = np.where(zero_mask, 0.0, np.clip(num / safe_denom, 0.0, 1.0))
+        if use_continuous:
+            q_f = np.empty(num_products, dtype=np.float64)
+            for idx_p, distr in enumerate(demand_list):
+                if zero_mask[idx_p]:
+                    q_f[idx_p] = 0.0
+                else:
+                    q_val = np.atleast_1d(distr.quantile(float(alpha[idx_p])))[0]
+                    q_f[idx_p] = max(0.0, float(q_val))
+            return q_f
         if use_round:
             q = _batch_pmf_quantiles_round_numba(pmfs, mins, bin_sizes, alpha)
         else:
@@ -770,9 +788,12 @@ def solve_multi_product_newsvendor_kings(
     ``sum_i c_i * q_i(k) <= available_budget``.
     """
     r_norm = str(rounding).strip().lower()
-    if r_norm not in ("ceil", "round"):
-        raise ValueError(f"rounding must be 'ceil' or 'round', got {rounding!r}.")
+    if r_norm in ("exact", "continuous"):
+        r_norm = "none"
+    if r_norm not in ("ceil", "round", "none"):
+        raise ValueError(f"rounding must be 'ceil', 'round', or 'none', got {rounding!r}.")
     use_round = r_norm == "round"
+    use_continuous = r_norm == "none"
 
     mu_arr = np.ascontiguousarray(mu_ddlt, dtype=np.float64)
     sigma_arr = np.ascontiguousarray(sigma_king, dtype=np.float64)
@@ -786,7 +807,7 @@ def solve_multi_product_newsvendor_kings(
         num_products, selling_price, purchase_cost, shortage_penalty, available_budget, salvage_value
     )
     if available_budget == 0 or num_products == 0:
-        return np.zeros(num_products, dtype=np.int64)
+        return np.zeros(num_products, dtype=np.float64 if use_continuous else np.int64)
 
     denom = selling_price - salvage_value + shortage_penalty
     base_num = selling_price + shortage_penalty
@@ -795,6 +816,8 @@ def solve_multi_product_newsvendor_kings(
     def opt_inventory(k: float) -> np.ndarray:
         num = base_num - purchase_cost * (1.0 + k)
         alpha = np.where((num <= 0.0) | (denom <= 0.0), 0.0, np.clip(num / safe_denom, 0.0, 1.0))
+        if use_continuous:
+            return _kings_quantiles_float_vec_numba(mu_arr, sigma_arr, alpha)
         return _kings_quantiles_vec_numba(mu_arr, sigma_arr, alpha, use_round)
 
     x = opt_inventory(0.0)
@@ -867,8 +890,11 @@ def _solve_multi_product_newsvendor(
                 valid_group_cols,
                 budget_desc,
             )
+            is_cont_nv = str(quantile_rounding).strip().lower() in ("none", "exact", "continuous") or not all(
+                isinstance(d, DiscreteDistribution) for d in df["demand_distribution"]
+            )
             result_df = df.drop(columns=['demand_distribution']).copy()
-            result_df[out_col_name] = 0
+            result_df[out_col_name] = np.zeros(len(result_df), dtype=np.float64 if is_cont_nv else np.int64)
             spends = []
             for group_key, idx in groups:
                 sub = df.loc[idx]
@@ -949,9 +975,10 @@ def _solve_multi_product_newsvendor_kings(
         if valid_group_cols and (
             result_df[valid_group_cols].drop_duplicates().shape[0] > 1 or isinstance(total_budget, dict)
         ):
+            is_cont_k = str(rounding).strip().lower() in ("none", "exact", "continuous")
             pos_df = result_df[valid_group_cols].reset_index(drop=True)
             groups = list(pos_df.groupby(valid_group_cols, observed=True).indices.items())
-            out_inv = np.zeros(len(result_df), dtype=np.int64)
+            out_inv = np.zeros(len(result_df), dtype=np.float64 if is_cont_k else np.int64)
             spends = []
             sp_all = result_df["sell_price"].to_numpy(dtype=np.float64)
             pc_all = result_df["purchase_cost"].to_numpy(dtype=np.float64)

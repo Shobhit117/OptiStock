@@ -27,7 +27,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Any, TYPE_CHECKING
+from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -39,16 +39,21 @@ from probabilistic_modeling.distributions.quantile import (
     quantiles_to_mean,
     validate_quantile_levels,
 )
-from probabilistic_modeling.models.catboost_quantile import (
-    predict_catboost_quantile,
-    quantile_col_name,
-    train_catboost_quantile,
-)
-from probabilistic_modeling.models.forecasters import (
+from probabilistic_modeling.models.base import (
     ProbabilisticForecaster,
     _apply_ddlt_across_groups,
-    compute_forecasting_metrics,
+    register_forecaster,
 )
+from probabilistic_modeling.models.catboost_quantile import (
+    predict_catboost_quantile,
+    train_catboost_quantile,
+)
+from probabilistic_modeling.models.contracts import (
+    ForecastRepresentation,
+    ForecastSchema,
+    quantile_col_name,
+)
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
 
 if TYPE_CHECKING:
     from probabilistic_modeling.time_series import DiscreteTimeSeries
@@ -160,6 +165,7 @@ class LegacyPerHorizonCatBoostModel:
         return obj
 
 
+@register_forecaster("legacy_per_horizon_catboost")
 class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
     """
     Legacy per-horizon CatBoost ``MultiQuantile`` forecaster that fits ``H`` separate
@@ -201,6 +207,20 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
         self.restrict_future_leads = restrict_future_leads
         self.velocity_tiers = velocity_tiers
         self.model: LegacyPerHorizonCatBoostModel | None = None
+
+    def forecast_schema(self, target_cols: Sequence[str] | None = None) -> ForecastSchema:
+        targets = (
+            tuple(target_cols)
+            if target_cols is not None
+            else tuple(self.model.target_cols if self.model is not None else self.target_cols_)
+        )
+        q_levels = self.model.quantiles if self.model is not None else self.quantiles
+        return ForecastSchema(
+            target_cols=targets,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=q_levels,
+            forecaster_type=self.forecaster_type,
+        )
 
     def _resolve_velocity_col(self) -> str | None:
         if not self.velocity_tiers:
@@ -419,9 +439,16 @@ class LegacyPerHorizonCatBoostForecaster(ProbabilisticForecaster):
             new_cols[f"{target}_mu"] = mu
         test_data = pd.concat([test_data, pd.DataFrame(new_cols, index=test_data.index)], axis=1)
 
-        compute_forecasting_metrics(
-            test_data, target_cols, [f"{target}_mu" for target in cb_container.target_cols]
+        schema = ForecastSchema(
+            target_cols=cb_container.target_cols,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=cb_container.quantiles,
+            forecaster_type=self.forecaster_type,
         )
+        compute_forecasting_metrics(
+            test_data, target_cols, schema.mean_cols(cb_container.target_cols)
+        )
+        schema.attach(test_data)
         logger.info("Legacy CatBoost predictions completed in %.2fs", time.perf_counter() - t0)
         return test_data
 

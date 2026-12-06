@@ -30,9 +30,11 @@ import ast
 from dataclasses import asdict, dataclass, field
 import json
 import logging
+import math
 from pathlib import Path
 import time
 from typing import Any, TYPE_CHECKING
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -40,19 +42,11 @@ from pandas.core.groupby.generic import DataFrameGroupBy
 
 from probabilistic_modeling.ddlt import DDLTCalculator
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution, compute_best_fit_distribution
-from probabilistic_modeling.time_granularity import TimeGranularity, parse_time_granularity
-from probabilistic_modeling.models.forecasters import (
-    CatBoostQuantileForecaster,
-    GLMForecaster,
-    ProbabilisticForecaster,
-    _hurdle_conditional_mean,
-    compute_forecasting_metrics,
-    evaluate_quantile_forecasts,
-    train_single_glm,
-)
 from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES
+from probabilistic_modeling.time_granularity import TimeGranularity, parse_time_granularity
 
 if TYPE_CHECKING:
+    from probabilistic_modeling.models.base import BaseForecaster, ProbabilisticForecaster
     from probabilistic_modeling.models.catboost_quantile import CatBoostQuantileModel
     from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileModel
 
@@ -92,8 +86,7 @@ def _aggregate_subdaily_to_daily(
     daily["_day_key"] = day_key
     daily[var_col] = work[var_col].fillna(0.0).to_numpy(dtype=np.float64)
     out = daily.groupby([*id_cols, "_day_key"], observed=True, as_index=False)[var_col].sum()
-    out.rename(columns={"_day_key": period_col}, inplace=True)
-    out.sort_values(by=[*id_cols, period_col], inplace=True)
+    out = out.rename(columns={"_day_key": period_col}).sort_values(by=[*id_cols, period_col])
     return out
 
 
@@ -125,16 +118,17 @@ def classify_demand_regimes(
     Returns
     -------
     pd.DataFrame
-        One row per unique ``ts_id_cols`` with columns ``[*ts_id_cols, "days_available",
-        "days_with_sale", "adi", "cv2", "zero_rate", "overdispersion",
-        "positive_overdispersion", "velocity_tier", "demand_regime", "demand_regime_name"]``.
+        One row per unique ``ts_id_cols`` with columns ``[*ts_id_cols, "periods_available",
+        "periods_with_sale", "days_available", "days_with_sale", "adi", "cv2", "zero_rate",
+        "overdispersion", "positive_overdispersion", "velocity_tier", "demand_regime",
+        "demand_regime_name"]``.
     """
     gran = parse_time_granularity(freq)
     id_cols = list(ts_id_cols)
     work = df[id_cols + [period_col, var_col]].copy()
     if train_end_period is not None:
         work = work[work[period_col] <= train_end_period].copy()
-    work.sort_values(by=id_cols + [period_col], inplace=True)
+    work = work.sort_values(by=id_cols + [period_col])
 
     # Native-period post-first-sale dispersion (governs Poisson vs. NB2 at the forecasted tick level):
     vals = work[var_col].fillna(0.0).to_numpy(dtype=np.float64)
@@ -153,14 +147,16 @@ def classify_demand_regimes(
     grp = work.groupby(id_cols, observed=True, as_index=False)
     agg = grp.agg(
         n_total_periods=(var_col, "count"),
-        days_available=("_active_val", "count"),
+        periods_available=("_active_val", "count"),
         active_mean=("_active_val", "mean"),
         active_var=("_active_val", "var"),
-        days_with_sale=("_pos_val", "count"),
+        periods_with_sale=("_pos_val", "count"),
         pos_mean=("_pos_val", "mean"),
         pos_var=("_pos_val", "var"),
     )
 
+    nat_periods_avail = agg["periods_available"].to_numpy(dtype=np.int64)
+    nat_periods_sale = agg["periods_with_sale"].to_numpy(dtype=np.int64)
     act_mean = agg["active_mean"].fillna(0.0).to_numpy(dtype=np.float64)
     act_var = agg["active_var"].fillna(0.0).to_numpy(dtype=np.float64)
     nat_p_mean = agg["pos_mean"].fillna(0.0).to_numpy(dtype=np.float64)
@@ -185,29 +181,40 @@ def classify_demand_regimes(
             pos_var=("_pos_val", "var"),
         )
         sbc_agg = agg[id_cols].merge(sbc_agg, on=id_cols, how="left")
-        days_avail = sbc_agg["days_available"].fillna(0).to_numpy(dtype=np.float64)
-        days_sale = sbc_agg["days_with_sale"].fillna(0).to_numpy(dtype=np.float64)
+        sbc_avail = sbc_agg["days_available"].fillna(0).to_numpy(dtype=np.float64)
+        sbc_sale = sbc_agg["days_with_sale"].fillna(0).to_numpy(dtype=np.float64)
         n_tot = sbc_agg["n_total_periods"].fillna(0).to_numpy(dtype=np.float64)
         p_mean = sbc_agg["pos_mean"].fillna(0.0).to_numpy(dtype=np.float64)
         p_var = sbc_agg["pos_var"].fillna(0.0).to_numpy(dtype=np.float64)
     else:
-        days_avail = agg["days_available"].to_numpy(dtype=np.float64)
-        days_sale = agg["days_with_sale"].to_numpy(dtype=np.float64)
+        sbc_avail = nat_periods_avail.astype(np.float64)
+        sbc_sale = nat_periods_sale.astype(np.float64)
         n_tot = agg["n_total_periods"].to_numpy(dtype=np.float64)
         p_mean = nat_p_mean
         p_var = nat_p_var
 
     with np.errstate(divide="ignore", invalid="ignore"):
-        adi = np.where(days_sale > 0.0, days_avail / days_sale, np.inf)
-        p_pos = np.where(days_avail > 0.0, days_sale / days_avail, 0.0)
+        adi = np.where(sbc_sale > 0.0, sbc_avail / sbc_sale, np.inf)
+        p_pos = np.where(sbc_avail > 0.0, sbc_sale / sbc_avail, 0.0)
         cv2 = np.where(p_mean > 1e-12, p_var / (p_mean * p_mean), 0.0)
 
-    # Guard single-sale or ultra-short (< 7 active days in multi-week panels) series from appearing artificially "smooth":
-    sparse_short_history = ((days_sale <= 1.0) & (n_tot > 7.0)) | ((days_avail < 7.0) & (n_tot > 14.0))
-    p_pos_eff = np.where(sparse_short_history, np.minimum(p_pos, days_sale / np.maximum(n_tot, 1.0)), p_pos)
+    # Guard single-sale or ultra-short (~1-week active window in multi-week panels) series from
+    # appearing artificially "smooth", scaling day-calibrated cutoffs (7d / 14d) on super-daily panels:
+    if gran.is_superdaily:
+        min_active_periods = max(2.0, float(math.ceil(7.0 * gran.periods_per_day)))
+        min_panel_periods = max(4.0, float(math.ceil(14.0 * gran.periods_per_day)))
+    else:
+        min_active_periods = 7.0
+        min_panel_periods = 14.0
+
+    sparse_short_history = (
+        ((sbc_sale <= 1.0) & (n_tot > min_active_periods))
+        | ((sbc_avail < min_active_periods) & (n_tot > min_panel_periods))
+    )
+    p_pos_eff = np.where(sparse_short_history, np.minimum(p_pos, sbc_sale / np.maximum(n_tot, 1.0)), p_pos)
     adi_eff = np.where(
-        sparse_short_history & (days_sale > 0.0),
-        np.maximum(adi, n_tot / np.maximum(days_sale, 1.0)),
+        sparse_short_history & (sbc_sale > 0.0),
+        np.maximum(adi, n_tot / np.maximum(sbc_sale, 1.0)),
         adi,
     )
 
@@ -217,10 +224,10 @@ def classify_demand_regimes(
     vel_tier = np.where(p_pos_eff >= 0.75, 2, np.where(p_pos_eff >= 0.25, 1, 0)).astype(int)
 
     out = agg[id_cols].copy()
-    out["periods_available"] = days_avail.astype(int)
-    out["periods_with_sale"] = days_sale.astype(int)
-    out["days_available"] = days_avail.astype(int)
-    out["days_with_sale"] = days_sale.astype(int)
+    out["periods_available"] = nat_periods_avail.astype(int)
+    out["periods_with_sale"] = nat_periods_sale.astype(int)
+    out["days_available"] = sbc_avail.astype(int)
+    out["days_with_sale"] = sbc_sale.astype(int)
     out["adi"] = adi_eff
     out["cv2"] = cv2
     out["zero_rate"] = np.clip(1.0 - p_pos_eff, 0.0, 1.0)
@@ -605,19 +612,13 @@ def train_glm(
     hurdle: bool = False,
 ) -> tuple[dict, Any]:
     """
-    Trains a Generalized Linear Model (GLM) on the provided DataFrame.
+    Legacy re-export of :func:`probabilistic_modeling.models.glm.train_glm`.
 
-    What it does
-    ------------
-    Thin convenience wrapper around `train_single_glm` in `models/forecasters.py` that fits
-    a log-link Poisson or Negative Binomial GLM (`target_col ~ feature_cols`) on non-test rows,
-    either as a standard count GLM (`hurdle=False`) or a two-part zero-hurdle GLM (`hurdle=True`).
-
-    Where it is used
-    ----------------
-    Exported at package root for standalone single-horizon GLM fitting and backward compatibility.
+    Prefer importing :class:`GLMForecaster` or :func:`probabilistic_modeling.models.glm.train_glm` directly.
     """
-    return train_single_glm(df, feature_cols, target_col, model_type, hurdle=hurdle)
+    from probabilistic_modeling.models.glm import train_glm as _train_glm
+
+    return _train_glm(df, feature_cols, target_col, model_type=model_type, hurdle=hurdle)
 
 
 def predict_glm(
@@ -625,61 +626,25 @@ def predict_glm(
     feature_dict: dict[str, Any] | pd.Series,
 ) -> tuple[float, float | None]:
     """
-    Computes the expected value (`mu`) and dispersion parameter (`alpha`) for a single
-    observation using trained GLM coefficients (standard or zero-hurdle).
+    Legacy re-export of :func:`probabilistic_modeling.models.glm.predict_glm`.
 
-    What it does
-    ------------
-    Evaluates the linear predictor `z = Intercept + sum_j x_j * beta_j`, applies the
-    inverse log-link `lam = exp(z)`, and extracts `alpha = model_data.get("alpha", np.nan)`.
-    For zero-hurdle models (`"hurdle_coefficients"` present in `model_data`), also evaluates
-    `pi = sigmoid(z_hurdle)` and returns `mu = pi * lam / (1 - P_0(lam, alpha))`.
-
-    Where it is used
-    ----------------
-    Single-row GLM scoring helper and unit tests (`tests/test_glm.py`). Note that bulk
-    multi-row scoring in `GLMForecaster.predict` uses vectorized matrix multiplication
-    (`X_aligned.dot(coef_series)`) instead.
+    Prefer importing :func:`probabilistic_modeling.models.glm.predict_glm` (or vectorized
+    :meth:`GLMForecaster.predict`) directly.
     """
-    coefficients = model_data["coefficients"]
-    z = coefficients.get("Intercept", 0.0)
-    for feature_name, coef_value in coefficients.items():
-        if feature_name != "Intercept":
-            z += feature_dict.get(feature_name, 0.0) * coef_value
-    lam = float(np.exp(np.clip(z, -50.0, 50.0)))
-    alpha = model_data.get("alpha", np.nan)
-    if "hurdle_coefficients" in model_data or str(model_data.get("model_type", "")).startswith("hurdle_"):
-        h_coefs = model_data.get("hurdle_coefficients", {"Intercept": 0.0})
-        z_h = h_coefs.get("Intercept", 0.0)
-        for feature_name, coef_value in h_coefs.items():
-            if feature_name != "Intercept":
-                z_h += feature_dict.get(feature_name, 0.0) * coef_value
-        pi = float(1.0 / (1.0 + np.exp(-np.clip(z_h, -50.0, 50.0))))
-        mu = float(pi * _hurdle_conditional_mean(lam, alpha))
-    else:
-        mu = lam
-    return mu, alpha
+    from probabilistic_modeling.models.glm import predict_glm as _predict_glm
+
+    return _predict_glm(model_data, feature_dict)
 
 
 def load_glm_model_data(file_name: str | Path) -> pd.DataFrame:
     """
-    Loads a saved GLM model DataFrame from CSV and parses serialized horizon dictionaries.
+    Legacy re-export of :func:`probabilistic_modeling.models.glm.load_glm_model_data`.
 
-    What it does
-    ------------
-    Reads `file_name` via `pd.read_csv` and applies `_parse_serialized_dict` to every
-    `target*` column so the cells are restored to Python `dict` objects.
-
-    Where it is used
-    ----------------
-    Used when loading legacy CSV exports of `GLMForecaster.model_data` (modern code
-    can also use `GLMForecaster.save` / `GLMForecaster.load` or `load_forecaster`).
+    Prefer :func:`load_forecaster` or :func:`probabilistic_modeling.models.glm.load_glm_model_data`.
     """
-    df = pd.read_csv(file_name)
-    for col in df.columns:
-        if col.startswith("target"):
-            df[col] = df[col].apply(_parse_serialized_dict)
-    return df
+    from probabilistic_modeling.models.glm import load_glm_model_data as _load_glm_model_data
+
+    return _load_glm_model_data(file_name)
 
 
 class DiscreteTimeSeries:
@@ -826,10 +791,11 @@ class DiscreteTimeSeries:
             unique_ts_id_period[period_col] = pd.Categorical(
                 unique_ts_id_period[period_col], categories=period_categories, ordered=True
             )
-        self.df = pd.merge(
-            unique_ts_id_period, right_df, on=self.ts_id_cols + [period_col], how="left"
-        ).fillna({var_col: default_value})
-        self.df.sort_values(by=self.ts_id_cols + [period_col], inplace=True, ignore_index=True)
+        self.df = (
+            pd.merge(unique_ts_id_period, right_df, on=self.ts_id_cols + [period_col], how="left")
+            .fillna({var_col: default_value})
+            .sort_values(by=self.ts_id_cols + [period_col], ignore_index=True)
+        )
 
         # Retain lightweight balanced raw panel before pre-launch trimming, lag warm-up dropping,
         # or zero-row downsampling so EmpiricalQuantileForecaster and WSPL have full history:
@@ -884,7 +850,7 @@ class DiscreteTimeSeries:
         and parametric distribution fits. If a series is `0` across the entire history, all rows
         for that series are retained so the series is not dropped from the panel.
         """
-        self.df.sort_values(by=self.ts_id_cols + [self.period_col], inplace=True)
+        self.df = self.df.sort_values(by=self.ts_id_cols + [self.period_col])
         active = (self.df[self.var_col] > 0).astype(int)
         cum_active = active.groupby([self.df[c] for c in self.ts_id_cols], observed=True).cumsum()
         # Keep rows from the first positive observation onward; if a series is all-zero, keep all rows:
@@ -1304,7 +1270,7 @@ class DiscreteTimeSeries:
         ]
         drop_existing = [c for c in attach_cols if c in self.df.columns]
         if drop_existing:
-            self.df.drop(columns=drop_existing, inplace=True)
+            self.df = self.df.drop(columns=drop_existing)
         self.df = pd.merge(
             self.df,
             sbc_df[self.ts_id_cols + attach_cols],
@@ -1360,7 +1326,7 @@ class DiscreteTimeSeries:
         self.df = pd.merge(self.df, distr_df, on=self.ts_id_cols, how="left")
         self.df["best_fit"] = self.df["best_fit"].astype("category")
 
-        self.df.drop(columns=[tmp_col], inplace=True)
+        self.df = self.df.drop(columns=[tmp_col])
         self.logger.info("Historical distribution fitting completed in %.2fs", time.perf_counter() - t0)
 
         if use_best_fit_feature:
@@ -1447,7 +1413,7 @@ class DiscreteTimeSeries:
         if day_of_week_col is None:
             wknd = weekend_values if weekend_values is not None else {5, 6}
             self.df["is_weekend"] = np.where(
-                pd.to_datetime(self.df[self.period_col]).dt.dayofweek.isin(wknd), 1, 0
+                pd.to_datetime(self.df[self.period_col]).dt.day_of_week.isin(wknd), 1, 0
             )
         else:
             # Default {1, 2} preserves M5 Saturday/Sunday convention when not overridden:
@@ -1459,7 +1425,7 @@ class DiscreteTimeSeries:
         """Encodes `day_of_week_col` either as `drop_first=True` one-hot dummies or as a categorical feature."""
         if day_of_week_col is None:
             day_of_week_col = "wday"
-            self.df["wday"] = pd.to_datetime(self.df[self.period_col]).dt.dayofweek
+            self.df["wday"] = pd.to_datetime(self.df[self.period_col]).dt.day_of_week
         if one_hot:
             self.df = pd.get_dummies(self.df, columns=[day_of_week_col], dtype=int, drop_first=True)
             self.feature_cols.extend(
@@ -1570,9 +1536,7 @@ class DiscreteTimeSeries:
 
         self.df = pd.merge(
             self.df, df_feat[keys + [feature_name] + precomputed_lead_cols], on=keys, how="left"
-        )
-
-        self.df.sort_values(by=self.ts_id_cols + [self.period_col], inplace=True)
+        ).sort_values(by=self.ts_id_cols + [self.period_col])
         gdf = None
         for col_name in [feature_name, *precomputed_lead_cols]:
             if self.df[col_name].isna().any():
@@ -1708,21 +1672,53 @@ class DiscreteTimeSeries:
         """Extracts integer horizon offset `h` from column name `'target_t_plus_<h>'`."""
         return int(target_col.rsplit("_", 1)[-1])
 
+    # ==================================================================
+    # Legacy / Deprecated Model Delegation Wrappers
+    # ------------------------------------------------------------------
+    # NOTE: DiscreteTimeSeries is strictly a panel-building and feature-engineering
+    # pipeline. Calling `ts.train_*`, `ts.predict_*`, or `ts.compute_lead_time_demand_*`
+    # is deprecated; instantiate forecasters directly from `probabilistic_modeling.models`
+    # (e.g., `GLMForecaster(...).fit(ts)`, `CatBoostQuantileForecaster(...).fit(ts)`,
+    # `XGBoostQuantileForecaster(...).fit(ts)`).
+    # ==================================================================
+
     def train_glm(
         self,
         train_groups: tuple[str, ...] | list[str] | None = None,
         hurdle: bool = False,
         velocity_tiers: bool | str = False,
     ) -> pd.DataFrame:
-        """Convenience method delegating to `GLMForecaster(train_groups=train_groups, hurdle=hurdle, velocity_tiers=velocity_tiers).fit(self)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``GLMForecaster(train_groups=..., hurdle=..., velocity_tiers=...).fit(ts)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.train_glm() is deprecated; use GLMForecaster(...).fit(ts) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from probabilistic_modeling.models.glm import GLMForecaster
+
         return GLMForecaster(train_groups=train_groups, hurdle=hurdle, velocity_tiers=velocity_tiers).fit(self)
 
     def predict_glm(self, model_data: pd.DataFrame) -> pd.DataFrame:
-        """Convenience method delegating to `GLMForecaster().predict(self, model=model_data)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``GLMForecaster().predict(ts, model=model_data)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.predict_glm() is deprecated; use GLMForecaster().predict(ts, model=model_data) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from probabilistic_modeling.models.glm import GLMForecaster
+
         return GLMForecaster().predict(self, model=model_data)
 
     def _compute_forecasting_metrics(self, pred_df: pd.DataFrame, pred_columns: list[str]):
-        """Delegates to `compute_forecasting_metrics`."""
+        """Legacy helper delegating to :func:`probabilistic_modeling.models.metrics.compute_forecasting_metrics`."""
+        from probabilistic_modeling.models.metrics import compute_forecasting_metrics
+
         compute_forecasting_metrics(pred_df, self.target_cols, pred_columns)
 
     def compute_lead_time_demand_glm(
@@ -1738,7 +1734,16 @@ class DiscreteTimeSeries:
         glm_lambda_cols: list[str] | None = None,
         pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
-        """Delegates single-group GLM DDLT calculation to `DDLTCalculator.from_glm_group`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``GLMForecaster.compute_ddlt(...)`` or ``DDLTCalculator.from_glm_group(...)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.compute_lead_time_demand_glm() is deprecated; "
+            "use GLMForecaster.compute_ddlt(...) or DDLTCalculator.from_glm_group(...) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         return DDLTCalculator(lead_time, cycle_time).from_glm_group(
             gdf,
@@ -1765,7 +1770,17 @@ class DiscreteTimeSeries:
         num_valid_days: int | None = None,
         max_train_days: int | None = None,
     ) -> "CatBoostQuantileModel":
-        """Convenience method delegating to `CatBoostQuantileForecaster(...).fit(self)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``CatBoostQuantileForecaster(...).fit(ts)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.train_catboost() is deprecated; use CatBoostQuantileForecaster(...).fit(ts) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from probabilistic_modeling.models.catboost_forecaster import CatBoostQuantileForecaster
+
         forecaster = CatBoostQuantileForecaster(
             quantiles=quantiles,
             train_groups=train_groups,
@@ -1777,7 +1792,18 @@ class DiscreteTimeSeries:
         return forecaster.fit(self)
 
     def predict_catboost(self, model: "CatBoostQuantileModel", tol: float = 1e-4) -> pd.DataFrame:
-        """Convenience method delegating to `CatBoostQuantileForecaster(...).predict(self, model=model)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``CatBoostQuantileForecaster(...).predict(ts, model=model)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.predict_catboost() is deprecated; "
+            "use CatBoostQuantileForecaster(...).predict(ts, model=model) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from probabilistic_modeling.models.catboost_forecaster import CatBoostQuantileForecaster
+
         return CatBoostQuantileForecaster(quantiles=model.quantiles, tol=tol).predict(self, model=model)
 
     def train_xgboost(
@@ -1792,7 +1818,15 @@ class DiscreteTimeSeries:
         num_valid_days: int | None = None,
         max_train_days: int | None = None,
     ) -> "XGBoostQuantileModel":
-        """Convenience method delegating to `XGBoostQuantileForecaster(...).fit(self)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``XGBoostQuantileForecaster(...).fit(ts)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.train_xgboost() is deprecated; use XGBoostQuantileForecaster(...).fit(ts) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
 
         forecaster = XGBoostQuantileForecaster(
@@ -1806,7 +1840,16 @@ class DiscreteTimeSeries:
         return forecaster.fit(self)
 
     def predict_xgboost(self, model: "XGBoostQuantileModel", tol: float = 1e-4) -> pd.DataFrame:
-        """Convenience method delegating to `XGBoostQuantileForecaster(...).predict(self, model=model)`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``XGBoostQuantileForecaster(...).predict(ts, model=model)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.predict_xgboost() is deprecated; "
+            "use XGBoostQuantileForecaster(...).predict(ts, model=model) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
 
         return XGBoostQuantileForecaster(quantiles=model.quantiles, tol=tol).predict(self, model=model)
@@ -1817,7 +1860,18 @@ class DiscreteTimeSeries:
         quantiles: tuple[float, ...],
         group_cols: list[str] | None = None,
     ) -> pd.DataFrame:
-        """Delegates to `evaluate_quantile_forecasts`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use :func:`probabilistic_modeling.evaluate_quantile_forecasts` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.evaluate_quantile_forecasts() is deprecated; "
+            "use probabilistic_modeling.evaluate_quantile_forecasts(...) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        from probabilistic_modeling.models.metrics import evaluate_quantile_forecasts
+
         return evaluate_quantile_forecasts(pred_df, self.target_cols, quantiles, group_cols)
 
     def compute_lead_time_demand_catboost(
@@ -1832,7 +1886,17 @@ class DiscreteTimeSeries:
         *,
         pred_first_day: bool | None = None,
     ) -> pd.DataFrame:
-        """Delegates single-group CatBoost quantile DDLT calculation to `DDLTCalculator.from_quantiles_group`."""
+        """
+        .. deprecated:: 0.3
+            Legacy wrapper. Use ``CatBoostQuantileForecaster.compute_ddlt(...)`` or
+            ``DDLTCalculator.from_quantiles_group(...)`` directly.
+        """
+        warnings.warn(
+            "DiscreteTimeSeries.compute_lead_time_demand_catboost() is deprecated; "
+            "use CatBoostQuantileForecaster.compute_ddlt(...) or DDLTCalculator.from_quantiles_group(...) directly.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
         return DDLTCalculator(lead_time, cycle_time, tol=tol).from_quantiles_group(
             gdf,
@@ -1847,7 +1911,7 @@ class DiscreteTimeSeries:
 
 def compute_lead_time_demand(
     ts: "DiscreteTimeSeries | pd.DataFrame | None",
-    model_data: "pd.DataFrame | CatBoostQuantileModel | ProbabilisticForecaster",
+    model_data: "pd.DataFrame | CatBoostQuantileModel | BaseForecaster",
     lead_time: dict[Any, DiscreteDistribution] | DiscreteDistribution,
     lead_time_keys: list[str] | None,
     cycle_time: int,
@@ -1864,27 +1928,9 @@ def compute_lead_time_demand(
     """
     Unified functional dispatcher that computes Demand During Lead Time (DDLT) distributions
     (`return_distribution=True`) or service-level target inventories (`return_distribution=False`).
-
-    What it does
-    ------------
-    Routes the request to `model_data.compute_ddlt(...)` if `model_data` is already a
-    `ProbabilisticForecaster` instance, or wraps raw `model_data` in a `GLMForecaster`
-    (`model_type="glm"`) or `CatBoostQuantileForecaster` (`model_type="catboost"`).
-
-    Why `max_service_level` matters
-    -------------------------------
-    `max_service_level` (e.g. `0.9999` when solving a high-margin newsvendor problem)
-    tightens the support truncation tolerance of the daily demand distributions via
-    `support_tol_for_service_level(max_service_level, max_days)` so that downstream
-    quantiles up to that critical ratio do not land on a truncated upper-tail bin.
-    When `return_distribution=False`, the maximum value in the `service_level` column is
-    used automatically.
-
-    Where it is used
-    ----------------
-    Exported at the top-level package (`probabilistic_modeling.compute_lead_time_demand`)
-    and used across scripts and tests.
     """
+    from probabilistic_modeling.models.base import BaseForecaster, ProbabilisticForecaster
+
     eff_first = pred_first_period if pred_first_day is None else bool(pred_first_day)
     if isinstance(model_data, ProbabilisticForecaster):
         return model_data.compute_ddlt(
@@ -1899,7 +1945,16 @@ def compute_lead_time_demand(
             period=period,
             max_service_level=max_service_level,
         )
+    if isinstance(model_data, BaseForecaster):
+        raise TypeError(
+            f"{type(model_data).__name__} is a PointForecaster "
+            f"(representation={model_data.forecast_schema().representation!r}) and does not support "
+            "DDLT convolution; pair it with King's formula ('forecast_kings' / 'newsvendor_forecast_kings') "
+            "or use a ProbabilisticForecaster."
+        )
     if model_type in ("glm", "glm_hurdle", "hurdle_glm"):
+        from probabilistic_modeling.models.glm import GLMForecaster
+
         return GLMForecaster(hurdle=(model_type in ("glm_hurdle", "hurdle_glm"))).compute_ddlt(
             ts,
             lead_time=lead_time,
@@ -1914,6 +1969,8 @@ def compute_lead_time_demand(
             max_service_level=max_service_level,
         )
     if model_type == "catboost":
+        from probabilistic_modeling.models.catboost_forecaster import CatBoostQuantileForecaster
+
         return CatBoostQuantileForecaster(quantiles=model_data.quantiles).compute_ddlt(
             ts,
             lead_time=lead_time,

@@ -275,7 +275,7 @@ class CalendarDimension:
         out[f"{prefix}_date"] = anchor_dates.where(has_anchor).to_numpy()
         if matched is not None:
             out[f"{prefix}_matched"] = matched
-        dow = pd.DatetimeIndex(table["date"]).dayofweek.to_numpy()
+        dow = pd.DatetimeIndex(table["date"]).day_of_week.to_numpy()
         a_dow = (np.where(a_int != _NAT_INT, a_int, 0) + 3) % 7  # 1970-01-01 was a Thursday (dayofweek 3)
         out[f"{prefix}_weekday_match"] = ((dow == a_dow) & (a_int != _NAT_INT)).astype(np.int64)
         if "days_to_payday" in table.columns:

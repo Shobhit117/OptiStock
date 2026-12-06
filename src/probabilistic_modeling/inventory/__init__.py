@@ -21,6 +21,17 @@ from probabilistic_modeling.inventory.newsvendor import (
     solve_multi_product_newsvendor_kings,
     solve_packed_newsvendor_matrix,
 )
+from probabilistic_modeling.inventory.policies import (
+    AutoPolicy,
+    ForecastKingsPolicy,
+    KingsPolicy,
+    NewsvendorPolicy,
+    PolicyContext,
+    PrecomputedPolicy,
+    QuantilePolicy,
+    ReplenishmentPolicy,
+    coerce_policy,
+)
 from probabilistic_modeling.inventory.simulation import (
     InventorySimulationResult,
     InventorySimulator,
@@ -32,18 +43,27 @@ from probabilistic_modeling.inventory.simulation import (
 )
 
 __all__ = [
+    "AutoPolicy",
     "DEFAULT_BUDGET_TIGHTNESS_GRID",
     "DEFAULT_DEPARTMENT_PRIORS",
     "DepartmentEconPrior",
     "ECONOMIC_SCENARIOS",
     "EconomicScenarioBundle",
     "EconomicScenarioSpec",
+    "ForecastKingsPolicy",
     "InventorySimulationResult",
     "InventorySimulator",
+    "KingsPolicy",
+    "NewsvendorPolicy",
     "PackedDDLTBundle",
+    "PolicyContext",
+    "PrecomputedPolicy",
+    "QuantilePolicy",
+    "ReplenishmentPolicy",
     "SCENARIO_SPECS",
     "UNCONSTRAINED_BUDGET_SENTINEL",
     "attach_dynamic_economics",
+    "coerce_policy",
     "compute_forecast_kings_target_inventory",
     "compute_kings_target_inventory",
     "compute_simulation_kpis",

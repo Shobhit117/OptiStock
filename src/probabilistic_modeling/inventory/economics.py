@@ -44,6 +44,7 @@ import numpy as np
 import pandas as pd
 
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
+from probabilistic_modeling.time_granularity import TimeGranularity, parse_time_granularity
 from probabilistic_modeling.time_series import classify_demand_regimes
 
 logger = logging.getLogger(__name__)
@@ -241,6 +242,7 @@ class EconomicScenarioBundle:
     sku_economics_df: pd.DataFrame
     store_budgets_df: pd.DataFrame
     summary_df: pd.DataFrame
+    freq: str = "D"
 
     def get_store_budget(self, store_id: str, budget_tightness: float = float("inf")) -> float:
         """
@@ -326,8 +328,8 @@ def _slice_trailing_budget_window(
     period_col: str,
     budget_window: int,
 ) -> pd.DataFrame:
-    """Return rows in the trailing `max(14, budget_window)` periods for integer or timestamp `period_col`."""
-    win = max(14, int(budget_window))
+    """Return rows in the trailing `max(2, budget_window)` periods for integer or timestamp `period_col`."""
+    win = max(2, int(budget_window))
     p_ser = df[period_col]
     if pd.api.types.is_integer_dtype(p_ser.dtype):
         min_period = int(p_ser.max()) - win + 1
@@ -374,35 +376,35 @@ def _compute_causal_reference_budgets(
 
     econ_work = sku_econ_df.copy().reset_index(drop=True)
     exp_lt = _resolve_expected_lead_times(econ_work, lead_time=lead_time, lead_time_keys=lead_time_keys)
-    exposure_days = np.maximum(1, np.rint(exp_lt + float(cycle_time)).astype(np.int64))
-    econ_work["_exposure_days"] = exposure_days
+    exposure_periods = np.maximum(1, np.rint(exp_lt + float(cycle_time)).astype(np.int64))
+    econ_work["_exposure_periods"] = exposure_periods
 
-    days_sorted = np.sort(recent[period_col].unique())
-    n_days = len(days_sorted)
-    day_to_col = pd.Series(np.arange(n_days, dtype=np.int64), index=days_sorted)
+    periods_sorted = np.sort(recent[period_col].unique())
+    n_periods = len(periods_sorted)
+    period_to_col = pd.Series(np.arange(n_periods, dtype=np.int64), index=periods_sorted)
 
     item_keys = econ_work[["store_id", "item_id"]].copy()
     item_keys["_row_idx"] = np.arange(len(econ_work), dtype=np.int64)
     merged = recent.merge(item_keys, on=["store_id", "item_id"], how="inner")
 
-    dem_mat = np.zeros((len(econ_work), n_days), dtype=np.float64)
-    if not merged.empty and n_days > 0:
+    dem_mat = np.zeros((len(econ_work), n_periods), dtype=np.float64)
+    if not merged.empty and n_periods > 0:
         r_idx = merged["_row_idx"].to_numpy(dtype=np.int64)
-        c_idx = day_to_col.reindex(merged[period_col]).to_numpy(dtype=np.int64)
+        c_idx = period_to_col.reindex(merged[period_col]).to_numpy(dtype=np.int64)
         vals = np.maximum(0.0, merged[var_col].fillna(0.0).to_numpy(dtype=np.float64))
         dem_mat[r_idx, c_idx] = vals
 
-    csum = np.zeros((len(econ_work), n_days + 1), dtype=np.float64)
+    csum = np.zeros((len(econ_work), n_periods + 1), dtype=np.float64)
     np.cumsum(dem_mat, axis=1, out=csum[:, 1:])
 
     alphas = np.clip(econ_work["unconstrained_crit_fractile"].to_numpy(dtype=np.float64), 0.0, 1.0)
     q_ref = np.zeros(len(econ_work), dtype=np.int64)
 
-    for m_len in np.unique(exposure_days):
-        mask = exposure_days == m_len
+    for m_len in np.unique(exposure_periods):
+        mask = exposure_periods == m_len
         idx_rows = np.flatnonzero(mask)
-        eff_m = int(min(int(m_len), max(1, n_days)))
-        # Rolling eff_m-day sums across trailing training window: shape (len(idx_rows), n_windows)
+        eff_m = int(min(int(m_len), max(1, n_periods)))
+        # Rolling eff_m-period sums across trailing training window: shape (len(idx_rows), n_windows)
         win_sums = csum[idx_rows, eff_m:] - csum[idx_rows, :-eff_m]
         if int(m_len) > eff_m and eff_m > 0:
             win_sums = win_sums * (float(m_len) / float(eff_m))
@@ -467,6 +469,7 @@ def summarize_economic_scenario(sku_econ_df: pd.DataFrame) -> pd.DataFrame:
         if g.empty:
             continue
         cf = g["unconstrained_crit_fractile"].to_numpy(dtype=np.float64)
+        p_rate_col = "period_holding_rate" if "period_holding_rate" in g.columns else "daily_holding_rate"
         rows.append(
             {
                 "economic_scenario": str(g["economic_scenario"].iloc[0]),
@@ -478,6 +481,7 @@ def summarize_economic_scenario(sku_econ_df: pd.DataFrame) -> pd.DataFrame:
                 "purchase_cost_median": round(float(g["purchase_cost"].median()), 3),
                 "gross_margin_mean": round(float(g["gross_margin_ref"].mean()), 4),
                 "gross_margin_std": round(float(g["gross_margin_ref"].std(ddof=0)), 4),
+                "period_holding_rate_mean": round(float(g[p_rate_col].mean()), 6),
                 "daily_holding_rate_mean": round(float(g["daily_holding_rate"].mean()), 4),
                 "unit_holding_cost_mean": round(float(g["unit_holding_cost"].mean()), 4),
                 "shortage_penalty_mean": round(float(g["shortage_penalty"].mean()), 4),
@@ -552,6 +556,7 @@ def _prepare_causal_inputs(
     price_is_log1p: bool,
     period_col: str,
     var_col: str,
+    freq: str | TimeGranularity = "D",
     *,
     train_end_day: Any = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -584,6 +589,7 @@ def _prepare_causal_inputs(
         ts_id_cols=["store_id", "item_id"],
         period_col=period_col,
         var_col=var_col,
+        freq=freq,
     )
     mean_dem = (
         sales_train.groupby(["store_id", "item_id"], observed=True, as_index=False)[var_col]
@@ -680,6 +686,7 @@ def generate_economic_scenario(
     homogeneous_fractile: float | None = None,
     period_col: str = "day",
     var_col: str = "demand",
+    freq: str | TimeGranularity = "D",
     _precomputed_inputs: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] | None = None,
     *,
     train_end_day: Any = None,
@@ -704,9 +711,11 @@ def generate_economic_scenario(
         (supports integer period indices and timestamps; ``train_end_day`` is accepted as a
         backward-compatible keyword alias).
     cycle_time : int, default 1
-        Replenishment review period ``R >= 1`` used to set ``salvage_value = max(0, c - h * R)``.
+        Replenishment review period ``R >= 1`` (in native panel periods) used to set
+        ``salvage_value = max(0, c - h * R)``.
     lead_time : DiscreteDistribution | dict | int | float, default 2
-        Replenishment lead-time specification used to calibrate causal store reference budgets.
+        Replenishment lead-time specification (in native panel periods) used to calibrate causal
+        store reference budgets.
     lead_time_keys : list[str], optional
         Columns mapping items to ``lead_time`` when ``lead_time`` is a dictionary.
     budget_window : int, default 56
@@ -717,6 +726,11 @@ def generate_economic_scenario(
         Set ``True`` if ``prices_df['sell_price']`` was previously transformed with ``np.log1p``.
     homogeneous_fractile : float, optional
         Optional override for the target critical fractile when ``scenario='homogeneous_control'``.
+    freq : str | TimeGranularity, default "D"
+        Time granularity of the panel (e.g. ``"D"``, ``"h"``, ``"W"``, ``"MS"``, ``"step"``).
+        Daily department holding-rate priors are automatically converted to per-period rates via
+        ``1 / periods_per_day`` for non-daily calendar frequencies so ``unit_holding_cost`` is
+        expressed per native panel period.
 
     Returns
     -------
@@ -727,6 +741,7 @@ def generate_economic_scenario(
     if int(cycle_time) < 1:
         raise ValueError("'cycle_time' must be >= 1.")
 
+    gran = parse_time_granularity(freq)
     spec = SCENARIO_SPECS[scenario]
     rng = np.random.default_rng(int(seed))
 
@@ -746,6 +761,7 @@ def generate_economic_scenario(
             price_is_log1p=price_is_log1p,
             period_col=period_col,
             var_col=var_col,
+            freq=gran,
         )
 
     n_unique_skus = len(sku_table)
@@ -842,10 +858,21 @@ def generate_economic_scenario(
         # Ensure strictly purch_cost < p_ref even for tiny sub-$0.25 items:
         purch_cost = np.minimum(purch_cost, 0.92 * p_ref)
 
-    daily_h_rate = econ_df["_sku_holding_rate"].to_numpy(dtype=np.float64)
-    # Cap per-cycle holding rate at 0.95 / R so salvage_value = c - h * R stays strictly positive (> 0.05 * c):
-    daily_h_rate = np.clip(daily_h_rate, 1e-5, 0.95 / float(cycle_time))
-    unit_hold_cost = purch_cost * daily_h_rate
+    is_homogeneous = (spec.homogeneous_fractile is not None) or (homogeneous_fractile is not None)
+    raw_h_rate = econ_df["_sku_holding_rate"].to_numpy(dtype=np.float64)
+    if is_homogeneous:
+        # Homogeneous control solved r_hold directly per native period so cycle holding matches target_alpha:
+        min_p_rate = 1e-5 if (gran.is_daily or gran.is_step) else min(1e-5, 1e-5 / max(1.0, gran.periods_per_day))
+        period_h_rate = np.clip(raw_h_rate, min_p_rate, 0.95 / float(cycle_time))
+        daily_h_rate = period_h_rate * (gran.periods_per_day if not gran.is_step else 1.0)
+    else:
+        # Department priors specify daily holding rates; rescale to per-period rates for non-daily frequencies:
+        rate_scale = (1.0 / gran.periods_per_day) if (not gran.is_daily and not gran.is_step) else 1.0
+        min_p_rate = 1e-5 * min(1.0, rate_scale)
+        period_h_rate = np.clip(raw_h_rate * rate_scale, min_p_rate, 0.95 / float(cycle_time))
+        daily_h_rate = period_h_rate / rate_scale
+
+    unit_hold_cost = purch_cost * period_h_rate
     salvage_val = np.maximum(0.0, purch_cost - unit_hold_cost * float(cycle_time))
     salvage_val = np.minimum(salvage_val, purch_cost * (1.0 - 1e-6))
 
@@ -858,6 +885,7 @@ def generate_economic_scenario(
 
     econ_df["gross_margin_ref"] = (p_ref - purch_cost) / p_ref
     econ_df["purchase_cost"] = purch_cost
+    econ_df["period_holding_rate"] = period_h_rate
     econ_df["daily_holding_rate"] = daily_h_rate
     econ_df["unit_holding_cost"] = unit_hold_cost
     econ_df["salvage_value"] = salvage_val
@@ -906,6 +934,7 @@ def generate_economic_scenario(
         sku_economics_df=econ_df,
         store_budgets_df=budgets_df,
         summary_df=summary_df,
+        freq=gran.freq,
     )
 
 
@@ -918,16 +947,16 @@ def attach_dynamic_economics(
     period_col: str = "day",
 ) -> pd.DataFrame:
     """
-    Join SKU-store unit economics and M5 dynamic ``sell_price`` onto forecast / simulation rows.
+    Join SKU-store unit economics and dynamic ``sell_price`` onto forecast / simulation rows.
 
     How dynamic pricing is handled
     ------------------------------
     1. If ``prices_df`` is provided (with ``('store_id', 'item_id', period_col, 'sell_price')``),
-       joins the exact day-level dynamic ``sell_price`` onto ``df``. Otherwise uses existing
+       joins the exact period-level dynamic ``sell_price`` onto ``df``. Otherwise uses existing
        ``df['sell_price']`` (converting via ``np.expm1`` when ``price_is_log1p=True``).
     2. Missing or zero pre-launch prices fall back cleanly to the SKU-store causal ``sell_price_ref``.
     3. Recomputes ``salvage_value = max(0, purchase_cost - unit_holding_cost * cycle_time)`` for the
-       requested ``cycle_time`` and records each row's daily ``dynamic_crit_fractile``.
+       requested ``cycle_time`` and records each row's per-period ``dynamic_crit_fractile``.
     """
     if int(cycle_time) < 1:
         raise ValueError("'cycle_time' must be >= 1.")
@@ -940,6 +969,7 @@ def attach_dynamic_economics(
             "item_id",
             "sell_price_ref",
             "purchase_cost",
+            "period_holding_rate",
             "daily_holding_rate",
             "unit_holding_cost",
             "salvage_value",
@@ -1021,6 +1051,7 @@ def generate_economic_scenario_suite(
     price_is_log1p: bool = False,
     period_col: str = "day",
     var_col: str = "demand",
+    freq: str | TimeGranularity = "D",
     *,
     train_end_day: Any = None,
 ) -> dict[tuple[str, int], EconomicScenarioBundle]:
@@ -1029,6 +1060,7 @@ def generate_economic_scenario_suite(
     Precomputes causal training statistics once across all ``(scenario, seed)`` combinations.
     """
     eff_cutoff = train_end_day if train_end_day is not None else train_end_period
+    gran = parse_time_granularity(freq)
     precomputed = _prepare_causal_inputs(
         sales_df=sales_df,
         prices_df=prices_df,
@@ -1037,6 +1069,7 @@ def generate_economic_scenario_suite(
         price_is_log1p=price_is_log1p,
         period_col=period_col,
         var_col=var_col,
+        freq=gran,
     )
     bundles: dict[tuple[str, int], EconomicScenarioBundle] = {}
     for scen in scenarios:
@@ -1055,6 +1088,7 @@ def generate_economic_scenario_suite(
                 price_is_log1p=price_is_log1p,
                 period_col=period_col,
                 var_col=var_col,
+                freq=gran,
                 _precomputed_inputs=precomputed,
             )
     return bundles

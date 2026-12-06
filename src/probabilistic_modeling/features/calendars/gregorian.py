@@ -112,7 +112,7 @@ class GregorianCalendar(CalendarSource):
     def build(self, dates: pd.DatetimeIndex) -> pd.DataFrame:
         dates = pd.DatetimeIndex(dates).normalize()
         out = pd.DataFrame({"date": dates})
-        dow = dates.dayofweek.to_numpy()
+        dow = dates.day_of_week.to_numpy()
         out["day_of_week"] = dow.astype(np.int64)
         out["is_weekend"] = np.isin(dow, self.weekend_days).astype(np.int64)
         dom = dates.day.to_numpy()
@@ -121,7 +121,7 @@ class GregorianCalendar(CalendarSource):
         out["quarter"] = dates.quarter.to_numpy().astype(np.int64)
         out["year"] = dates.year.to_numpy().astype(np.int64)
         out["week_of_year"] = dates.isocalendar().week.to_numpy().astype(np.int64)
-        doy = dates.dayofyear.to_numpy().astype(np.float64)
+        doy = dates.day_of_year.to_numpy().astype(np.float64)
         out["day_of_year"] = doy.astype(np.int64)
         year_len = np.where(dates.is_leap_year, 366.0, 365.0)
         for k in range(1, self.fourier_order + 1):

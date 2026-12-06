@@ -42,7 +42,7 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Any, TYPE_CHECKING
+from typing import Any, Sequence, TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -55,18 +55,23 @@ from probabilistic_modeling.distributions.quantile import (
     rearrange_quantiles,
     validate_quantile_levels,
 )
+from probabilistic_modeling.models.base import (
+    ProbabilisticForecaster,
+    _apply_ddlt_across_groups,
+    register_forecaster,
+)
 from probabilistic_modeling.models.catboost_quantile import (
     GLOBAL_MODEL_KEY,
     HorizonStackSpec,
     build_stacked_horizon_frame,
-    quantile_col_name,
     stacked_fit_valid_indices,
 )
-from probabilistic_modeling.models.forecasters import (
-    ProbabilisticForecaster,
-    _apply_ddlt_across_groups,
-    compute_forecasting_metrics,
+from probabilistic_modeling.models.contracts import (
+    ForecastRepresentation,
+    ForecastSchema,
+    quantile_col_name,
 )
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
 
 if TYPE_CHECKING:
     from probabilistic_modeling.time_series import DiscreteTimeSeries
@@ -833,6 +838,7 @@ class XGBoostQuantileModel:
         return obj
 
 
+@register_forecaster("xgboost")
 class XGBoostQuantileForecaster(ProbabilisticForecaster):
     """
     GPU-accelerated Single Global Multi-Horizon XGBoost quantile forecaster (`reg:quantileerror`).
@@ -909,6 +915,20 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         self.target_transform = str(target_transform).strip().lower()
         self.anchor_col = anchor_col
         self.model: XGBoostQuantileModel | None = None
+
+    def forecast_schema(self, target_cols: Sequence[str] | None = None) -> ForecastSchema:
+        targets = (
+            tuple(target_cols)
+            if target_cols is not None
+            else tuple(self.model.target_cols if self.model is not None else self.target_cols_)
+        )
+        q_levels = self.model.quantiles if self.model is not None else self.quantiles
+        return ForecastSchema(
+            target_cols=targets,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=q_levels,
+            forecaster_type=self.forecaster_type,
+        )
 
     def _resolve_velocity_col(self) -> str | None:
         if not self.velocity_tiers:
@@ -1176,18 +1196,25 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
                             xgb_bundle, group_df, h_num_cols, h_cat_cols
                         )
 
+        schema = ForecastSchema(
+            target_cols=xgb_container.target_cols,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=xgb_container.quantiles,
+            forecaster_type=self.forecaster_type,
+        )
         new_cols = {}
         for target, arr in preds.items():
-            for j, col in enumerate(xgb_container.quantile_cols(target)):
+            for j, col in enumerate(schema.quantile_cols(target)):
                 new_cols[col] = arr[:, j]
             mu = np.full(len(arr), np.nan)
             valid = ~np.isnan(arr).any(axis=1)
             if np.any(valid):
                 mu[valid] = quantiles_to_mean(levels, arr[valid], self.tol)
-            new_cols[f"{target}_mu"] = mu
+            new_cols[schema.mean_col(target)] = mu
         test_data = pd.concat([test_data, pd.DataFrame(new_cols, index=test_data.index)], axis=1)
 
-        compute_forecasting_metrics(test_data, target_cols, [f"{target}_mu" for target in xgb_container.target_cols])
+        compute_forecasting_metrics(test_data, target_cols, schema.mean_cols(xgb_container.target_cols))
+        schema.attach(test_data)
         logger.info("XGBoost predictions and distribution means completed in %.2fs", time.perf_counter() - t0)
         return test_data
 
@@ -1218,15 +1245,13 @@ class XGBoostQuantileForecaster(ProbabilisticForecaster):
         if xgb_container is None:
             raise ValueError("XGBoostQuantileForecaster has not been fitted yet.")
 
-        expected_q_cols = [
-            col for target in xgb_container.target_cols for col in xgb_container.quantile_cols(target)
-        ]
-        if (
-            df is not None
-            and period is None
-            and expected_q_cols
-            and all(c in df.columns for c in expected_q_cols)
-        ):
+        schema = ForecastSchema(
+            target_cols=xgb_container.target_cols,
+            representation=ForecastRepresentation.QUANTILES,
+            quantiles=xgb_container.quantiles,
+            forecaster_type=self.forecaster_type,
+        )
+        if df is not None and period is None and schema.has_predictions(df):
             predictions = df.copy()
         else:
             predictions = self.predict(ts, df=df, model=xgb_container, period=period)

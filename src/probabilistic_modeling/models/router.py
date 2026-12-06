@@ -31,13 +31,12 @@ import pandas as pd
 
 from probabilistic_modeling.distributions.discrete import DiscreteDistribution
 from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES, validate_quantile_levels
+from probabilistic_modeling.models.base import ProbabilisticForecaster, register_forecaster
 from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
-from probabilistic_modeling.models.forecasters import (
-    GLMForecaster,
-    ProbabilisticForecaster,
-    compute_forecasting_metrics,
-    load_forecaster,
-)
+from probabilistic_modeling.models.contracts import ForecastRepresentation, ForecastSchema
+from probabilistic_modeling.models.glm import GLMForecaster
+from probabilistic_modeling.models.io import load_forecaster
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
 
 if TYPE_CHECKING:
     from probabilistic_modeling.time_series import DiscreteTimeSeries
@@ -126,6 +125,7 @@ def _dense_history_to_frame(hist) -> pd.DataFrame:
     return pd.DataFrame(data)
 
 
+@register_forecaster("regime_router")
 class RegimeRouterForecaster(ProbabilisticForecaster):
     """
     Hybrid forecaster that routes series by Syntetos-Boylan-Croston (SBC) demand regime
@@ -182,6 +182,15 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
             if intermittent_forecaster is not None
             else EmpiricalQuantileForecaster(quantiles=self.quantiles, method="trailing", window=56)
         )
+        for role_name, branch in (
+            ("primary_forecaster", self.primary_forecaster),
+            ("intermittent_forecaster", self.intermittent_forecaster),
+        ):
+            if not isinstance(branch, ProbabilisticForecaster):
+                raise TypeError(
+                    f"RegimeRouterForecaster '{role_name}' must be a ProbabilisticForecaster "
+                    f"supporting predictive distributions and DDLT, got {type(branch).__name__}."
+                )
         self.intermittent_regime_codes_: set[int] = _normalize_regime_codes(intermittent_regimes)
         self.intermittent_regimes = tuple(intermittent_regimes)
         if intermittent_zero_threshold is not None and not (0.0 <= float(intermittent_zero_threshold) <= 1.0):
@@ -195,6 +204,22 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
         self.routing_table_: pd.DataFrame | None = None
         self.routing_summary_: dict[str, int] = {}
         self._fitted_branches: set[str] = set()
+
+    def forecast_schema(self, target_cols: Sequence[str] | None = None) -> ForecastSchema:
+        targets = tuple(target_cols) if target_cols is not None else tuple(self.target_cols_)
+        prim_rep = self.primary_forecaster.forecast_schema(targets).representation
+        int_rep = self.intermittent_forecaster.forecast_schema(targets).representation
+        return ForecastSchema(
+            target_cols=targets,
+            representation=ForecastRepresentation.HYBRID,
+            quantiles=self.quantiles if self.populate_quantiles else (),
+            forecaster_type=self.forecaster_type,
+            route_col="model_route",
+            route_representations={
+                "primary": prim_rep,
+                "intermittent": int_rep,
+            },
+        )
 
     def fit(
         self,
@@ -363,24 +388,23 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
 
         if np.any(prim_mask):
             prim_pred = self.primary_forecaster.predict(df=work.loc[prim_mask].copy())
-            prim_pred["_pit_use_quantiles"] = self.primary_forecaster.forecaster_type != "glm"
             if self.populate_quantiles:
                 prim_pred = populate_model_quantiles(prim_pred, target_cols, quantiles=self.quantiles)
             parts.append(prim_pred)
 
         if np.any(int_mask):
             int_pred = self.intermittent_forecaster.predict(df=work.loc[int_mask].copy())
-            int_pred["_pit_use_quantiles"] = self.intermittent_forecaster.forecaster_type != "glm"
             if self.populate_quantiles:
                 int_pred = populate_model_quantiles(int_pred, target_cols, quantiles=self.quantiles)
             parts.append(int_pred)
 
         combined = pd.concat(parts, axis=0, ignore_index=True)
-        combined.sort_values("_router_orig_pos", inplace=True, ignore_index=True)
-        combined.drop(columns=["_router_orig_pos"], inplace=True)
+        combined = combined.sort_values("_router_orig_pos", ignore_index=True).drop(columns=["_router_orig_pos"])
 
+        schema = self.forecast_schema(target_cols=target_cols)
         if all(t in combined.columns for t in target_cols):
-            compute_forecasting_metrics(combined, target_cols, [f"{t}_mu" for t in target_cols])
+            compute_forecasting_metrics(combined, target_cols, schema.mean_cols(target_cols))
+        schema.attach(combined)
         return combined
 
     def compute_ddlt(
@@ -450,8 +474,7 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
             )
 
         combined = pd.concat(parts, axis=0, ignore_index=True)
-        combined.sort_values("_router_orig_pos", inplace=True, ignore_index=True)
-        combined.drop(columns=["_router_orig_pos"], inplace=True)
+        combined = combined.sort_values("_router_orig_pos", ignore_index=True).drop(columns=["_router_orig_pos"])
         return combined
 
     def save(self, out_dir: Path | str) -> Path:
@@ -483,8 +506,9 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
                 and isinstance(self.intermittent_forecaster, EmpiricalQuantileForecaster)
                 and self.intermittent_forecaster.history_ is not None
             ):
-                hist_df = _dense_history_to_frame(self.intermittent_forecaster.history_)
-                hist_df.rename(columns={"demand": self.intermittent_forecaster.var_col_}, inplace=True)
+                hist_df = _dense_history_to_frame(self.intermittent_forecaster.history_).rename(
+                    columns={"demand": self.intermittent_forecaster.var_col_}
+                )
                 hist_df.to_csv(out_path / "intermittent_history.csv", index=False)
         return out_path
 

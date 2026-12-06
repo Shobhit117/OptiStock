@@ -46,10 +46,12 @@ from probabilistic_modeling.models.catboost_quantile import (
     build_stacked_horizon_frame,
     stacked_fit_valid_indices,
 )
-from probabilistic_modeling.models.forecasters import (
-    ProbabilisticForecaster,
-    compute_forecasting_metrics,
+from probabilistic_modeling.models.base import (
+    PointForecaster,
+    register_forecaster,
 )
+from probabilistic_modeling.models.contracts import ForecastRepresentation, ForecastSchema
+from probabilistic_modeling.models.metrics import compute_forecasting_metrics
 from probabilistic_modeling.models.xgboost_quantile import (
     _select_anchor_column,
     prepare_xgboost_features,
@@ -570,7 +572,8 @@ class XGBoostMeanModel:
         return obj
 
 
-class XGBoostMeanForecaster(ProbabilisticForecaster):
+@register_forecaster("xgboost_mean")
+class XGBoostMeanForecaster(PointForecaster):
     """
     GPU-accelerated Single Global Multi-Horizon XGBoost Conditional Mean Forecaster.
 
@@ -840,18 +843,17 @@ class XGBoostMeanForecaster(ProbabilisticForecaster):
                 for h_i, target in enumerate(stack_spec.target_cols):
                     preds_mu[target][idx] = stacked_mu[h_i * m_rows : (h_i + 1) * m_rows]
 
-        new_cols = {f"{target}_mu": arr for target, arr in preds_mu.items()}
+        schema = ForecastSchema(
+            target_cols=xgb_container.target_cols,
+            representation=ForecastRepresentation.POINT,
+            forecaster_type=self.forecaster_type,
+        )
+        new_cols = {schema.mean_col(target): arr for target, arr in preds_mu.items()}
         test_data = pd.concat([test_data, pd.DataFrame(new_cols, index=test_data.index)], axis=1)
-        compute_forecasting_metrics(test_data, target_cols, [f"{target}_mu" for target in xgb_container.target_cols])
+        compute_forecasting_metrics(test_data, target_cols, schema.mean_cols(xgb_container.target_cols))
+        schema.attach(test_data)
         logger.info("XGBoost Mean predictions completed in %.2fs", time.perf_counter() - t0)
         return test_data
-
-    def compute_ddlt(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
-        raise NotImplementedError(
-            "XGBoostMeanForecaster predicts conditional expectations (<target>_mu) only; "
-            "pair it with King's formula ('forecast_kings' / 'newsvendor_forecast_kings') "
-            "or use XGBoostQuantileForecaster for full DDLT discrete convolution."
-        )
 
     def save(self, out_dir: Path | str, prefix: str = "xgboost_mean") -> Path:
         if self.model is None:

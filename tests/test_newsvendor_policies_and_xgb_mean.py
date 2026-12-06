@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 import pandas as pd
+import pytest
 from scipy.special import ndtri
 
 from probabilistic_modeling import (
@@ -228,6 +229,7 @@ def test_kings_newsvendor_matches_homogeneous_fixed_quantile_and_respects_budget
 
 
 def test_xgboost_mean_forecaster_fit_predict_save_load_and_newsvendor_sim(tmp_path: Path):
+    pytest.importorskip("xgboost")
     rng = np.random.default_rng(2026)
     sales_rows = []
     price_rows = []

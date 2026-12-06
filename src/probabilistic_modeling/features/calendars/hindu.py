@@ -177,7 +177,7 @@ def sunrise_sunset_jd(dates: pd.DatetimeIndex, lat: float, lon: float) -> tuple[
     Approximate sunrise and sunset Julian Days (UTC) for local civil ``dates`` at (``lat``, ``lon``)
     using the NOAA equation-of-time / declination approximation (refraction-corrected 90.833 deg zenith).
     """
-    doy = dates.dayofyear.to_numpy().astype(np.float64)
+    doy = dates.day_of_year.to_numpy().astype(np.float64)
     gamma = 2.0 * np.pi / 365.0 * (doy - 1.0)
     eqtime = 229.18 * (
         0.000075 + 0.001868 * np.cos(gamma) - 0.032077 * np.sin(gamma)

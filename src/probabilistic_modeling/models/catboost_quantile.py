@@ -882,12 +882,7 @@ def predict_catboost_quantile(
     return rearrange_quantiles(np.atleast_2d(pred).reshape(len(df), -1))
 
 
-def quantile_col_name(target_col: str, level: float) -> str:
-    """
-    Canonical column name ``f"{target_col}_q{level:g}"`` (e.g. ``"target_t_plus_0_q0.95"``)
-    used to store predicted quantiles in DataFrames across all quantile forecasters and DDLT.
-    """
-    return f"{target_col}_q{level:g}"
+from probabilistic_modeling.models.contracts import quantile_col_name
 
 
 @dataclass

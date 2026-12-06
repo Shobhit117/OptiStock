@@ -580,7 +580,7 @@ def _attach(
             _register(col, h, categorical)
     drop = [c for c in new_cols if c in ts.df.columns]
     if drop:
-        ts.df.drop(columns=drop, inplace=True)
+        ts.df = ts.df.drop(columns=drop)
     ts.df = pd.concat([ts.df, pd.DataFrame(new_cols, index=ts.df.index)], axis=1)
     return created
 
@@ -1226,7 +1226,7 @@ def _attach_strided_slot_means(
 
     drop = [c for c in new_cols if c in ts.df.columns]
     if drop:
-        ts.df.drop(columns=drop, inplace=True)
+        ts.df = ts.df.drop(columns=drop)
     if new_cols:
         ts.df = pd.concat([ts.df, pd.DataFrame(new_cols, index=ts.df.index)], axis=1)
     return created
@@ -1334,7 +1334,7 @@ class IntradayFeatureBlock(FeatureBlock):
             created += _attach(ts, grid, f"tod_sin_{k}", np.sin(ang)[None, :], None, align, False)
             created += _attach(ts, grid, f"tod_cos_{k}", np.cos(ang)[None, :], None, align, False)
 
-        dow = ts_idx.dayofweek.to_numpy().astype(np.float64)
+        dow = ts_idx.day_of_week.to_numpy().astype(np.float64)
         sec_of_week = dow * 86400.0 + sec_of_day
         for k in range(1, self.weekly_fourier_order + 1):
             w_ang = 2.0 * np.pi * float(k) * sec_of_week / (7.0 * 86400.0)

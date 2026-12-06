@@ -1,42 +1,79 @@
-"""Probabilistic forecasters (grouped count GLMs, global multi-horizon CatBoost, SBC regime router, empirical baseline, and legacy models)."""
-from probabilistic_modeling.models.forecasters import (
-    CatBoostQuantileForecaster,
-    GLMForecaster,
+"""
+Forecasting models, typed forecast contracts, and registry-backed persistence (`probabilistic_modeling.models`).
+
+Heavy model backends (`glm`, `catboost`, `xgboost`, `router`) are lazily imported via PEP 562
+``__getattr__`` so importing ``probabilistic_modeling.models.base`` or ``contracts`` remains
+instantaneous and dependency-free.
+"""
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+from probabilistic_modeling.models.base import (
+    BaseForecaster,
+    PointForecaster,
     ProbabilisticForecaster,
+    get_forecaster_class,
+    register_forecaster,
+    registered_forecasters,
+)
+from probabilistic_modeling.models.contracts import (
+    ForecastRepresentation,
+    ForecastSchema,
+    quantile_col_name,
+)
+from probabilistic_modeling.models.io import load_forecaster
+from probabilistic_modeling.models.metrics import (
     compute_forecasting_metrics,
     evaluate_quantile_forecasts,
-    load_forecaster,
-)
-from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
-from probabilistic_modeling.models.catboost_count import CatBoostCountForecaster
-from probabilistic_modeling.models.legacy import (
-    LegacyCatBoostQuantileForecaster,
-    LegacyPerHorizonCatBoostForecaster,
-)
-from probabilistic_modeling.models.router import RegimeRouterForecaster
-from probabilistic_modeling.models.xgboost_mean import (
-    XGBoostMeanForecaster,
-    XGBoostMeanModel,
-)
-from probabilistic_modeling.models.xgboost_quantile import (
-    XGBoostQuantileForecaster,
-    XGBoostQuantileModel,
 )
 
+_LAZY_MODEL_EXPORTS: dict[str, str] = {
+    "EmpiricalQuantileForecaster": "baseline",
+    "CatBoostCountForecaster": "catboost_count",
+    "CatBoostQuantileForecaster": "catboost_forecaster",
+    "GLMForecaster": "glm",
+    "GLMModel": "glm",
+    "load_glm_model_data": "glm",
+    "predict_glm": "glm",
+    "train_glm": "glm",
+    "train_single_glm": "glm",
+    "LegacyCatBoostQuantileForecaster": "legacy",
+    "LegacyPerHorizonCatBoostForecaster": "legacy",
+    "RegimeRouterForecaster": "router",
+    "XGBoostMeanForecaster": "xgboost_mean",
+    "XGBoostMeanModel": "xgboost_mean",
+    "XGBoostQuantileForecaster": "xgboost_quantile",
+    "XGBoostQuantileModel": "xgboost_quantile",
+}
+
 __all__ = [
-    "CatBoostCountForecaster",
-    "CatBoostQuantileForecaster",
-    "EmpiricalQuantileForecaster",
-    "GLMForecaster",
-    "LegacyCatBoostQuantileForecaster",
-    "LegacyPerHorizonCatBoostForecaster",
+    "BaseForecaster",
+    "ForecastRepresentation",
+    "ForecastSchema",
+    "PointForecaster",
     "ProbabilisticForecaster",
-    "RegimeRouterForecaster",
-    "XGBoostMeanForecaster",
-    "XGBoostMeanModel",
-    "XGBoostQuantileForecaster",
-    "XGBoostQuantileModel",
     "compute_forecasting_metrics",
     "evaluate_quantile_forecasts",
+    "get_forecaster_class",
     "load_forecaster",
+    "quantile_col_name",
+    "register_forecaster",
+    "registered_forecasters",
+    *sorted(_LAZY_MODEL_EXPORTS),
 ]
+
+
+def __getattr__(name: str) -> Any:
+    submod = _LAZY_MODEL_EXPORTS.get(name)
+    if submod is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = importlib.import_module(f".{submod}", __name__)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_MODEL_EXPORTS))
