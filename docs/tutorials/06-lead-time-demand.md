@@ -13,7 +13,7 @@ When you place a replenishment order today, it does not arrive instantaneously â
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,

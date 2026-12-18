@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostQuantileForecaster,
     DiscreteDistribution,
     DiscreteTimeSeries,
@@ -32,7 +32,7 @@ from probabilistic_modeling import (
     resolve_target_inventory,
     simulate_inventory,
 )
-from probabilistic_modeling.models.catboost_quantile import quantile_col_name
+from opti_stock.models.catboost_quantile import quantile_col_name
 
 
 def test_post_first_sale_sbc_classification_ignores_pre_launch_zeros():
@@ -470,8 +470,8 @@ def test_hurdle_glm_stabilizes_collinear_and_tiny_positive_subgroups():
     Regression test for Hurdle GLM Stage-1/Stage-2 slope explosion on small or collinear
     lumpy subgroups (e.g. `n_pos ~ 25` with nearly-collinear `rolling_mean_28` and `zero_freq_28`).
     """
-    from probabilistic_modeling.models.forecasters import train_single_glm
-    from probabilistic_modeling.time_series import predict_glm
+    from opti_stock.models.forecasters import train_single_glm
+    from opti_stock.time_series import predict_glm
 
     rng = np.random.default_rng(77)
     n_train = 400

@@ -14,7 +14,7 @@ Reference for Demand During Lead Time (DDLT) computation, target-inventory polic
 
 ## 1. DDLT computation (`compute_lead_time_demand` & `DDLTCalculator`)
 
-Sources: [`time_series.py`](../../src/probabilistic_modeling/time_series.py), [`ddlt.py`](../../src/probabilistic_modeling/ddlt.py)
+Sources: [`time_series.py`](../../src/opti_stock/time_series.py), [`ddlt.py`](../../src/opti_stock/ddlt.py)
 
 `compute_lead_time_demand(ts, model_data, lead_time, lead_time_keys, cycle_time, ...)` dispatches to `forecaster.compute_ddlt(...)` and propagates daily/periodic forecast distributions through a stochastic lead time $L$ plus a deterministic review period $R$ (`cycle_time`).
 
@@ -36,7 +36,7 @@ Sources: [`time_series.py`](../../src/probabilistic_modeling/time_series.py), [`
 
 ## 2. Target-inventory policies (`ReplenishmentPolicy` & `resolve_target_inventory`)
 
-Sources: [`inventory/policies.py`](../../src/probabilistic_modeling/inventory/policies.py), [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py)
+Sources: [`inventory/policies.py`](../../src/opti_stock/inventory/policies.py), [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py)
 
 Target order-up-to levels `target_inventory` can be configured cleanly with composable `ReplenishmentPolicy` strategy objects (recommended) or legacy string names:
 
@@ -56,7 +56,7 @@ Target order-up-to levels `target_inventory` can be configured cleanly with comp
 
 ## 3. Multi-product newsvendor solvers
 
-Source: [`inventory/newsvendor.py`](../../src/probabilistic_modeling/inventory/newsvendor.py)
+Source: [`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py)
 
 - **`solve_multi_product_newsvendor(demand_distributions, selling_price, purchase_cost, shortage_penalty, available_budget, salvage_value=None, quantile_rounding="ceil")`**: solves the Lagrangian relaxation over shadow price $k \ge 0$ via bisection so total procurement spend $\sum_i c_i q_i(k) \le B$.
 - **`solve_multi_product_newsvendor_kings(...)`**: identical Lagrangian interface backed by King's Gaussian DDLT moments $(\mu_D, \sigma_D)$ for fair apples-to-apples comparisons against exact DDLT newsvendor.
@@ -68,7 +68,7 @@ See [Inventory Math](../theory/inventory-math.md) for the complete Lagrangian de
 
 ## 4. Multi-period inventory simulation (`InventorySimulator` / `simulate_inventory`)
 
-Source: [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py)
+Source: [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py)
 
 `simulate_inventory(...)` wraps `InventorySimulator(...).run(...)` and executes Numba-parallel (`prange`) replenishment trajectories. On each period $t$:
 

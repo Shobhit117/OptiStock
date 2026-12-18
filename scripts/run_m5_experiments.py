@@ -3,7 +3,7 @@ Multi-Section M5 Forecasting Benchmark: Multi-Quantile WMAPE & PIT Evaluation.
 
 What this script does
 ---------------------
-Trains and evaluates all 5 probabilistic forecasters implemented in ``probabilistic_modeling``
+Trains and evaluates all 5 probabilistic forecasters implemented in ``opti_stock``
 across multiple temporal sections of the M5 dataset (by default: 1-year training windows
 ``train_days=365`` forecasting the next ``test_days=14`` days):
 
@@ -47,11 +47,11 @@ import numpy as np
 import pandas as pd
 
 try:  # allow running from the repository root without `pip install -e .`
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostCountForecaster,
     CatBoostQuantileForecaster,
     DEFAULT_QUANTILES,
@@ -72,7 +72,7 @@ from probabilistic_modeling import (
     populate_model_quantiles,
     setup_logging,
 )
-from probabilistic_modeling.evaluation.ddlt_calibration import DEFAULT_CALIBRATION_LEVELS
+from opti_stock.evaluation.ddlt_calibration import DEFAULT_CALIBRATION_LEVELS
 
 ALL_MODELS = (
     "glm",

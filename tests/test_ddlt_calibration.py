@@ -10,11 +10,11 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution
-from probabilistic_modeling.evaluation import evaluate_ddlt_calibration
-from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
-from probabilistic_modeling.models.catboost_quantile import quantile_col_name
-from probabilistic_modeling.models.forecasters import load_forecaster
+from opti_stock.distributions.discrete import DiscreteDistribution
+from opti_stock.evaluation import evaluate_ddlt_calibration
+from opti_stock.models.baseline import EmpiricalQuantileForecaster
+from opti_stock.models.catboost_quantile import quantile_col_name
+from opti_stock.models.forecasters import load_forecaster
 
 LEAD_TIME = DiscreteDistribution(np.array([0.3, 0.5, 0.2]), 2)  # L in {2, 3, 4}
 CYCLE = 1                                                       # m = L + R in {3, 4, 5}

@@ -12,14 +12,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling.ddlt import (
+from opti_stock.ddlt import (
     DEFAULT_SUPPORT_TOL,
     DDLTCalculator,
     _count_pmf_truncated_numba,
     _hurdle_count_pmf_truncated_numba,
 )
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution
-from probabilistic_modeling.models.forecasters import (
+from opti_stock.distributions.discrete import DiscreteDistribution
+from opti_stock.models.forecasters import (
     CatBoostQuantileForecaster,
     GLMForecaster,
     ProbabilisticForecaster,
@@ -30,7 +30,7 @@ from probabilistic_modeling.models.forecasters import (
     load_forecaster,
     train_single_glm,
 )
-from probabilistic_modeling.time_series import DiscreteTimeSeries, predict_glm
+from opti_stock.time_series import DiscreteTimeSeries, predict_glm
 
 SL_GRID = (0.05, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99)
 
@@ -181,8 +181,8 @@ def test_core_import_does_not_load_matplotlib():
     import sys
 
     code = (
-        "import sys; import probabilistic_modeling.distributions.discrete, probabilistic_modeling.ddlt, "
-        "probabilistic_modeling.inventory.simulation; print('matplotlib' in sys.modules)"
+        "import sys; import opti_stock.distributions.discrete, opti_stock.ddlt, "
+        "opti_stock.inventory.simulation; print('matplotlib' in sys.modules)"
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
                          env={**__import__("os").environ, "PYTHONPATH": "src"})

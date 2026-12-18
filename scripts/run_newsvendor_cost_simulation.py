@@ -42,12 +42,12 @@ import numpy as np
 import pandas as pd
 
 try:  # allow running from repository root without `pip install -e .`
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from probabilistic_modeling import (
+from opti_stock import (
     DDLTCalculator,
     DEFAULT_BUDGET_TIGHTNESS_GRID,
     DEFAULT_QUANTILES,
@@ -64,14 +64,14 @@ from probabilistic_modeling import (
     solve_kings_newsvendor_matrix,
     solve_packed_newsvendor_matrix,
 )
-from probabilistic_modeling.inventory.economics import _prepare_causal_inputs
-from probabilistic_modeling.inventory.simulation import (
+from opti_stock.inventory.economics import _prepare_causal_inputs
+from opti_stock.inventory.simulation import (
     _lead_time_mean_var_vectors,
     _simulate_inventory_trajectory_numba,
     _sum_forecast_over_exposure,
 )
-from probabilistic_modeling.models.forecasters import _apply_ddlt_across_groups
-from probabilistic_modeling.models.xgboost_quantile import resolve_xgboost_device
+from opti_stock.models.forecasters import _apply_ddlt_across_groups
+from opti_stock.models.xgboost_quantile import resolve_xgboost_device
 from scripts.run_m5_experiments import (
     ALL_M5_STORES,
     DEFAULT_LEAD_TIME_PROFILES,
@@ -980,7 +980,7 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
     # ------------------------------------------------------------------
     # MODEL 1: Pure King's Formula (Trailing 56d Moments -> Newsvendor)
     # ------------------------------------------------------------------
-    from probabilistic_modeling._panel import DenseHistory
+    from opti_stock._panel import DenseHistory
 
     dense_hist = DenseHistory.from_frame(sales_slice, ["store_id", "item_id"], "day", "demand")
     r_idx, c_idx = dense_hist.locate(base_grid_df)

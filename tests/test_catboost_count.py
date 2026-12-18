@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostCountForecaster,
     DiscreteDistribution,
     DiscreteTimeSeries,
@@ -13,7 +13,7 @@ from probabilistic_modeling import (
     load_forecaster,
     populate_model_quantiles,
 )
-from probabilistic_modeling.models.catboost_count import (
+from opti_stock.models.catboost_count import (
     fit_nb2_alpha,
     fit_ztnb2_alpha,
     zt_lambda_from_conditional_mean,

@@ -3,18 +3,18 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from probabilistic_modeling.ddlt import _ddlt_from_quantiles_row_numba  # noqa: E402
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution  # noqa: E402
-from probabilistic_modeling.models.forecasters import CatBoostQuantileForecaster, GLMForecaster  # noqa: E402
-from probabilistic_modeling.inventory.newsvendor import _solve_multi_product_newsvendor  # noqa: E402
-from probabilistic_modeling.distributions.quantile import (  # noqa: E402
+from opti_stock.ddlt import _ddlt_from_quantiles_row_numba  # noqa: E402
+from opti_stock.distributions.discrete import DiscreteDistribution  # noqa: E402
+from opti_stock.models.forecasters import CatBoostQuantileForecaster, GLMForecaster  # noqa: E402
+from opti_stock.inventory.newsvendor import _solve_multi_product_newsvendor  # noqa: E402
+from opti_stock.distributions.quantile import (  # noqa: E402
     DEFAULT_QUANTILES,
     distribution_mean,
     quantiles_to_distribution,
     quantiles_to_mean,
     rearrange_quantiles,
 )
-from probabilistic_modeling.time_series import DiscreteTimeSeries, compute_lead_time_demand  # noqa: E402
+from opti_stock.time_series import DiscreteTimeSeries, compute_lead_time_demand  # noqa: E402
 
 LEVELS = np.array(DEFAULT_QUANTILES)
 
@@ -87,7 +87,7 @@ def test_numba_quantile_matches_searchsorted_cdf():
     indices = np.clip(np.searchsorted(d.cdf, qs, side="left"), 0, len(d.pmf) - 1)
     expected = d.min + indices * d.bin_size
     # q = 1.0 on a truncated (unbounded) family legitimately triggers the truncation warning:
-    from probabilistic_modeling.distributions.discrete import TruncatedSupportWarning
+    from opti_stock.distributions.discrete import TruncatedSupportWarning
 
     with pytest.warns(TruncatedSupportWarning):
         assert np.array_equal(d.quantile(qs), expected)
@@ -227,7 +227,7 @@ def test_production_mode_with_future_covariates_and_forecasters():
 
 def test_setup_logging_writes_log_file(tmp_path):
     import logging
-    from probabilistic_modeling.logging_utils import setup_logging
+    from opti_stock.logging_utils import setup_logging
 
     log_path = tmp_path / "pipeline_run.log"
     setup_logging(log_file=log_path, level="INFO")
@@ -244,8 +244,8 @@ def test_setup_logging_writes_log_file(tmp_path):
 
 
 def test_continuous_and_discrete_predictive_distribution_interface():
-    from probabilistic_modeling.distributions.discrete import PredictiveDistribution
-    from probabilistic_modeling.distributions.quantile import ContinuousQuantileDistribution, quantile_crps
+    from opti_stock.distributions.discrete import PredictiveDistribution
+    from opti_stock.distributions.quantile import ContinuousQuantileDistribution, quantile_crps
 
     # 1. DiscreteDistribution implements PredictiveDistribution, moments, cdf_at, crps, sample
     d = DiscreteDistribution.from_parametric("poisson", (5.0, 0))
@@ -275,7 +275,7 @@ def test_continuous_and_discrete_predictive_distribution_interface():
 
 
 def test_fft_convolution_matches_direct_numba_convolution():
-    from probabilistic_modeling.ddlt import DEFAULT_TAIL_TOL, _direct_convolve_1d_numba, _fft_convolve_1d_numba, _trim_pmf_numba
+    from opti_stock.ddlt import DEFAULT_TAIL_TOL, _direct_convolve_1d_numba, _fft_convolve_1d_numba, _trim_pmf_numba
 
     # Create two 600-point distributions so len(a)*len(b) = 360,000 > FFT_CONVOLVE_THRESHOLD (262,144)
     p = np.linspace(1.0, 3.0, 600)
@@ -341,7 +341,7 @@ def test_reusable_forecaster_save_load_and_multi_prediction(tmp_path):
        and brand-new raw sales + covariate DataFrames (`predict_from_raw`), as well as DDLT
        with fallback distributions when L + R > horizon.
     """
-    from probabilistic_modeling.models.forecasters import evaluate_quantile_forecasts, load_forecaster
+    from opti_stock.models.forecasters import evaluate_quantile_forecasts, load_forecaster
 
     rng = np.random.default_rng(123)
     days = list(range(1, 51))
@@ -463,7 +463,7 @@ def test_reusable_forecaster_save_load_and_multi_prediction(tmp_path):
 
 def test_inventory_simulation_quantile_newsvendor_and_mc():
     """Verify multi-period inventory simulation with quantile policy, newsvendor policy, and Monte Carlo."""
-    from probabilistic_modeling.inventory.simulation import InventorySimulator, simulate_inventory
+    from opti_stock.inventory.simulation import InventorySimulator, simulate_inventory
 
     rng = np.random.default_rng(123)
     rows = []

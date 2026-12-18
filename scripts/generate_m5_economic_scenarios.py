@@ -22,13 +22,13 @@ import numpy as np
 import pandas as pd
 
 try:
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from probabilistic_modeling.inventory.economics import _prepare_causal_inputs
-from probabilistic_modeling import (
+from opti_stock.inventory.economics import _prepare_causal_inputs
+from opti_stock import (
     DEFAULT_BUDGET_TIGHTNESS_GRID,
     ECONOMIC_SCENARIOS,
     generate_economic_scenario,

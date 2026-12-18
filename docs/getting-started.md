@@ -3,7 +3,7 @@
 Install OptiStock, verify your environment, and run a complete forecast-to-inventory pipeline in under five minutes.
 
 > [!NOTE]
-> The library is branded **OptiStock** on GitHub, while its current Python distribution name is `probabilistic-modeling` and its import path is `probabilistic_modeling`. Every code example in these docs uses `import probabilistic_modeling` / `from probabilistic_modeling import ...`.
+> **OptiStock** is distributed as `opti-stock` and imported in Python as `opti_stock` (`import opti_stock` / `from opti_stock import ...`).
 
 ## Contents
 
@@ -76,7 +76,7 @@ GPU acceleration is **optional** — every model runs on CPU out of the box. If 
 Run a quick import check (top-level imports are lazy, so importing the package itself is fast):
 
 ```bash
-python -c "import probabilistic_modeling as pm; print(pm.__version__)"
+python -c "import opti_stock; print(opti_stock.__version__)"
 ```
 
 If you installed the `dev` extra, run the unit test suite (timing benchmarks are skipped by default):
@@ -94,7 +94,7 @@ This self-contained script generates a small synthetic retail panel, fits a grou
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
@@ -190,7 +190,7 @@ OptiStock compiles its numerical kernels (convolution, FFT, count PMF generation
 | `ModuleNotFoundError: No module named 'polars'` | Install the M5 extra: `pip install -e ".[m5]"`. |
 | First run takes 5–15 seconds before printing anything | Normal Numba JIT compilation; subsequent runs are cached. |
 | `TruncatedSupportWarning` during high service-level quantiles (e.g. `0.9999`) | Pass `max_service_level=0.9999` to `compute_lead_time_demand` / `compute_ddlt` / `DiscreteDistribution.from_parametric`. See [Performance Guide](guides/performance.md#support-truncation--very-high-service-levels). |
-| XGBoost falls back to CPU | Verify your NVIDIA driver and CUDA-enabled `xgboost` wheel. Check `from probabilistic_modeling.models.xgboost_quantile import is_xgboost_cuda_available; print(is_xgboost_cuda_available())`. |
+| XGBoost falls back to CPU | Verify your NVIDIA driver and CUDA-enabled `xgboost` wheel. Check `from opti_stock.models.xgboost_quantile import is_xgboost_cuda_available; print(is_xgboost_cuda_available())`. |
 | Memory spike on full-M5 runs (3,049+ SKUs) | Process one store at a time, keep `float32` feature blocks selective, or use the experiment runners' checkpointed subprocess mode. See [Performance Guide](guides/performance.md#memory-tips-for-large-panels). |
 
 ---

@@ -236,7 +236,7 @@ The table below shows the non-randomized PIT density across all 10 decile bins f
 
 ## 5. Synthetic Lead-Time Distribution Sensitivity Study (7 Lead-Time Regimes)
 
-To evaluate how the probabilistic framework behaves under diverse supply-chain lead-time dynamics, we convolved the daily predictive distributions across **7 synthetic lead-time profiles** (`--lead-time-profiles all`, results saved in [`data/output/experiments_lead_time/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_lead_time/ddlt_pit_summary.csv)) spanning short vs. long protection windows, deterministic vs. high-variance lead times, right-skewed tail delays, and bimodal supply disruptions ($R = 1$ day review period in all cases):
+To evaluate how the probabilistic framework behaves under diverse supply-chain lead-time dynamics, we convolved the daily predictive distributions across **7 synthetic lead-time profiles** (`--lead-time-profiles all`, results saved in [`data/output/experiments_lead_time/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_lead_time/ddlt_pit_summary.csv)) spanning short vs. long protection windows, deterministic vs. high-variance lead times, right-skewed tail delays, and bimodal supply disruptions ($R = 1$ day review period in all cases):
 
 ### 5.1 Synthetic Lead-Time Profiles Evaluated
 
@@ -350,7 +350,7 @@ The table below compares **PIT Coverage Gap (in percentage points from nominal $
 
 ## 7. Full-SKU M5 Forecasting & DDLT Calibration Benchmark (3,049 SKUs/Store, 11 Sections)
 
-In addition to the 100-SKU multi-store experiment, all 5 models (`glm`, `glm_hurdle`, `catboost`, `empirical_trailing`, `empirical_seasonal`) were evaluated across **all 3,049 SKUs per store** on 11 rolling 1-year sections (`CA_1` sections 1–5, `CA_2` sections 1–5, `CA_3` section 1; **469,546 decision rows** and **6,573,644 daily horizon-step observations**, total demand = 8,193,114 units). Results are stored in [`m5_results/data/output/experiments_full_skus/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/m5_results/data/output/experiments_full_skus/).
+In addition to the 100-SKU multi-store experiment, all 5 models (`glm`, `glm_hurdle`, `catboost`, `empirical_trailing`, `empirical_seasonal`) were evaluated across **all 3,049 SKUs per store** on 11 rolling 1-year sections (`CA_1` sections 1–5, `CA_2` sections 1–5, `CA_3` section 1; **469,546 decision rows** and **6,573,644 daily horizon-step observations**, total demand = 8,193,114 units). Results are stored in [`m5_results/data/output/experiments_full_skus/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/m5_results/data/output/experiments_full_skus/).
 
 ### 7.1 Daily Forecast Calibration & WMAPE Across 6.57M Horizon Observations (`all_horizons`)
 
@@ -363,7 +363,7 @@ In addition to the 100-SKU multi-store experiment, all 5 models (`glm`, `glm_hur
 | **`glm` (Pre-Ridge Unregularized)*** | *Exploded* | *894.99* | *1.6e8* | 0.5014 | 0.2881 | 0.0268 | 0.0294 | 0.0064 | *Exploded* | *Exploded* | *Exploded* | *Exploded* |
 
 > [!IMPORTANT]
-> ***Base `glm` Log-Link Instability Diagnosis & L2 Ridge Fix:** In the unregularized GCP run, single-stage base `glm` (`hurdle=False`) experienced log-link overflow (`exp(eta)`) on sparse `FOODS` subgroups (`CA_1 sec_01..03`, `CA_2 sec_03`) where step-change indicator features (`snap`, `event_ind`, `is_weekend`) were collinear on sparse positive counts, whereas `glm_hurdle` (`hurdle=True`) remained 100% stable across all 11 sections (`Dispersion Ratio = 1.0259`). We subsequently added default L2 ridge stabilization (`effective_reg_alpha = 1e-3`) and an automatic collinearity/sparsity guard in [`src/probabilistic_modeling/models/forecasters.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/src/probabilistic_modeling/models/forecasters.py#L962-L995), which completely eliminates the log-link explosion (`FOODS` `mean` WMAPE drops from `1.7e17%` to `67.15%`, matching `glm_hurdle` at `67.42%`).
+> ***Base `glm` Log-Link Instability Diagnosis & L2 Ridge Fix:** In the unregularized GCP run, single-stage base `glm` (`hurdle=False`) experienced log-link overflow (`exp(eta)`) on sparse `FOODS` subgroups (`CA_1 sec_01..03`, `CA_2 sec_03`) where step-change indicator features (`snap`, `event_ind`, `is_weekend`) were collinear on sparse positive counts, whereas `glm_hurdle` (`hurdle=True`) remained 100% stable across all 11 sections (`Dispersion Ratio = 1.0259`). We subsequently added default L2 ridge stabilization (`effective_reg_alpha = 1e-3`) and an automatic collinearity/sparsity guard in [`src/opti_stock/models/forecasters.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/src/opti_stock/models/forecasters.py#L962-L995), which completely eliminates the log-link explosion (`FOODS` `mean` WMAPE drops from `1.7e17%` to `67.15%`, matching `glm_hurdle` at `67.42%`).
 
 ### 7.2 Convolved DDLT Calibration Across 469,546 Decision Rows (`overall`)
 
@@ -380,7 +380,7 @@ In addition to the 100-SKU multi-store experiment, all 5 models (`glm`, `glm_hur
 
 ## 8. King's Formula vs. `glm_hurdle` DDLT Inventory Replenishment Simulation Benchmark (9,147 SKUs, 7 Lead-Time Regimes)
 
-To test whether better DDLT distributional calibration translates into superior operational inventory decisions, we ran [`scripts/run_kings_vs_ddlt_experiment.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/scripts/run_kings_vs_ddlt_experiment.py) across **3 representative M5 stores (`CA_1`, `TX_1`, `WI_1`)**, covering **all 3,049 SKUs per store (9,147 SKUs total)** over 2 rolling annual sections per store (6 store-sections × 3,049 SKUs × 28 test days = **512,232 simulated item-days per policy-quantile-profile**, total actual test demand = **498,411 units**) and **all 7 synthetic lead-time distributions**. All output tables are saved in [`data/output/experiments_kings_vs_ddlt_hurdle/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/).
+To test whether better DDLT distributional calibration translates into superior operational inventory decisions, we ran [`scripts/run_kings_vs_ddlt_experiment.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/scripts/run_kings_vs_ddlt_experiment.py) across **3 representative M5 stores (`CA_1`, `TX_1`, `WI_1`)**, covering **all 3,049 SKUs per store (9,147 SKUs total)** over 2 rolling annual sections per store (6 store-sections × 3,049 SKUs × 28 test days = **512,232 simulated item-days per policy-quantile-profile**, total actual test demand = **498,411 units**) and **all 7 synthetic lead-time distributions**. All output tables are saved in [`data/output/experiments_kings_vs_ddlt_hurdle/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/).
 
 ### 8.1 Replenishment Policies Compared
 
@@ -401,7 +401,7 @@ Under a periodic-review order-up-to $(R, S_t)$ policy with review period $R = 1$
 
 ### 8.2 Head-to-Head Operational Performance Across All 7 Lead-Time Profiles (`q = 0.95` Target)
 
-From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_summary.csv) (pooled over 512,232 item-days, total demand = 498,411 units):
+From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_summary.csv) (pooled over 512,232 item-days, total demand = 498,411 units):
 
 | Lead-Time Profile | Policy | Fill Rate | Cycle Service Level (CSL) | Lost Sales (Units) | Avg Target Inv | Avg On-Hand Inv | Avg In-Transit |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -445,7 +445,7 @@ From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive
 
 ### 8.3 Iso-Service & Pareto Frontier Inventory Savings (`ddlt_glm_hurdle` vs. `kings_trailing_ceil`)
 
-Because higher fill rates require higher safety stock, [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_iso_service.csv) interpolates the `ddlt_glm_hurdle` Tradeoff Curve (Fill Rate vs. Average Target / On-Hand Inventory) at the **exact Fill Rate achieved by `kings_trailing_ceil`**:
+Because higher fill rates require higher safety stock, [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_iso_service.csv) interpolates the `ddlt_glm_hurdle` Tradeoff Curve (Fill Rate vs. Average Target / On-Hand Inventory) at the **exact Fill Rate achieved by `kings_trailing_ceil`**:
 
 | Lead-Time Profile | King's `q=0.90` Fill Rate | Pareto Target Inv Saving (`q=0.90`) | Pareto On-Hand Saving (`q=0.90`) | King's `q=0.95` Fill Rate | Pareto Target Inv Saving (`q=0.95`) | Pareto On-Hand Saving (`q=0.95`) | King's `q=0.99` Fill Rate | Pareto Target Inv Saving (`q=0.99`) | Pareto On-Hand Saving (`q=0.99`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -470,7 +470,7 @@ Because higher fill rates require higher safety stock, [`kings_vs_ddlt_iso_servi
 
 ### 8.4 Category-Level Simulation Breakdown (`FOODS`, `HOBBIES`, `HOUSEHOLD`)
 
-From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_cat.csv) (shown for `bimodal_disrupted` at `q = 0.95`):
+From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_cat.csv) (shown for `bimodal_disrupted` at `q = 0.95`):
 
 | Category | Policy | Fill Rate | Cycle Service Level | Lost Sales (Units) | Avg Target Inv | Avg On-Hand Inv |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -494,7 +494,7 @@ From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/
 
 ## 9. Reproducibility & Output Artifacts
 
-To reproduce the benchmarks via [`scripts/run_m5_experiments.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/scripts/run_m5_experiments.py) and [`scripts/run_kings_vs_ddlt_experiment.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/scripts/run_kings_vs_ddlt_experiment.py):
+To reproduce the benchmarks via [`scripts/run_m5_experiments.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/scripts/run_m5_experiments.py) and [`scripts/run_kings_vs_ddlt_experiment.py`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/scripts/run_kings_vs_ddlt_experiment.py):
 
 ```powershell
 # 1. Standard 100-SKU 5-model benchmark:
@@ -533,13 +533,13 @@ python scripts/run_kings_vs_ddlt_experiment.py `
 ```
 
 All generated CSV summary tables are stored in:
-- **100-SKU & Lead-Time Calibration Benchmarks:** [`data/output/experiments_multistore_v2/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_multistore_v2/) and [`data/output/experiments_lead_time/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_lead_time/)
-- **Full-SKU 11-Section Forecasting & PIT Benchmark:** [`m5_results/data/output/experiments_full_skus/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/m5_results/data/output/experiments_full_skus/)
-- **Full-SKU King's Formula vs. DDLT Inventory Simulations:** [`data/output/experiments_kings_vs_ddlt_hurdle/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/)
-  - [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_summary.csv)
-  - [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_iso_service.csv)
-  - [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_cat.csv)
-  - [`kings_vs_ddlt_by_section.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_section.csv)
+- **100-SKU & Lead-Time Calibration Benchmarks:** [`data/output/experiments_multistore_v2/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_multistore_v2/) and [`data/output/experiments_lead_time/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_lead_time/)
+- **Full-SKU 11-Section Forecasting & PIT Benchmark:** [`m5_results/data/output/experiments_full_skus/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/m5_results/data/output/experiments_full_skus/)
+- **Full-SKU King's Formula vs. DDLT Inventory Simulations:** [`data/output/experiments_kings_vs_ddlt_hurdle/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/)
+  - [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_summary.csv)
+  - [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_iso_service.csv)
+  - [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_cat.csv)
+  - [`kings_vs_ddlt_by_section.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_kings_vs_ddlt_hurdle/kings_vs_ddlt_by_section.csv)
 
 
 ---
@@ -629,7 +629,7 @@ python scripts/run_m5_experiments.py --stores CA_1 TX_1 WI_1 --sample-skus 100 -
 > [!NOTE]
 > Section 11 reports the initial **cold-start (`warmup_days = 0`)** runs where every policy started evaluation day 0 at `common_cycle_stock` (`0` safety stock and `0` in-transit pipeline stock), freezing on-hand inventory over the first $L$ days of the 28-day window. See **Section 12** below for the **14-day out-of-sample warm-up (`warmup_days = 14`) + shared-lead-time steady-state re-run**.
 
-To isolate **how much operational value comes from better point-forecast cycle stock vs. exact non-Gaussian DDLT convolution**, we added a third policy family (`policy="forecast_kings"`, [`compute_forecast_kings_target_inventory`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/src/probabilistic_modeling/inventory/simulation.py)) and benchmarked all four quadrants across **all 7 lead-time profiles** ($R = 1$ day daily review, `common_cycle_stock` day-0 initialization):
+To isolate **how much operational value comes from better point-forecast cycle stock vs. exact non-Gaussian DDLT convolution**, we added a third policy family (`policy="forecast_kings"`, [`compute_forecast_kings_target_inventory`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/src/opti_stock/inventory/simulation.py)) and benchmarked all four quadrants across **all 7 lead-time profiles** ($R = 1$ day daily review, `common_cycle_stock` day-0 initialization):
 
 | Policy Family | Cycle Stock ($\text{CS}_t$) | Safety Stock ($\text{SS}_t$) | Policies Evaluated |
 | :--- | :--- | :--- | :--- |
@@ -639,12 +639,12 @@ To isolate **how much operational value comes from better point-forecast cycle s
 | **4. Hurdle GLM + DDLT Convolution** (`ddlt_convolution`) | Implicit in convolved Hurdle NB2 PMF | Exact upper quantile $F_{D_t^{L+R}}^{-1}(\tau)$ | `ddlt_glm_hurdle`, `ddlt_glm_hurdle_round` |
 
 We report both:
-- **Full-SKU 3-Store Benchmark (`CA_1`, `TX_1`, `WI_1` × 2 rolling annual sections = 9,147 SKUs, 512,232 simulated item-days per policy-quantile-profile, 498,411 units of actual demand — matching Section 8 1-to-1)** in [`data/output/experiments_inventory_policies/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies/), and
-- **Fast 100-SKU 3-Store Benchmark (`CA_1`, `TX_1`, `WI_1` × 2 sections, `sample_seed = 42`, 16,800 item-days, ~2.5 min runtime)** in [`data/output/experiments_inventory_policies_100sku/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_100sku/), designed as a rapid iteration baseline for subsequent inventory policy experiments.
+- **Full-SKU 3-Store Benchmark (`CA_1`, `TX_1`, `WI_1` × 2 rolling annual sections = 9,147 SKUs, 512,232 simulated item-days per policy-quantile-profile, 498,411 units of actual demand — matching Section 8 1-to-1)** in [`data/output/experiments_inventory_policies/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies/), and
+- **Fast 100-SKU 3-Store Benchmark (`CA_1`, `TX_1`, `WI_1` × 2 sections, `sample_seed = 42`, 16,800 item-days, ~2.5 min runtime)** in [`data/output/experiments_inventory_policies_100sku/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_100sku/), designed as a rapid iteration baseline for subsequent inventory policy experiments.
 
 ### 11.1 Full-SKU Head-to-Head Performance at `q = 0.95` (`CA_1` + `TX_1` + `WI_1`, 512,232 Item-Days, 498,411 Demand)
 
-From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies/kings_vs_ddlt_summary.csv) and [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies/kings_vs_ddlt_iso_service.csv):
+From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies/kings_vs_ddlt_summary.csv) and [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies/kings_vs_ddlt_iso_service.csv):
 
 | Lead-Time Profile | Policy | Fill Rate | Cycle SL | Lost Sales | Avg Target Inv | Avg On-Hand | Pareto Target Saving vs `kings_ceil` | Pareto On-Hand Saving vs `kings_ceil` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -686,7 +686,7 @@ From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive
 
 ### 11.2 Category-Level Breakdown Across All 6 Sections (`bimodal_disrupted`, `q = 0.95`)
 
-From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies/kings_vs_ddlt_by_cat.csv):
+From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies/kings_vs_ddlt_by_cat.csv):
 
 | Category | Policy | Fill Rate | Cycle SL | Lost Sales | Avg Target Inv | Avg On-Hand |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -708,7 +708,7 @@ From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/
 
 ### 11.3 Fast 100-SKU 3-Store Benchmark (`CA_1`, `TX_1`, `WI_1` × 2 Sections, `q = 0.95`)
 
-The 100-SKU benchmark ([`data/output/experiments_inventory_policies_100sku/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_100sku/)) reproduces the exact same 3-rung policy ordering in **2.5 minutes**:
+The 100-SKU benchmark ([`data/output/experiments_inventory_policies_100sku/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_100sku/)) reproduces the exact same 3-rung policy ordering in **2.5 minutes**:
 
 | Lead-Time Profile | `kings_trailing_ceil` FR | `fcst_kings_catboost_round` FR / Pareto On-Hand Saving | `fcst_kings_catboost_ceil` FR | `ddlt_glm_hurdle` FR / Pareto On-Hand Saving | `ddlt_catboost` FR / Pareto On-Hand Saving |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -767,13 +767,13 @@ python scripts/run_kings_vs_ddlt_experiment.py `
 
 In the cold-start runs of Sections 8 and 11 (`warmup_days = 0`, `initial_inventory_mode = "common_cycle_stock"`), every policy started day 0 of the 28-day scored window with identical expected cycle stock $\text{round}((\mathbb{E}[L]+R)\hat{\mu}_D)$ on-hand (`0` safety stock and `0` in-transit orders). Because orders placed on day 0 do not arrive until day $L$, on-hand inventory over the first $L$ days (up to $7/28 = 25\%$ of the evaluation window on `deterministic_long` and up to 10 days on disrupted draws) was identical across all policies, compressing fill-rate differences.
 
-To obtain an unbiased steady-state comparison, [`simulation.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/src/probabilistic_modeling/inventory/simulation.py) and [`run_kings_vs_ddlt_experiment.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/scripts/run_kings_vs_ddlt_experiment.py) were updated with two simulation guarantees:
+To obtain an unbiased steady-state comparison, [`simulation.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/src/opti_stock/inventory/simulation.py) and [`run_kings_vs_ddlt_experiment.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/scripts/run_kings_vs_ddlt_experiment.py) were updated with two simulation guarantees:
 1. **14-Day Out-of-Sample Warm-Up (`warmup_days = 14`):** Each rolling section trains on days `[1..365]` (`365d`), runs full replenishment physics over out-of-sample warm-up days `[366..379]` (`14d`, exceeding $\max(L) = 10$ across all 7 profiles and spanning two weekly cycles), and scores KPIs strictly on days `[380..407]` (`28d`)—and analogously `[366..730]` / `[731..744]` / `[745..772]` for section 2. Warm-up trajectories are excluded from all reported KPIs (`summary_df`, `group_summary_df`, `item_summary_df`, `mc_summary_df`).
 2. **Bit-for-Bit Shared Lead-Time Realizations (`shared_lead_times = True`):** Pre-sampled lead-time matrices (`InventorySimulator.sample_lead_times`) with canonical non-categorical `(store_id, item_id)` sorting are injected into every policy simulation so all policies face identical per-`(item, day)` lead-time draws.
 
 > [!IMPORTANT]
 > **GPU CatBoost (`GPUQuantileEnsemble`) vs. CPU `MultiQuantile` Model Difference:**
-> Because the full 9,147-SKU (`512,232` item-days/profile) 14-day warm-up benchmark ([`data/output/experiments_inventory_policies_warmup14/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14/)) was trained on an NVIDIA CUDA GPU (`--catboost-task-type GPU`), CatBoost's CUDA backend does **not** support `loss_function="MultiQuantile"`. Consequently, the GPU CatBoost model in [`catboost_quantile.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/src/probabilistic_modeling/models/catboost_quantile.py) (`GPUQuantileEnsemble`) is **not identical to the CPU `MultiQuantile` CatBoost model** used in Section 11:
+> Because the full 9,147-SKU (`512,232` item-days/profile) 14-day warm-up benchmark ([`data/output/experiments_inventory_policies_warmup14/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14/)) was trained on an NVIDIA CUDA GPU (`--catboost-task-type GPU`), CatBoost's CUDA backend does **not** support `loss_function="MultiQuantile"`. Consequently, the GPU CatBoost model in [`catboost_quantile.py`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/src/opti_stock/models/catboost_quantile.py) (`GPUQuantileEnsemble`) is **not identical to the CPU `MultiQuantile` CatBoost model** used in Section 11:
 > - **CPU CatBoost (`task_type="CPU"`, Section 11 & Section 12.5 100-SKU control):** Fits **1 joint `MultiQuantile` GBDT** where all 13 quantile levels share the exact same oblivious tree splits and early-stopping iteration.
 > - **GPU CatBoost (`task_type="GPU"`, Section 12.2–12.4 Full-SKU benchmark):** Fits **13 independent single-quantile `Quantile:alpha=<q>` GBDTs** over a shared quantized `Pool` (`boosting_type="Plain"`, `leaf_estimation_method="Exact"`, `max_ctr_complexity=1`, plus `1e-4` uniform tie-breaking jitter to avoid a CUDA radix-sort crash on >3M tied zeros at `q=0.05`), followed by monotonic rearrangement (`rearrange_quantiles`). Each quantile level selects its own tree splits and early-stopping iteration (`get_best_iteration()`), cutting full-store training time by ~2×–3× (~4.7–5.1 min/section vs. ~10–19 min/section on CPU).
 > - To verify that our conclusions are not confounded by the GPU vs. CPU CatBoost difference, the **100-SKU 3-store 14-day warm-up benchmark (Section 12.5)** was run on **CPU (`--catboost-task-type CPU`, exact same `MultiQuantile` model as Section 11.3)** alongside `glm_hurdle` (which is 100% identical across CPU/GPU runs). Both runs show the exact same warm-up lift and policy ordering.
@@ -782,7 +782,7 @@ To obtain an unbiased steady-state comparison, [`simulation.py`](file:///c:/User
 
 ### 12.2 Before vs. After 14-Day Warm-Up Across Target Quantiles (Full 9,147 SKUs, Mean Across All 7 Profiles)
 
-Comparing [`experiments_inventory_policies/kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies/kings_vs_ddlt_summary.csv) (`0d` warm-up) against [`experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv) (`14d` warm-up; `512,232` scored item-days and `505,101` units of actual demand per profile):
+Comparing [`experiments_inventory_policies/kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies/kings_vs_ddlt_summary.csv) (`0d` warm-up) against [`experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv) (`14d` warm-up; `512,232` scored item-days and `505,101` units of actual demand per profile):
 
 | Target $q$ | Policy | Fill Rate (`0d` Warm-Up) | Fill Rate (`14d` Warm-Up) | Warm-Up Lift ($\Delta$ pp) | CSL (`14d`) | Avg Target Inv (`14d`) | Avg On-Hand (`0d` $\to$ `14d`) | Opening Inv Position (`0d` $\to$ `14d`) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -816,7 +816,7 @@ Comparing [`experiments_inventory_policies/kings_vs_ddlt_summary.csv`](file:///c
 
 ### 12.3 Full-SKU Steady-State Performance Across All 7 Lead-Time Profiles (`q = 0.95`, `warmup_days = 14`)
 
-From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv) and [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_iso_service.csv) (`512,232` item-days, `505,101` units of actual demand per profile):
+From [`kings_vs_ddlt_summary.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_summary.csv) and [`kings_vs_ddlt_iso_service.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_iso_service.csv) (`512,232` item-days, `505,101` units of actual demand per profile):
 
 | Lead-Time Profile | Policy | Fill Rate (`14d` Warm-Up) | Warm-Up Lift vs `0d` | Cycle SL | Lost Sales | Avg Target Inv | Avg On-Hand | Pareto Target Saving vs `kings_ceil` | Pareto On-Hand Saving vs `kings_ceil` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -879,7 +879,7 @@ At higher service targets (`fcst_kings_catboost_ceil` @ `q = 0.99` on `bimodal_d
 
 #### Category-Level Steady-State Breakdown (`bimodal_disrupted`, `q = 0.95`, `warmup_days = 14`)
 
-From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_by_cat.csv):
+From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14/kings_vs_ddlt_by_cat.csv):
 
 | Category | Policy | Fill Rate | Cycle SL | Lost Sales | Avg Target Inv | Avg On-Hand |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -900,7 +900,7 @@ From [`kings_vs_ddlt_by_cat.csv`](file:///c:/Users/shbbh/OneDrive/Desktop/Projec
 
 ### 12.5 100-SKU CPU `MultiQuantile` Control (`warmup_days = 14`, Zero Model-Architecture Change)
 
-To isolate the pure effect of the 14-day warm-up + shared lead-time realizations with **zero change to the CatBoost model architecture**, we also ran the 100-SKU 3-store benchmark on CPU (`--catboost-task-type CPU`, standard joint `MultiQuantile` loss, saved in [`data/output/experiments_inventory_policies_100sku_warmup14/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_100sku_warmup14/), `16,800` item-days, `18,715` demand):
+To isolate the pure effect of the 14-day warm-up + shared lead-time realizations with **zero change to the CatBoost model architecture**, we also ran the 100-SKU 3-store benchmark on CPU (`--catboost-task-type CPU`, standard joint `MultiQuantile` loss, saved in [`data/output/experiments_inventory_policies_100sku_warmup14/`](file:///c:/Users/shbbh/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_100sku_warmup14/), `16,800` item-days, `18,715` demand):
 
 | Lead-Time Profile (`q = 0.95`) | `kings_trailing_ceil` FR (`0d` $\to$ `14d`) | `fcst_kings_catboost_ceil` FR (`0d` $\to$ `14d`) | `ddlt_glm_hurdle` FR (`0d` $\to$ `14d`) | `ddlt_catboost` (CPU `MultiQuantile`) FR (`0d` $\to$ `14d`) |
 | :--- | :---: | :---: | :---: | :---: |
@@ -954,7 +954,7 @@ To isolate the pure effect of the 14-day warm-up + shared lead-time realizations
 
 ### 13.1 Motivation & Architecture (`multi_output_tree` + `log1p` Equivariance + Two-Regime `base_margin`)
 
-In Section 12, running CatBoost on GPU required `GPUQuantileEnsemble` — 13 independent single-quantile `Quantile:alpha=<q>` models whose separate tree topologies can produce quantile crossovers before rearrangement and require 13 boosting passes (~290s per store-section). To obtain **one true joint multi-quantile GBDT on CUDA**, we implemented [`XGBoostQuantileForecaster`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/src/probabilistic_modeling/models/xgboost_quantile.py) (XGBoost 3.4, RTX 4060 Ti 8 GB VRAM) combining three components:
+In Section 12, running CatBoost on GPU required `GPUQuantileEnsemble` — 13 independent single-quantile `Quantile:alpha=<q>` models whose separate tree topologies can produce quantile crossovers before rearrangement and require 13 boosting passes (~290s per store-section). To obtain **one true joint multi-quantile GBDT on CUDA**, we implemented [`XGBoostQuantileForecaster`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/src/opti_stock/models/xgboost_quantile.py) (XGBoost 3.4, RTX 4060 Ti 8 GB VRAM) combining three components:
 
 1. **Vector-Leaf Multi-Output Trees on CUDA (`objective="reg:quantileerror"`, `multi_strategy="multi_output_tree"`, `tree_method="hist"`, `device="cuda"`, `enable_categorical=True`):**
    Grows **one shared tree per boosting round** whose leaves output all $K = 13$ quantiles simultaneously from a single `QuantileDMatrix` (~4.42M stacked training rows + ~0.75M validation rows per full store-section). Raw out-of-sample quantile crossovers before rearrangement are **0 / 753,184 rows (`0.00%`)**, and training takes **45.8s per full 3,049-SKU store-section** (`29.2s–63.6s` across the 6 sections) — **~6.3× faster** than CatBoost's GPU ensemble and **~15–20× faster** than CPU `MultiQuantile`.
@@ -969,7 +969,7 @@ In Section 12, running CatBoost on GPU required `GPUQuantileEnsemble` — 13 ind
 
 ### 13.2 Full-SKU Steady-State Comparison Across All 7 Lead-Time Profiles (`CA_1`, `TX_1`, `WI_1`, 9,147 SKUs, `warmup_days = 14`, `q = 0.95`)
 
-Merged against the exact same shared lead-time draws and day-0 cycle stock in [`data/output/experiments_inventory_policies_warmup14_xgb/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_warmup14_xgb/) (`512,232` scored item-days and `505,101` units of actual demand per profile):
+Merged against the exact same shared lead-time draws and day-0 cycle stock in [`data/output/experiments_inventory_policies_warmup14_xgb/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_warmup14_xgb/) (`512,232` scored item-days and `505,101` units of actual demand per profile):
 
 | Lead-Time Profile | Policy | Fill Rate | Cycle SL | Lost Sales | Avg Target Inv | Avg On-Hand | Pareto Target Saving vs `kings_ceil` | Pareto On-Hand Saving vs `kings_ceil` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -1029,7 +1029,7 @@ Merged against the exact same shared lead-time draws and day-0 cycle stock in [`
 
 #### 100-SKU Control vs. True Joint CPU `MultiQuantile` CatBoost (`q = 0.95` Pareto On-Hand Saving vs. `kings_trailing_ceil`)
 
-From [`data/output/experiments_inventory_policies_100sku_warmup14_xgb/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/probabilistic_modeling/data/output/experiments_inventory_policies_100sku_warmup14_xgb/):
+From [`data/output/experiments_inventory_policies_100sku_warmup14_xgb/`](file:///c:/Users/Shobhit%20Bhatnagar/OneDrive/Desktop/Projects/opti_stock/data/output/experiments_inventory_policies_100sku_warmup14_xgb/):
 
 | Lead-Time Profile | `fcst_kings_xgboost_round` | `ddlt_glm_hurdle` | `ddlt_catboost` (CPU `MultiQuantile`) | **`ddlt_xgboost` (GPU `multi_output_tree`)** | **`ddlt_xgboost_round`** |
 | :--- | :---: | :---: | :---: | :---: | :---: |

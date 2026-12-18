@@ -45,7 +45,7 @@ Real retail tables rarely have every `(SKU, day)` row populated:
 - **Native categoricals vs. one-hot**: set `use_one_hot_encoding=True` for `GLMForecaster` and `use_one_hot_encoding=False` for `CatBoostQuantileForecaster` / `XGBoostQuantileForecaster`.
 
 ```python
-from probabilistic_modeling import DiscreteTimeSeries
+from opti_stock import DiscreteTimeSeries
 
 # Build a 200-day panel with a late-launching SKU and an external price/promo table
 rng = np.random.default_rng(1)

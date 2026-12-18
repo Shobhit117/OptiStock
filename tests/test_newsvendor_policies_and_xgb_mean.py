@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from scipy.special import ndtri
 
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     PackedDDLTBundle,
@@ -23,7 +23,7 @@ from probabilistic_modeling import (
     solve_multi_product_newsvendor_kings,
     solve_packed_newsvendor_matrix,
 )
-from probabilistic_modeling.inventory.newsvendor import _ndtri_scalar_numba
+from opti_stock.inventory.newsvendor import _ndtri_scalar_numba
 
 
 def test_ndtri_numba_matches_scipy_machine_precision():

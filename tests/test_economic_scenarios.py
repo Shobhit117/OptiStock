@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     DEFAULT_BUDGET_TIGHTNESS_GRID,
     ECONOMIC_SCENARIOS,
     DiscreteDistribution,

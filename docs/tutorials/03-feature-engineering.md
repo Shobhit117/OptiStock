@@ -61,10 +61,10 @@ sales_df, calendar_df, promos_df = make_demo_data()
 
 ## 2. Assemble calendar sources into a `CalendarDimension`
 
-A [`CalendarDimension`](../../src/probabilistic_modeling/features/calendar_dimension.py) merges date-level calendar sources once per date and computes **annual anchors** (`weekday`, `gregorian`, `festival`, and optionally `hindu`) along with event-mismatch context (`event_new`, `event_lost`, `event_match`).
+A [`CalendarDimension`](../../src/opti_stock/features/calendar_dimension.py) merges date-level calendar sources once per date and computes **annual anchors** (`weekday`, `gregorian`, `festival`, and optionally `hindu`) along with event-mismatch context (`event_new`, `event_lost`, `event_match`).
 
 ```python
-from probabilistic_modeling.features import (
+from opti_stock.features import (
     CalendarDimension,
     EventCalendar,
     GregorianCalendar,
@@ -98,8 +98,8 @@ dim = CalendarDimension(
 Pass `calendar_df=calendar_df` on the **first** block when `period_col` is an integer day index (it tells OptiStock how integer `day` maps to calendar `date`). Subsequent blocks reuse that mapping automatically.
 
 ```python
-from probabilistic_modeling import DiscreteTimeSeries
-from probabilistic_modeling.features import (
+from opti_stock import DiscreteTimeSeries
+from opti_stock.features import (
     AnnualLagBlock,
     CalendarFeatureBlock,
     DemandStatsBlock,
@@ -152,7 +152,7 @@ Notice that target-day blocks create `<name>` (for horizon $h = 0$) and `<name>_
 ## 4. Fit a model and compare against a no-block baseline
 
 ```python
-from probabilistic_modeling import CatBoostQuantileForecaster, evaluate_quantile_forecasts
+from opti_stock import CatBoostQuantileForecaster, evaluate_quantile_forecasts
 
 # Baseline without feature blocks
 ts_base = DiscreteTimeSeries(
@@ -187,7 +187,7 @@ print(f"Baseline WMAPE: {wmape_base:.4f} | With feature blocks: {wmape_rich:.4f}
 Because every block serializes its configuration (including the `CalendarDimension`, event table, and period→date mapping) into `TimeSeriesFeatureSpec`, loading the saved bundle replays the exact same features on new raw data:
 
 ```python
-from probabilistic_modeling import load_forecaster
+from opti_stock import load_forecaster
 
 m_rich.save("artifacts/cb_with_blocks")
 loaded = load_forecaster("artifacts/cb_with_blocks")

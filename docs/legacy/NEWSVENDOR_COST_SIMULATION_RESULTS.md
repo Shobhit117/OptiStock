@@ -1,11 +1,11 @@
 # Multi-Product Newsvendor Cost Simulation Benchmark on M5 Synthetic Retail Economics
 
-This document reports the experimental design, mathematical formulation, computational reuse architecture, and simulated cost & profit results comparing four inventory-control model families inside the **budget-constrained Multi-Product Newsvendor solver** ([`src/probabilistic_modeling/inventory/newsvendor.py`](../src/probabilistic_modeling/inventory/newsvendor.py)) across the M5 Walmart dataset:
+This document reports the experimental design, mathematical formulation, computational reuse architecture, and simulated cost & profit results comparing four inventory-control model families inside the **budget-constrained Multi-Product Newsvendor solver** ([`src/opti_stock/inventory/newsvendor.py`](../src/opti_stock/inventory/newsvendor.py)) across the M5 Walmart dataset:
 
-1. **Zero-Hurdle GLM + Exact DDLT Convolution (`nv_ddlt_glm_hurdle` / `_round`):** [`GLMForecaster`](../src/probabilistic_modeling/models/forecasters.py) (`hurdle=True, velocity_tiers="demand_regime"`) + exact discrete DP lead-time mixture convolution.
-2. **GPU Multi-Quantile XGBoost + DDLT Convolution (`nv_ddlt_xgboost` / `_round`):** [`XGBoostQuantileForecaster`](../src/probabilistic_modeling/models/xgboost_quantile.py) (`objective="reg:quantileerror"`, `multi_strategy="multi_output_tree"`, `log1p` equivariance + two-regime `base_margin` on RTX 4060 Ti CUDA) + discrete quantile-to-PMF DDLT convolution.
+1. **Zero-Hurdle GLM + Exact DDLT Convolution (`nv_ddlt_glm_hurdle` / `_round`):** [`GLMForecaster`](../src/opti_stock/models/forecasters.py) (`hurdle=True, velocity_tiers="demand_regime"`) + exact discrete DP lead-time mixture convolution.
+2. **GPU Multi-Quantile XGBoost + DDLT Convolution (`nv_ddlt_xgboost` / `_round`):** [`XGBoostQuantileForecaster`](../src/opti_stock/models/xgboost_quantile.py) (`objective="reg:quantileerror"`, `multi_strategy="multi_output_tree"`, `log1p` equivariance + two-regime `base_margin` on RTX 4060 Ti CUDA) + discrete quantile-to-PMF DDLT convolution.
 3. **Pure King's Formula (`nv_kings_ceil` / `nv_kings_round`):** Causal 56-day trailing empirical demand moments $(\hat{\mu}_D, \hat{\sigma}_D)$ + Gaussian lead-time uncertainty propagation passed into the Lagrangian multi-product newsvendor solver.
-4. **GPU Conditional-Mean XGBoost + King's Formula (`nv_xgb_mean_kings_ceil` / `nv_xgb_mean_kings_round`):** [`XGBoostMeanForecaster`](../src/probabilistic_modeling/models/xgboost_mean.py) (`objective="count:poisson"` proper mean scoring rule with multiplicative two-regime `base_margin` on RTX 4060 Ti CUDA) summed over $\mathbb{E}[L]+R$ days for forward-looking cycle stock + King's Gaussian safety stock inside the Lagrangian multi-product newsvendor solver.
+4. **GPU Conditional-Mean XGBoost + King's Formula (`nv_xgb_mean_kings_ceil` / `nv_xgb_mean_kings_round`):** [`XGBoostMeanForecaster`](../src/opti_stock/models/xgboost_mean.py) (`objective="count:poisson"` proper mean scoring rule with multiplicative two-regime `base_margin` on RTX 4060 Ti CUDA) summed over $\mathbb{E}[L]+R$ days for forward-looking cycle stock + King's Gaussian safety stock inside the Lagrangian multi-product newsvendor solver.
 
 All output tables and per-section checkpoints are saved in [`data/output/experiments_newsvendor_cost/`](../data/output/experiments_newsvendor_cost/).
 
@@ -29,7 +29,7 @@ All output tables and per-section checkpoints are saved in [`data/output/experim
 
 ### 1.1 Multi-Period Accrual Operational Cost Metric
 
-In a finite-horizon daily replenishment simulation ($T_{\text{eval}} = 28$ scored days following $T_{\text{warmup}} = 14$ burn-in days, review period $R = 1$ day, lost-sales retail physics), raw cash-flow procurement spend charges full wholesale cost $c_i$ for orders placed near Day 28 that remain in ending on-hand or in-transit stock. To evaluate policies free of end-of-window pipeline distortion, [`InventorySimulator`](../src/probabilistic_modeling/inventory/simulation.py) scores **Accrual Operational Cost** (lower is better) and **Accrual Net Profit** (higher is better) per item $i$ and day $t$:
+In a finite-horizon daily replenishment simulation ($T_{\text{eval}} = 28$ scored days following $T_{\text{warmup}} = 14$ burn-in days, review period $R = 1$ day, lost-sales retail physics), raw cash-flow procurement spend charges full wholesale cost $c_i$ for orders placed near Day 28 that remain in ending on-hand or in-transit stock. To evaluate policies free of end-of-window pipeline distortion, [`InventorySimulator`](../src/opti_stock/inventory/simulation.py) scores **Accrual Operational Cost** (lower is better) and **Accrual Net Profit** (higher is better) per item $i$ and day $t$:
 
 $$
 \text{HoldingCost}_{i,t} = h_i \cdot \text{ClosingInv}_{i,t}, \qquad
@@ -71,7 +71,7 @@ Bisection over $k_t \ge 0$ finds the smallest shadow price satisfying $\sum_{i \
 | **`nv_kings_ceil` / `_round`** | Covariate-free 56-day trailing $(\hat{\mu}_{D,i,t}, \hat{\sigma}_{D,i,t})$ | $\text{ceil/round}\!\big(\max\big(0,\, (\mathbb{E}[L_i]+R)\hat{\mu}_D + \Phi^{-1}(\alpha_{i,t}(k))\,\sigma_{\text{King},i,t}\big)\big)$ |
 | **`nv_xgb_mean_kings_ceil` / `_round`** | `XGBoostMeanForecaster` (`cuda`, `count:poisson` mean) + trailing $\sigma_{\text{King}}$ | $\text{ceil/round}\!\big(\max\big(0,\, \sum_{h < \mathbb{E}[L_i]+R} \hat{\mu}_{i,t+h} + \Phi^{-1}(\alpha_{i,t}(k))\,\sigma_{\text{King},i,t}\big)\big)$ |
 
-where $\sigma_{\text{King},i,t} = \sqrt{(\mathbb{E}[L_i]+R)\,\hat{\sigma}_{D,i,t}^2 + \operatorname{Var}(L_i)\,\hat{\mu}_{D,i,t}^2}$, evaluated to IEEE-754 `float64` machine precision inside Numba (`_ndtri_scalar_numba` in [`newsvendor.py`](../src/probabilistic_modeling/inventory/newsvendor.py)).
+where $\sigma_{\text{King},i,t} = \sqrt{(\mathbb{E}[L_i]+R)\,\hat{\sigma}_{D,i,t}^2 + \operatorname{Var}(L_i)\,\hat{\mu}_{D,i,t}^2}$, evaluated to IEEE-754 `float64` machine precision inside Numba (`_ndtri_scalar_numba` in [`newsvendor.py`](../src/opti_stock/inventory/newsvendor.py)).
 
 ---
 
@@ -104,7 +104,7 @@ flowchart LR
 
 ### 3.1 Per-Section Runtime & OS Kernel-Capped Memory Telemetry (RTX 4060 Ti 8 GB + 32 GB RAM)
 
-Each `(store_id, section)` runs in an isolated worker subprocess bound to a Win32 Job Object hard memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY = 10.0 GB`, `NUMBA_NUM_THREADS = 4`), freeing training panels and CUDA boosters before DDLT propagation. Packing DDLT distributions into [`PackedDDLTBundle`](../src/probabilistic_modeling/inventory/newsvendor.py) allows **1,120 multi-product newsvendor + 42-day trajectory simulations per section to complete in just 16–23 seconds (~17 ms per 3,049-SKU 42-day newsvendor simulation)**:
+Each `(store_id, section)` runs in an isolated worker subprocess bound to a Win32 Job Object hard memory limit (`JOB_OBJECT_LIMIT_PROCESS_MEMORY = 10.0 GB`, `NUMBA_NUM_THREADS = 4`), freeing training panels and CUDA boosters before DDLT propagation. Packing DDLT distributions into [`PackedDDLTBundle`](../src/opti_stock/inventory/newsvendor.py) allows **1,120 multi-product newsvendor + 42-day trajectory simulations per section to complete in just 16–23 seconds (~17 ms per 3,049-SKU 42-day newsvendor simulation)**:
 
 | Store | Section | SKUs | `glm_hurdle` Fit+Pred (s) | `glm_hurdle` 7-Prof DDLT (s) | `xgboost_mean` GPU Fit+Pred (s) | `xgboost_quantile` GPU Fit+Pred (s) | `xgboost_quantile` 7-Prof DDLT (s) | **1,120 Newsvendor + Sim Runs (s)** | Peak Worker Commit (MB) | Section Total (s) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |

@@ -13,7 +13,7 @@ Point accuracy (WMAPE) alone cannot tell you whether your 95th-percentile stock 
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
@@ -67,7 +67,7 @@ pred_df = forecaster.predict(ts)
 `evaluate_quantile_wmape` automatically populates quantiles for parametric models and reports per-horizon, pooled (`all_horizons`), and cumulative (`horizon_sum`) metrics:
 
 ```python
-from probabilistic_modeling import evaluate_quantile_wmape
+from opti_stock import evaluate_quantile_wmape
 
 quantiles = (0.10, 0.50, 0.90, 0.95, 0.99)
 wmape_df = evaluate_quantile_wmape(pred_df, target_cols=ts.target_cols, quantiles=quantiles)
@@ -86,7 +86,7 @@ print(
 WSPL scales each SKU's pinball loss by its own in-sample naive MAE so slow-moving intermittent SKUs are not drowned out by fast movers:
 
 ```python
-from probabilistic_modeling import evaluate_wspl
+from opti_stock import evaluate_wspl
 
 wspl_df = evaluate_wspl(
     pred_df,
@@ -105,7 +105,7 @@ print(wspl_df[["demand_regime_name", "n_series", "wspl"]].to_string(index=False)
 Non-randomized discrete PIT checks whether your predicted daily distributions are calibrated (ideal: `pit_mean = 0.5`, `pit_std = 0.2887`, flat decile histogram around `1.0`):
 
 ```python
-from probabilistic_modeling import evaluate_forecast_pit
+from opti_stock import evaluate_forecast_pit
 
 pit_res = evaluate_forecast_pit(pred_df, target_cols=ts.target_cols, quantiles=quantiles)
 print(pit_res.report())
@@ -118,7 +118,7 @@ print(pit_res.report())
 Daily calibration does not automatically guarantee lead-time calibration (for example, positive day-to-day autocorrelation makes convolved DDLT too narrow). Check DDLT directly with `evaluate_ddlt_calibration`:
 
 ```python
-from probabilistic_modeling import evaluate_ddlt_calibration
+from opti_stock import evaluate_ddlt_calibration
 
 lead_time = {"S1": DiscreteDistribution.from_parametric("poisson", (2.5, 1))}
 ddlt_df = compute_lead_time_demand(
@@ -154,7 +154,7 @@ Look closely at `dispersion_ratio` in the report: values close to `1.0` indicate
 A single 28-period test split can be noisy or seasonal. Use `build_panel_sections` (or its M5 daily alias `build_m5_sections`) to evaluate across multiple rolling windows:
 
 ```python
-from probabilistic_modeling import build_panel_sections
+from opti_stock import build_panel_sections
 
 sections = build_panel_sections(
     min_period=int(sales_df["day"].min()),

@@ -15,7 +15,7 @@ We include a mix of fast-moving and intermittent items so the differences betwee
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import DiscreteTimeSeries
+from opti_stock import DiscreteTimeSeries
 
 def make_demo_data(n_stores=2, n_items=24, n_days=400, seed=0):
     rng = np.random.default_rng(seed)
@@ -75,7 +75,7 @@ ts_cat.add_calendar_features(calendar_df, day_of_week_col="wday")
 ## 2. Fit each model family
 
 ```python
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostCountForecaster,
     CatBoostQuantileForecaster,
     EmpiricalQuantileForecaster,
@@ -147,7 +147,7 @@ for name, (model, ts_view) in models.items():
 ## 3. Compare all models with the same metrics
 
 ```python
-from probabilistic_modeling import evaluate_forecast_pit, evaluate_quantile_wmape
+from opti_stock import evaluate_forecast_pit, evaluate_quantile_wmape
 
 rows = []
 for name, pred_df in predictions.items():

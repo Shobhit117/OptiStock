@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     InventorySimulator,
     compute_forecast_kings_target_inventory,

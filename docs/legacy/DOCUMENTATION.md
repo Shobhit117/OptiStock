@@ -1,6 +1,6 @@
 # Probabilistic Modeling — Architecture, Methods & Usage Guide
 
-This document explains **what** the library does, **how** it is put together, and **how to use it** for your own forecasting and inventory problems. It focuses on concepts and workflows rather than API minutiae; see [`docs/CODEBASE_GUIDE.md`](CODEBASE_GUIDE.md) for a function-by-function codebase walkthrough (what each symbol does, where it is used, why it is needed, and the mathematical/algorithmic internals of `ddlt.py`), the docstrings in `src/probabilistic_modeling/` for full parameter references, and the slides in `docs/slides/` for the underlying theory.
+This document explains **what** the library does, **how** it is put together, and **how to use it** for your own forecasting and inventory problems. It focuses on concepts and workflows rather than API minutiae; see [`docs/CODEBASE_GUIDE.md`](CODEBASE_GUIDE.md) for a function-by-function codebase walkthrough (what each symbol does, where it is used, why it is needed, and the mathematical/algorithmic internals of `ddlt.py`), the docstrings in `src/opti_stock/` for full parameter references, and the slides in `docs/slides/` for the underlying theory.
 
 ---
 
@@ -43,7 +43,7 @@ Every stage has a clear input/output contract, so you can enter or leave the pip
 
 ```text
 .
-├── src/probabilistic_modeling/      # the installable library
+├── src/opti_stock/      # the installable library
 │   ├── __init__.py                  # lazy top-level re-exports
 │   ├── distributions/
 │   │   ├── discrete.py              # DiscreteDistribution, PredictiveDistribution ABC
@@ -128,15 +128,15 @@ flowchart TD
 
 ### 2.3 Import conventions
 
-The most common objects are available directly from the top-level package; heavy dependencies (CatBoost, statsmodels) are only imported on first use, so `import probabilistic_modeling` stays fast.
+The most common objects are available directly from the top-level package; heavy dependencies (CatBoost, statsmodels) are only imported on first use, so `import opti_stock` stays fast.
 
 | What you need | Import from |
 |---|---|
-| Everyday objects | `probabilistic_modeling` (e.g. `DiscreteDistribution`, `DiscreteTimeSeries`, `GLMForecaster`, `simulate_inventory`) |
-| Distribution helpers | `probabilistic_modeling.distributions` |
-| Forecasters & metrics | `probabilistic_modeling.models` |
-| Inventory layer | `probabilistic_modeling.inventory` |
-| Low-level Numba kernels | `probabilistic_modeling.ddlt` (private `_..._numba` functions; not a stable API) |
+| Everyday objects | `opti_stock` (e.g. `DiscreteDistribution`, `DiscreteTimeSeries`, `GLMForecaster`, `simulate_inventory`) |
+| Distribution helpers | `opti_stock.distributions` |
+| Forecasters & metrics | `opti_stock.models` |
+| Inventory layer | `opti_stock.inventory` |
+| Low-level Numba kernels | `opti_stock.ddlt` (private `_..._numba` functions; not a stable API) |
 
 ---
 
@@ -199,7 +199,7 @@ A fitted forecaster can be saved to a **self-contained directory bundle** that c
 - Optional down-sampling of zero-demand rows and trimming of leading zeros (products not yet launched).
 - Optional fitting of historical best-fit distributions per series, used when lead time + review period extends beyond the forecast horizon.
 
-#### 4.1.1 Feature blocks, calendars and events (`probabilistic_modeling.features`)
+#### 4.1.1 Feature blocks, calendars and events (`opti_stock.features`)
 
 Richer features are added with `ts.add_feature_block(block)`; each block is serialized into the feature specification and replayed automatically at inference time. The full guide is [`docs/FEATURE_ENGINEERING.md`](FEATURE_ENGINEERING.md).
 
@@ -342,7 +342,7 @@ flowchart LR
 
 ### 4.9 DDLT calibration and the naive baseline
 
-Daily metrics can look fine while the **decision distribution** is wrong. Inventory targets are quantiles of the DDLT distribution, so `evaluate_ddlt_calibration` (`probabilistic_modeling.evaluation`) checks the DDLT itself against realised demand over the replenishment window. Because the lead time of a hypothetical backtest order is unknown, every statistic is an exact expectation over the lead-time distribution.
+Daily metrics can look fine while the **decision distribution** is wrong. Inventory targets are quantiles of the DDLT distribution, so `evaluate_ddlt_calibration` (`opti_stock.evaluation`) checks the DDLT itself against realised demand over the replenishment window. Because the lead time of a hypothetical backtest order is unknown, every statistic is an exact expectation over the lead-time distribution.
 
 | Metric | Calibrated value | How to read it |
 |---|---|---|
@@ -411,7 +411,7 @@ The tutorials describe the workflow step by step; code is kept to short sketches
 6. Evaluate with `compute_forecasting_metrics` (WMAPE) and `evaluate_quantile_forecasts` (pinball loss, coverage, CRPS).
 
 ```python
-from probabilistic_modeling import DiscreteTimeSeries, CatBoostQuantileForecaster
+from opti_stock import DiscreteTimeSeries, CatBoostQuantileForecaster
 
 ts = DiscreteTimeSeries(sales_df, ts_id_cols=["store_id", "item_id"], period_col="day",
                         var_col="demand", num_future_targets=7, num_test_days=28)
@@ -429,7 +429,7 @@ predictions = forecaster.predict(ts)
 4. Pass at least ~400 days (per anchor year) of sales history, both for training and to `predict_from_raw`.
 
 ```python
-from probabilistic_modeling.features import (GregorianCalendar, HinduCalendar, EventCalendar,
+from opti_stock.features import (GregorianCalendar, HinduCalendar, EventCalendar,
     CalendarDimension, CalendarFeatureBlock, AnnualLagBlock, EventLiftBlock)
 
 hindu = HinduCalendar()
@@ -466,7 +466,7 @@ ts.add_feature_block(EventLiftBlock(dim, hierarchy_col="cat_id"))
 5. Compare policies by re-running with different service levels, budgets, or forecasters (GLM vs CatBoost) and comparing fill rate against average stock and profit.
 
 ```python
-from probabilistic_modeling import simulate_inventory
+from opti_stock import simulate_inventory
 
 result = simulate_inventory(ddlt_df, lead_time=lead_time_dist, lead_time_keys=["store_id"],
                             policy="quantile", service_level=0.95,

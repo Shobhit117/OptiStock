@@ -48,10 +48,10 @@ print(sales_df.head())
 
 ## 2. Build a leak-free `DiscreteTimeSeries`
 
-[`DiscreteTimeSeries`](../../src/probabilistic_modeling/time_series.py) balances the panel, computes lagged and rolling features strictly from past periods (`<= t - 1`), creates multi-horizon targets `target_t_plus_0 .. target_t_plus_{H-1}`, and masks any training target that would leak into the test window.
+[`DiscreteTimeSeries`](../../src/opti_stock/time_series.py) balances the panel, computes lagged and rolling features strictly from past periods (`<= t - 1`), creates multi-horizon targets `target_t_plus_0 .. target_t_plus_{H-1}`, and masks any training target that would leak into the test window.
 
 ```python
-from probabilistic_modeling import DiscreteTimeSeries
+from opti_stock import DiscreteTimeSeries
 
 ts = DiscreteTimeSeries(
     sales_df,
@@ -76,7 +76,7 @@ print("Target columns:", ts.target_cols)
 We start with `GLMForecaster` (fast, interpretable Poisson / Negative-Binomial count regressions per group and horizon).
 
 ```python
-from probabilistic_modeling import GLMForecaster
+from opti_stock import GLMForecaster
 
 forecaster = GLMForecaster(train_groups=["store_id"])
 forecaster.fit(ts)
@@ -102,7 +102,7 @@ What `predict()` added:
 Next, define each store's stochastic supplier lead time as a `DiscreteDistribution` and compute exact DDLT distributions over `lead_time + cycle_time`:
 
 ```python
-from probabilistic_modeling import DiscreteDistribution, compute_lead_time_demand
+from opti_stock import DiscreteDistribution, compute_lead_time_demand
 
 lead_time = {
     "S1": DiscreteDistribution.from_parametric("poisson", (2.0, 1)),  # mean 3 days, min 1
@@ -131,7 +131,7 @@ print(f"First item-day DDLT: mean={d0.mean():.2f}, q95={int(d0.quantile(0.95))}"
 Feed `ddlt_df` directly into `simulate_inventory` to measure realized **fill rate**, **cycle service level**, and **average on-hand inventory** over the 28-day test window:
 
 ```python
-from probabilistic_modeling import simulate_inventory
+from opti_stock import simulate_inventory
 
 sim = simulate_inventory(
     ddlt_df,

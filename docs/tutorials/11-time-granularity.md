@@ -4,7 +4,7 @@
 > **Prerequisites:** [Tutorial 01 — Quickstart](01-quickstart.md) and [Tutorial 03 — Feature Engineering](03-feature-engineering.md).  
 > **Time:** ~12 min
 
-OptiStock defaults to daily panels (`freq="D"`), but [`TimeGranularity`](../../src/probabilistic_modeling/time_granularity.py) lets you work natively at **sub-daily** (`"h"`, `"30min"`, `"15min"`, `"2h"`), **super-daily** (`"W"`, `"MS"`, `"ME"`, `"7D"`), or abstract unitless (`"step"`) resolutions.
+OptiStock defaults to daily panels (`freq="D"`), but [`TimeGranularity`](../../src/opti_stock/time_granularity.py) lets you work natively at **sub-daily** (`"h"`, `"30min"`, `"15min"`, `"2h"`), **super-daily** (`"W"`, `"MS"`, `"ME"`, `"7D"`), or abstract unitless (`"step"`) resolutions.
 
 ---
 
@@ -13,7 +13,7 @@ OptiStock defaults to daily panels (`freq="D"`), but [`TimeGranularity`](../../s
 Use `parse_time_granularity` to see how OptiStock interprets any frequency string:
 
 ```python
-from probabilistic_modeling import parse_time_granularity
+from opti_stock import parse_time_granularity
 
 for f in ["D", "h", "30min", "W", "MS", "step"]:
     g = parse_time_granularity(f)
@@ -39,14 +39,14 @@ On sub-daily data, demand exhibits strong **diurnal** (hour-of-day) and **weekly
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
     compute_lead_time_demand,
     simulate_inventory,
 )
-from probabilistic_modeling.features import (
+from opti_stock.features import (
     CalendarDimension,
     CalendarFeatureBlock,
     GregorianCalendar,

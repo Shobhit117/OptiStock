@@ -12,10 +12,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling.distributions.quantile import ContinuousQuantileDistribution
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution
-from probabilistic_modeling.features import CalendarDimension, CalendarFeatureBlock, GregorianCalendar, HinduCalendar
-from probabilistic_modeling.inventory import (
+from opti_stock.distributions.quantile import ContinuousQuantileDistribution
+from opti_stock.distributions.discrete import DiscreteDistribution
+from opti_stock.features import CalendarDimension, CalendarFeatureBlock, GregorianCalendar, HinduCalendar
+from opti_stock.inventory import (
     AutoPolicy,
     ForecastKingsPolicy,
     InventorySimulator,
@@ -30,7 +30,7 @@ from probabilistic_modeling.inventory import (
     solve_multi_product_newsvendor,
     solve_multi_product_newsvendor_kings,
 )
-from probabilistic_modeling.time_series import DiscreteTimeSeries
+from opti_stock.time_series import DiscreteTimeSeries
 
 
 def _make_panel_and_history(seed: int = 42, fractional: bool = False):

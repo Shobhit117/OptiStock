@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import nbinom, poisson
 
-from probabilistic_modeling import (
+from opti_stock import (
     DEFAULT_QUANTILES,
     DiscreteDistribution,
     build_m5_sections,
@@ -14,7 +14,7 @@ from probabilistic_modeling import (
     evaluate_quantile_wmape,
     populate_model_quantiles,
 )
-from probabilistic_modeling.models.catboost_quantile import quantile_col_name
+from opti_stock.models.catboost_quantile import quantile_col_name
 
 
 def test_build_m5_sections_default_and_rolling():

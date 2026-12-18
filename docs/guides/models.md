@@ -33,7 +33,7 @@ Complete reference for every forecasting model in OptiStock: what each model out
 
 ## 2. `GLMForecaster` (Poisson / NB2 / Zero-Hurdle)
 
-Source: [`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py)
+Source: [`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)
 
 Fits grouped count GLMs per `(train_groups, horizon)` using fast Numba-accelerated log-likelihood & gradient solvers:
 - **Standard mode (`hurdle=False`)**: fits **Poisson** when training variance $\le$ mean (`overdispersion == 0`) and **Negative Binomial (NB2)** when variance $>$ mean.
@@ -59,7 +59,7 @@ Fits grouped count GLMs per `(train_groups, horizon)` using fast Numba-accelerat
 
 ## 3. `CatBoostQuantileForecaster` (Global Multi-Horizon MultiQuantile)
 
-Source: [`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py) & [`models/catboost_quantile.py`](../../src/probabilistic_modeling/models/catboost_quantile.py)
+Source: [`models/forecasters.py`](../../src/opti_stock/models/forecasters.py) & [`models/catboost_quantile.py`](../../src/opti_stock/models/catboost_quantile.py)
 
 Stacks all $H$ horizons into a single long panel per partition group using `HorizonStackSpec`, aligning target-day covariates (`<feat>` + `<feat>_lag_minus_<h>`) into one column and adding explicit `horizon` and `horizon_mod_7` features:
 
@@ -87,7 +87,7 @@ Stacks all $H$ horizons into a single long panel per partition group using `Hori
 
 ## 4. `XGBoostQuantileForecaster` (GPU Vector-Leaf MultiQuantile)
 
-Source: [`models/xgboost_quantile.py`](../../src/probabilistic_modeling/models/xgboost_quantile.py)
+Source: [`models/xgboost_quantile.py`](../../src/opti_stock/models/xgboost_quantile.py)
 
 GPU-native global multi-horizon quantile forecaster using XGBoost's vector-leaf **`multi_output_tree`** strategy with `reg:quantileerror`:
 
@@ -115,7 +115,7 @@ GPU-native global multi-horizon quantile forecaster using XGBoost's vector-leaf 
 
 ## 5. `XGBoostMeanForecaster` (Mean-Only Global GBDT)
 
-Source: [`models/xgboost_mean.py`](../../src/probabilistic_modeling/models/xgboost_mean.py)
+Source: [`models/xgboost_mean.py`](../../src/opti_stock/models/xgboost_mean.py)
 
 Fast global multi-horizon point-mean forecaster built on the same `HorizonStackSpec` and `QuantileDMatrix` machinery, supporting objectives such as `"count:poisson"` (default), `"reg:squarederror"`, and `"reg:tweedie"`.
 
@@ -126,7 +126,7 @@ Fast global multi-horizon point-mean forecaster built on the same `HorizonStackS
 
 ## 6. `CatBoostCountForecaster` (Parametric Count GBT)
 
-Source: [`models/catboost_count.py`](../../src/probabilistic_modeling/models/catboost_count.py)
+Source: [`models/catboost_count.py`](../../src/opti_stock/models/catboost_count.py)
 
 Combines gradient-boosted trees with exact parametric count PMFs:
 - Fits a global stacked CatBoost Poisson regressor for the conditional mean (or, with `hurdle=True`, a `Logloss` occurrence classifier + positive-only `Poisson` magnitude regressor).
@@ -146,7 +146,7 @@ Combines gradient-boosted trees with exact parametric count PMFs:
 
 ## 7. `RegimeRouterForecaster` (SBC Demand-Regime Router)
 
-Source: [`models/router.py`](../../src/probabilistic_modeling/models/router.py)
+Source: [`models/router.py`](../../src/opti_stock/models/router.py)
 
 Partitions series by their training SBC demand regime (`classify_demand_regimes`) and trains/scores two specialized sub-forecasters behind a single `ProbabilisticForecaster` interface:
 
@@ -160,7 +160,7 @@ Saves both child bundles inside subdirectories and reloads seamlessly via `load_
 
 ## 8. `EmpiricalQuantileForecaster` (Rolling Baseline)
 
-Source: [`models/baseline.py`](../../src/probabilistic_modeling/models/baseline.py)
+Source: [`models/baseline.py`](../../src/opti_stock/models/baseline.py)
 
 Non-parametric rolling empirical-quantile yardstick using `DenseHistory`:
 - `method="trailing"` (default, `window=56`): empirical quantiles over the last `window` periods `[t - window, t)`.
@@ -172,12 +172,12 @@ Produces the exact same quantile and mean columns as `CatBoostQuantileForecaster
 
 ## 9. Legacy models & universal bundle loading
 
-- **`LegacyPerHorizonCatBoostForecaster`** ([`models/legacy.py`](../../src/probabilistic_modeling/models/legacy.py)): the original one-CatBoost-model-per-horizon implementation, retained for backward compatibility with older saved bundles and ablation comparisons.
-- **`load_forecaster(out_dir)`** ([`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py)): inspects `forecaster_meta.json` (and legacy metadata files) to automatically instantiate and load any saved forecaster (`GLMForecaster`, `CatBoostQuantileForecaster`, `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, `CatBoostCountForecaster`, `RegimeRouterForecaster`, `EmpiricalQuantileForecaster`, or `LegacyPerHorizonCatBoostForecaster`).
+- **`LegacyPerHorizonCatBoostForecaster`** ([`models/legacy.py`](../../src/opti_stock/models/legacy.py)): the original one-CatBoost-model-per-horizon implementation, retained for backward compatibility with older saved bundles and ablation comparisons.
+- **`load_forecaster(out_dir)`** ([`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)): inspects `forecaster_meta.json` (and legacy metadata files) to automatically instantiate and load any saved forecaster (`GLMForecaster`, `CatBoostQuantileForecaster`, `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, `CatBoostCountForecaster`, `RegimeRouterForecaster`, `EmpiricalQuantileForecaster`, or `LegacyPerHorizonCatBoostForecaster`).
 
 ---
 
 ## 10. Quantile-to-PMF reconstruction & SBC regimes
 
-- **Quantile → discrete PMF** ([`distributions/quantile.py`](../../src/probabilistic_modeling/distributions/quantile.py)): applies Chernozhukov rearrangement (`rearrange_quantiles`) to eliminate quantile crossings, clips at 0, linearly interpolates the CDF over integer grid points $0, 1, \dots, M$, and differences consecutive CDF values to obtain a valid discrete PMF.
-- **SBC regime classification** ([`classify_demand_regimes`](../../src/probabilistic_modeling/time_series.py)): classifies every series into `smooth`, `erratic`, `intermittent`, or `lumpy` strictly from training periods using `SBC_ADI_THRESHOLD = 1.32` and `SBC_CV2_THRESHOLD = 0.49`.
+- **Quantile → discrete PMF** ([`distributions/quantile.py`](../../src/opti_stock/distributions/quantile.py)): applies Chernozhukov rearrangement (`rearrange_quantiles`) to eliminate quantile crossings, clips at 0, linearly interpolates the CDF over integer grid points $0, 1, \dots, M$, and differences consecutive CDF values to obtain a valid discrete PMF.
+- **SBC regime classification** ([`classify_demand_regimes`](../../src/opti_stock/time_series.py)): classifies every series into `smooth`, `erratic`, `intermittent`, or `lumpy` strictly from training periods using `SBC_ADI_THRESHOLD = 1.32` and `SBC_CV2_THRESHOLD = 0.49`.

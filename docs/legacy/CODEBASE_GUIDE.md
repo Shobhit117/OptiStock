@@ -1,6 +1,6 @@
-# Codebase & Algorithm Deep-Dive Guide (`probabilistic_modeling`)
+# Codebase & Algorithm Deep-Dive Guide (`opti_stock`)
 
-This guide explains **what every piece of code in `probabilistic_modeling` does, where it is used, and why it is needed**, with a special mathematical and algorithmic deep dive into the Numba kernels in [`src/probabilistic_modeling/ddlt.py`](../src/probabilistic_modeling/ddlt.py).
+This guide explains **what every piece of code in `opti_stock` does, where it is used, and why it is needed**, with a special mathematical and algorithmic deep dive into the Numba kernels in [`src/opti_stock/ddlt.py`](../src/opti_stock/ddlt.py).
 
 For mathematical modeling background and CLI recipes, see also [`docs/DOCUMENTATION.md`](DOCUMENTATION.md).
 
@@ -80,7 +80,7 @@ flowchart TD
 
 ## 2. Deep Dive: `ddlt.py` — Numba Kernels, FFT Convolution & DDLT Propagation
 
-[`src/probabilistic_modeling/ddlt.py`](../src/probabilistic_modeling/ddlt.py) is the computational core of the library. Every function in it is designed so that propagating uncertainty across thousands of `(item, day)` rows runs in compiled Numba machine code without Python interpreter overhead or unnecessary heap allocations.
+[`src/opti_stock/ddlt.py`](../src/opti_stock/ddlt.py) is the computational core of the library. Every function in it is designed so that propagating uncertainty across thousands of `(item, day)` rows runs in compiled Numba machine code without Python interpreter overhead or unnecessary heap allocations.
 
 ### 2.1 Why DDLT Requires Full Distribution Algebra
 
@@ -100,19 +100,19 @@ where $X_{t, k}$ is the random demand on day $t + k - 1$ (or $t + k$ if `pred_fi
 
 ### 2.2 Support Truncation, Tail Lumping & `support_tol_for_service_level`
 
-Parametric distributions like Poisson and Negative Binomial have infinite support $\{0, 1, 2, \dots\}$. To represent them in finite memory as a [`DiscreteDistribution`](../src/probabilistic_modeling/distributions/discrete.py), we must choose a finite upper bound $K$ (`sup_max = int(ppf(1 - tol))`).
+Parametric distributions like Poisson and Negative Binomial have infinite support $\{0, 1, 2, \dots\}$. To represent them in finite memory as a [`DiscreteDistribution`](../src/opti_stock/distributions/discrete.py), we must choose a finite upper bound $K$ (`sup_max = int(ppf(1 - tol))`).
 
 #### Why Tail Mass is *Lumped* Into Bin $K$ Instead of Renormalized
 Suppose we truncate a distribution at $K$ with upper-tail probability $\varepsilon = \mathbb{P}(X > K) \le \text{tol}$:
 - **If we renormalized** ($\tilde{p}(x) = p(x) / (1 - \varepsilon)$): Every interior probability $p(x)$ and every interior CDF value $F(x)$ for $x < K$ would be inflated by $1 / (1 - \varepsilon)$. Across $m$ convolutions, that inflation compounds by $(1 - \varepsilon)^{-m}$, distorting quantiles even in the body of the distribution.
-- **Why [`_lump_upper_tail`](../src/probabilistic_modeling/distributions/discrete.py) lumps $\varepsilon$ into bin $K$**:
+- **Why [`_lump_upper_tail`](../src/opti_stock/distributions/discrete.py) lumps $\varepsilon$ into bin $K$**:
   By setting $\tilde{p}(K) = p(K) + \mathbb{P}(X > K)$ and leaving $\tilde{p}(x) = p(x)$ untouched for all $x < K$:
   1. The interior CDF $\tilde{F}(x) = F(x)$ is **exact** for every $x < K$.
-  2. When $m$ distributions with upper-tail tolerances $\varepsilon_1, \dots, \varepsilon_m$ are convolved, the interior CDF of their sum is exact up to at least $1 - \sum_{i=1}^m \varepsilon_i$ (tracked via [`_combine_truncation`](../src/probabilistic_modeling/distributions/discrete.py) on `DiscreteDistribution._truncated_upper_tail`).
-  3. If a caller later requests `dist.quantile(alpha)` with $1 - \alpha \le \varepsilon_{\text{total}}$ and the quantile lands on the final bin $K$, [`DiscreteDistribution.quantile`](../src/probabilistic_modeling/distributions/discrete.py) emits a [`TruncatedSupportWarning`](../src/probabilistic_modeling/distributions/discrete.py) alerting the user that the requested quantile may be clamped at the truncation boundary.
+  2. When $m$ distributions with upper-tail tolerances $\varepsilon_1, \dots, \varepsilon_m$ are convolved, the interior CDF of their sum is exact up to at least $1 - \sum_{i=1}^m \varepsilon_i$ (tracked via [`_combine_truncation`](../src/opti_stock/distributions/discrete.py) on `DiscreteDistribution._truncated_upper_tail`).
+  3. If a caller later requests `dist.quantile(alpha)` with $1 - \alpha \le \varepsilon_{\text{total}}$ and the quantile lands on the final bin $K$, [`DiscreteDistribution.quantile`](../src/opti_stock/distributions/discrete.py) emits a [`TruncatedSupportWarning`](../src/opti_stock/distributions/discrete.py) alerting the user that the requested quantile may be clamped at the truncation boundary.
 
 #### How `support_tol_for_service_level` Prevents Truncation Bias
-When solving a high-margin newsvendor problem (where critical ratios $\frac{p - c + b}{p + b}$ can reach $0.995$) or requesting a high service level $\alpha$, [`support_tol_for_service_level(max_service_level, n_convolutions)`](../src/probabilistic_modeling/ddlt.py) computes:
+When solving a high-margin newsvendor problem (where critical ratios $\frac{p - c + b}{p + b}$ can reach $0.995$) or requesting a high service level $\alpha$, [`support_tol_for_service_level(max_service_level, n_convolutions)`](../src/opti_stock/ddlt.py) computes:
 
 $$\text{tol}_{\text{daily}} = \min\!\left(\text{base\_tol}, \; \frac{1 - \alpha_{\max}}{10 \cdot m}\right)$$
 
@@ -126,12 +126,12 @@ When convolving two discrete PMFs $a$ (length $n$) and $b$ (length $m$), the out
 
 $$c[k] = \sum_{i+j=k} a[i]\,b[j]$$
 
-In [`_convolve_1d_numba`](../src/probabilistic_modeling/ddlt.py):
-- **Small supports ($n \cdot m \le 4096$, `_FFT_COST_THRESHOLD`)**: Uses [`_convolve_direct_numba`](../src/probabilistic_modeling/ddlt.py), a cache-friendly $O(n \cdot m)$ double loop that skips zeros (`if ai == 0.0: continue`) and has zero FFT buffer allocation overhead.
-- **Large supports ($n \cdot m > 4096$)**: Uses [`_convolve_fft_numba`](../src/probabilistic_modeling/ddlt.py), an $O(N \log N)$ Radix-2 Cooley-Tukey FFT where $N = 2^{\lceil \log_2(n + m - 1) \rceil}$.
+In [`_convolve_1d_numba`](../src/opti_stock/ddlt.py):
+- **Small supports ($n \cdot m \le 4096$, `_FFT_COST_THRESHOLD`)**: Uses [`_convolve_direct_numba`](../src/opti_stock/ddlt.py), a cache-friendly $O(n \cdot m)$ double loop that skips zeros (`if ai == 0.0: continue`) and has zero FFT buffer allocation overhead.
+- **Large supports ($n \cdot m > 4096$)**: Uses [`_convolve_fft_numba`](../src/opti_stock/ddlt.py), an $O(N \log N)$ Radix-2 Cooley-Tukey FFT where $N = 2^{\lceil \log_2(n + m - 1) \rceil}$.
 
 #### Mathematical Derivation of the 2-in-1 Real-Signal Complex FFT Packing
-Because both PMFs $a$ and $b$ are **real-valued** signals, running two separate complex forward FFTs (`FFT(a)` and `FFT(b)`) would waste half of the imaginary lanes. Instead, [`_convolve_fft_numba`](../src/probabilistic_modeling/ddlt.py) packs both real arrays into a **single** complex array of length $N$:
+Because both PMFs $a$ and $b$ are **real-valued** signals, running two separate complex forward FFTs (`FFT(a)` and `FFT(b)`) would waste half of the imaginary lanes. Instead, [`_convolve_fft_numba`](../src/opti_stock/ddlt.py) packs both real arrays into a **single** complex array of length $N$:
 
 $$z[k] = a[k] + i \, b[k], \quad k = 0, \dots, N-1$$
 
@@ -165,7 +165,7 @@ Given a discrete PMF on support $x_k = \text{min\_val} + k \cdot \text{bin\_size
 
 $$F^{-1}(\alpha) = \inf\{x_k : F(x_k) \ge \alpha\}$$
 
-[`ddlt.py`](../src/probabilistic_modeling/ddlt.py) provides three specialized Numba quantile routines depending on the number of queries $m$ and support length $n$:
+[`ddlt.py`](../src/opti_stock/ddlt.py) provides three specialized Numba quantile routines depending on the number of queries $m$ and support length $n$:
 
 1. **Single query (`_pmf_quantile_scalar_numba`)**: Accumulates `cum += pmf[i]` in a scalar register and returns immediately as soon as `cum >= alpha - 1e-12`. Uses **$O(1)$ auxiliary memory** (never allocates a CDF array) and stops early in the lower/middle body of the distribution.
 2. **Pre-built CDF binary search (`_cdf_quantile_scalar_numba`)**: Uses $O(\log n)$ binary search (`lo, hi`) over a precomputed CDF array.
@@ -185,17 +185,17 @@ When a time series has historical observations mainly in a single parametric fam
 
 $$S_1 = X_{\text{hist}}, \quad S_2 = S_1 * X_{\text{hist}}, \quad \dots, \quad S_{l_{\max}} = S_{l_{\max}-1} * X_{\text{hist}}$$
 
-[`_build_prefix_cdfs_numba`](../src/probabilistic_modeling/ddlt.py) computes all $l_{\max}$ prefix convolutions sequentially and converts each one to its monotone CDF in a `NumbaList`. This is used inside:
-- [`_quantiles_to_pmf_numba`](../src/probabilistic_modeling/ddlt.py): when a lead time $l$ exceeds the number of forecasted quantile horizons $H$, the remaining $l - H$ days are filled from the precomputed fallback CDFs.
-- [`_count_pmf_truncated_numba`](../src/probabilistic_modeling/ddlt.py): when `mu` is `NaN` or `<= 0` for a GLM horizon, falls back to `hist_cdf`.
+[`_build_prefix_cdfs_numba`](../src/opti_stock/ddlt.py) computes all $l_{\max}$ prefix convolutions sequentially and converts each one to its monotone CDF in a `NumbaList`. This is used inside:
+- [`_quantiles_to_pmf_numba`](../src/opti_stock/ddlt.py): when a lead time $l$ exceeds the number of forecasted quantile horizons $H$, the remaining $l - H$ days are filled from the precomputed fallback CDFs.
+- [`_count_pmf_truncated_numba`](../src/opti_stock/ddlt.py): when `mu` is `NaN` or `<= 0` for a GLM horizon, falls back to `hist_cdf`.
 
 ---
 
 ### 2.6 Log-Space Poisson & Negative Binomial PMF Generation (`_count_pmf_truncated_numba`)
 
-In [`GLMForecaster`](../src/probabilistic_modeling/models/forecasters.py), each row $(i, t)$ and horizon $h$ produces a predicted mean $\mu_{i,t,h} = \exp(x_{i,t}^\top \beta_h)$ and dispersion $\alpha_h$. Calling `scipy.stats.nbinom.pmf` or `scipy.stats.poisson.pmf` inside a loop over 30,000 items $\times$ 28 days $\times$ 7 horizons = **5.88 million calls** would spend minutes in Python/SciPy wrapper overhead.
+In [`GLMForecaster`](../src/opti_stock/models/forecasters.py), each row $(i, t)$ and horizon $h$ produces a predicted mean $\mu_{i,t,h} = \exp(x_{i,t}^\top \beta_h)$ and dispersion $\alpha_h$. Calling `scipy.stats.nbinom.pmf` or `scipy.stats.poisson.pmf` inside a loop over 30,000 items $\times$ 28 days $\times$ 7 horizons = **5.88 million calls** would spend minutes in Python/SciPy wrapper overhead.
 
-[`_count_pmf_truncated_numba`](../src/probabilistic_modeling/ddlt.py) replaces SciPy completely inside Numba:
+[`_count_pmf_truncated_numba`](../src/opti_stock/ddlt.py) replaces SciPy completely inside Numba:
 - **Poisson ($\alpha \text{ is NaN or } \le 0$)**:
   $$\log \mathbb{P}(X = k) = k \log \mu - \mu - \ln \Gamma(k + 1)$$
 - **NB2 ($\alpha > 0$, with $r = 1/\alpha$ and $p = \frac{r}{r + \mu}$)**:
@@ -206,7 +206,7 @@ In [`GLMForecaster`](../src/probabilistic_modeling/models/forecasters.py), each 
 
 ### 2.7 Random-Sum Mixture Accumulation (`_random_sum_aligned_numba`)
 
-Given daily demand distributions $X_1, X_2, \dots, X_{l_{\max}}$ (all with `bin_size == 1`) and a lead-time distribution $L$ (shifted by `cycle_time`), [`_random_sum_aligned_numba`](../src/probabilistic_modeling/ddlt.py) computes the compound DDLT distribution in a single sequential pass:
+Given daily demand distributions $X_1, X_2, \dots, X_{l_{\max}}$ (all with `bin_size == 1`) and a lead-time distribution $L$ (shifted by `cycle_time`), [`_random_sum_aligned_numba`](../src/opti_stock/ddlt.py) computes the compound DDLT distribution in a single sequential pass:
 
 1. Maintains the running convolution `curr_pmf` and `curr_min` of $S_l = X_1 + \dots + X_l$ as $l$ steps from $1$ to $l_{\max}$.
 2. Whenever $l$ matches the next positive-probability lead-time support point $l = \text{lt\_min} + idx \cdot \text{lt\_bin\_size}$ with weight $w = \mathbb{P}(L + R = l) > 0$:
@@ -219,7 +219,7 @@ Because $S_l = S_{l-1} * X_l$ reuses $S_{l-1}$ at every step, computing the enti
 
 ### 2.8 Quantile Spline Inversion (`_quantiles_to_pmf_numba`)
 
-When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_modeling/models/forecasters.py) or [`EmpiricalQuantileForecaster`](../src/probabilistic_modeling/models/baseline.py)) predicts $K$ quantiles $\hat{q}(\tau_1), \dots, \hat{q}(\tau_K)$ for a discrete count demand variable, [`_quantiles_to_pmf_numba`](../src/probabilistic_modeling/ddlt.py) converts that continuous quantile curve into an integer PMF on $\{0, 1, \dots, M\}$:
+When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/opti_stock/models/forecasters.py) or [`EmpiricalQuantileForecaster`](../src/opti_stock/models/baseline.py)) predicts $K$ quantiles $\hat{q}(\tau_1), \dots, \hat{q}(\tau_K)$ for a discrete count demand variable, [`_quantiles_to_pmf_numba`](../src/opti_stock/ddlt.py) converts that continuous quantile curve into an integer PMF on $\{0, 1, \dots, M\}$:
 
 1. **Non-crossing rearrangement**: Sorts and clips the quantile values so $0 \le \hat{q}_1 \le \dots \le \hat{q}_K$.
 2. **Zero-inflation fast path**: If $\hat{q}_K \le 0$, returns a degenerate point mass of $1.0$ at $0$.
@@ -230,204 +230,204 @@ When a quantile forecaster ([`CatBoostQuantileForecaster`](../src/probabilistic_
 
 ## 3. Deep Dive: `_panel.py` — `DenseHistory` `O(1)` Panel Indexing
 
-[`src/probabilistic_modeling/_panel.py`](../src/probabilistic_modeling/_panel.py) defines [`DenseHistory`](../src/probabilistic_modeling/_panel.py).
+[`src/opti_stock/_panel.py`](../src/opti_stock/_panel.py) defines [`DenseHistory`](../src/opti_stock/_panel.py).
 
-- **What problem it solves**: During multi-step DDLT propagation (when `pred_first_day=True`, row $(i, t)$ needs predictions from future rows $(i, t+1), \dots, (i, t+l-1)$) and rolling empirical quantile lookups ([`EmpiricalQuantileForecaster`](../src/probabilistic_modeling/models/baseline.py)), filtering a Pandas DataFrame via boolean masks `df[(df['item_id'] == i) & (df['day'] == t)]` inside a loop takes $O(\text{rows})$ per lookup ($O(\text{rows}^2)$ total).
+- **What problem it solves**: During multi-step DDLT propagation (when `pred_first_day=True`, row $(i, t)$ needs predictions from future rows $(i, t+1), \dots, (i, t+l-1)$) and rolling empirical quantile lookups ([`EmpiricalQuantileForecaster`](../src/opti_stock/models/baseline.py)), filtering a Pandas DataFrame via boolean masks `df[(df['item_id'] == i) & (df['day'] == t)]` inside a loop takes $O(\text{rows})$ per lookup ($O(\text{rows}^2)$ total).
 - **How `DenseHistory` works**:
-  1. [`DenseHistory.from_frame`](../src/probabilistic_modeling/_panel.py) maps each unique series key to a dense row index $s \in \{0, \dots, S-1\}$ and each period to an integer column offset $d = \text{day} - \text{min\_day} \in \{0, \dots, T-1\}$.
+  1. [`DenseHistory.from_frame`](../src/opti_stock/_panel.py) maps each unique series key to a dense row index $s \in \{0, \dots, S-1\}$ and each period to an integer column offset $d = \text{day} - \text{min\_day} \in \{0, \dots, T-1\}$.
   2. Allocates a contiguous 2D `float64` matrix `values[s, d]` (filled with `NaN` where unobserved) and a boolean mask `valid[s, d]`.
-  3. [`DenseHistory.locate`](../src/probabilistic_modeling/_panel.py) converts any query DataFrame into `(series_idx, day_idx)` integer arrays so downstream Numba/NumPy loops can slice `values[s, d_start:d_end]` in **$O(1)$ time**.
+  3. [`DenseHistory.locate`](../src/opti_stock/_panel.py) converts any query DataFrame into `(series_idx, day_idx)` integer arrays so downstream Numba/NumPy loops can slice `values[s, d_start:d_end]` in **$O(1)$ time**.
 
 ---
 
 ## 4. Complete Module & Function Reference (What / Where / Why)
 
-### 4.1 [`distributions/discrete.py`](../src/probabilistic_modeling/distributions/discrete.py)
+### 4.1 [`distributions/discrete.py`](../src/opti_stock/distributions/discrete.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`TruncatedSupportWarning`](../src/probabilistic_modeling/distributions/discrete.py) | `UserWarning` subclass emitted when `quantile(alpha)` lands on a truncated upper-tail bin. | Emitted in `DiscreteDistribution.quantile`; exported at package root. | Warns users when high service-level quantiles (e.g. `0.999`) are clamped by finite support truncation. |
-| [`_combine_truncation(a, b)`](../src/probabilistic_modeling/distributions/discrete.py) | Returns `min(1.0, a + b)` for upper-tail truncation bounds. | `DiscreteDistribution.__add__` and `random_sum`. | By union bound, convolving two distributions with tail bounds $\varepsilon_a, \varepsilon_b$ has tail bound at most $\varepsilon_a + \varepsilon_b$. |
-| [`_lump_upper_tail(pmf, tail_mass)`](../src/probabilistic_modeling/distributions/discrete.py) | Adds truncated upper-tail mass `1 - sum(pmf)` into `pmf[-1]` instead of renormalizing. | `DiscreteDistribution.from_data` and `from_glm`. | Keeps interior CDF values $F(x)$ for $x < \max$ exact rather than inflating every bin by $1/(1-\varepsilon)$. |
-| [`PredictiveDistribution`](../src/probabilistic_modeling/distributions/discrete.py) | Abstract base class defining `mean`, `variance`, `std`, `median`, `quantile`, `sample`, `crps`. | Subclassed by `DiscreteDistribution` and `ContinuousQuantileDistribution`. | Provides a polymorphic interface across discrete PMF and continuous quantile representations. |
-| [`compute_best_fit_distribution(data)`](../src/probabilistic_modeling/distributions/discrete.py) | Fits `nbinom`, `binom`, `poisson`, `geom`, `uniform` via method of moments and selects lowest discrete RMSE. | `DiscreteTimeSeries._fit_distributions` and `DiscreteDistribution.from_data(method="best_fit")`. | Automatic stationary fallback distribution for long lead times or missing forecast horizons. |
-| [`DiscreteDistribution`](../src/probabilistic_modeling/distributions/discrete.py) | Immutable-style 1D discrete probability distribution over `min + k * bin_size`. Supports `+` (FFT/direct convolution), `@` (mixture), `random_sum`, `quantile`, `crps`, `sample`, `merge_bins`, `split_bins`. | Core distribution type across `ddlt.py`, `time_series.py`, `forecasters.py`, `newsvendor.py`, `simulation.py`, `ddlt_calibration.py`. | Unifies empirical histograms, parametric GLM distributions, quantile-derived PMFs, and compound DDLT distributions under one algebraic type. |
+| [`TruncatedSupportWarning`](../src/opti_stock/distributions/discrete.py) | `UserWarning` subclass emitted when `quantile(alpha)` lands on a truncated upper-tail bin. | Emitted in `DiscreteDistribution.quantile`; exported at package root. | Warns users when high service-level quantiles (e.g. `0.999`) are clamped by finite support truncation. |
+| [`_combine_truncation(a, b)`](../src/opti_stock/distributions/discrete.py) | Returns `min(1.0, a + b)` for upper-tail truncation bounds. | `DiscreteDistribution.__add__` and `random_sum`. | By union bound, convolving two distributions with tail bounds $\varepsilon_a, \varepsilon_b$ has tail bound at most $\varepsilon_a + \varepsilon_b$. |
+| [`_lump_upper_tail(pmf, tail_mass)`](../src/opti_stock/distributions/discrete.py) | Adds truncated upper-tail mass `1 - sum(pmf)` into `pmf[-1]` instead of renormalizing. | `DiscreteDistribution.from_data` and `from_glm`. | Keeps interior CDF values $F(x)$ for $x < \max$ exact rather than inflating every bin by $1/(1-\varepsilon)$. |
+| [`PredictiveDistribution`](../src/opti_stock/distributions/discrete.py) | Abstract base class defining `mean`, `variance`, `std`, `median`, `quantile`, `sample`, `crps`. | Subclassed by `DiscreteDistribution` and `ContinuousQuantileDistribution`. | Provides a polymorphic interface across discrete PMF and continuous quantile representations. |
+| [`compute_best_fit_distribution(data)`](../src/opti_stock/distributions/discrete.py) | Fits `nbinom`, `binom`, `poisson`, `geom`, `uniform` via method of moments and selects lowest discrete RMSE. | `DiscreteTimeSeries._fit_distributions` and `DiscreteDistribution.from_data(method="best_fit")`. | Automatic stationary fallback distribution for long lead times or missing forecast horizons. |
+| [`DiscreteDistribution`](../src/opti_stock/distributions/discrete.py) | Immutable-style 1D discrete probability distribution over `min + k * bin_size`. Supports `+` (FFT/direct convolution), `@` (mixture), `random_sum`, `quantile`, `crps`, `sample`, `merge_bins`, `split_bins`. | Core distribution type across `ddlt.py`, `time_series.py`, `forecasters.py`, `newsvendor.py`, `simulation.py`, `ddlt_calibration.py`. | Unifies empirical histograms, parametric GLM distributions, quantile-derived PMFs, and compound DDLT distributions under one algebraic type. |
 
 ---
 
-### 4.2 [`distributions/quantile.py`](../src/probabilistic_modeling/distributions/quantile.py)
+### 4.2 [`distributions/quantile.py`](../src/opti_stock/distributions/quantile.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`DEFAULT_QUANTILES`](../src/probabilistic_modeling/distributions/quantile.py) | 15-point quantile grid `(0.01, 0.05, 0.10, ..., 0.95, 0.99)`. | Default grid for `CatBoostQuantileForecaster` and `EmpiricalQuantileForecaster`. | Captures both lower/upper tails and body resolution for spline inversion into discrete PMFs. |
-| [`validate_quantile_levels(quantiles)`](../src/probabilistic_modeling/distributions/quantile.py) | Validates that quantile levels are 1D, strictly increasing, and in `(0, 1)`. | `CatBoostQuantileForecaster`, `EmpiricalQuantileForecaster`, `ContinuousQuantileDistribution`, `evaluate_quantile_forecasts`. | Prevents invalid probability levels or unsorted knots before training or spline interpolation. |
-| [`rearrange_quantiles(q_preds, clip_Zero=True)`](../src/probabilistic_modeling/distributions/quantile.py) | Sorts predicted quantiles along the last axis (Chernozhukov et al. 2010 rearrangement) and clips at `0`. | `predict_catboost_quantile`, `ContinuousQuantileDistribution`, `quantiles_to_pmf`. | Multi-quantile regression trees do not enforce $\hat{q}(\tau_1) \le \hat{q}(\tau_2)$ by architecture; sorting restores monotonicity and weakly reduces pinball loss. |
-| [`quantiles_to_pmf` / `quantiles_to_distribution`](../src/probabilistic_modeling/distributions/quantile.py) | Converts predicted quantile vectors into `DiscreteDistribution` objects via `_quantiles_to_pmf_numba`. | `ContinuousQuantileDistribution.to_discrete`, `DDLTCalculator`. | Bridges non-parametric quantile forecasts with discrete convolution algebra (`+`, `random_sum`). |
-| [`quantiles_to_mean(levels, q_preds, tol)`](../src/probabilistic_modeling/distributions/quantile.py) | Computes expected value $\mathbb{E}[X]$ of the discrete distribution implied by each row's quantiles in parallel (`_batch_quantiles_to_mean_numba`). | `CatBoostQuantileForecaster.predict`, `EmpiricalQuantileForecaster.predict`. | Produces `<target>_mu` point forecasts directly from quantile grids without materializing Python `DiscreteDistribution` objects. |
-| [`pinball_loss(y_true, q_pred, alpha)`](../src/probabilistic_modeling/distributions/quantile.py) | Asymmetric quantile check loss $\rho_\alpha(y - \hat{q})$. | `evaluate_quantile_forecasts`, `evaluate_ddlt_calibration`. | Proper scoring rule for evaluating calibration and sharpness at a specific quantile level $\alpha$. |
-| [`quantile_crps(y_true, q_preds, quantiles)`](../src/probabilistic_modeling/distributions/quantile.py) | Approximates CRPS from a finite quantile grid using trapezoidal integration + tail triangles: $\text{CRPS}(F, y) = 2 \int_0^1 \rho_\alpha(y - F^{-1}(\alpha))\,d\alpha$. | `evaluate_quantile_forecasts`, `ContinuousQuantileDistribution.crps`. | Evaluates overall distributional accuracy of quantile forecasts without converting to a discrete PMF first. |
-| [`ContinuousQuantileDistribution`](../src/probabilistic_modeling/distributions/quantile.py) | Piecewise-linear continuous distribution backed by `(quantiles, values)` with `.to_discrete()`. | Exported at package root; `tests/test_catboost_quantile.py`. | Lightweight wrapper for inspecting, sampling, or converting single quantile predictions. |
+| [`DEFAULT_QUANTILES`](../src/opti_stock/distributions/quantile.py) | 15-point quantile grid `(0.01, 0.05, 0.10, ..., 0.95, 0.99)`. | Default grid for `CatBoostQuantileForecaster` and `EmpiricalQuantileForecaster`. | Captures both lower/upper tails and body resolution for spline inversion into discrete PMFs. |
+| [`validate_quantile_levels(quantiles)`](../src/opti_stock/distributions/quantile.py) | Validates that quantile levels are 1D, strictly increasing, and in `(0, 1)`. | `CatBoostQuantileForecaster`, `EmpiricalQuantileForecaster`, `ContinuousQuantileDistribution`, `evaluate_quantile_forecasts`. | Prevents invalid probability levels or unsorted knots before training or spline interpolation. |
+| [`rearrange_quantiles(q_preds, clip_Zero=True)`](../src/opti_stock/distributions/quantile.py) | Sorts predicted quantiles along the last axis (Chernozhukov et al. 2010 rearrangement) and clips at `0`. | `predict_catboost_quantile`, `ContinuousQuantileDistribution`, `quantiles_to_pmf`. | Multi-quantile regression trees do not enforce $\hat{q}(\tau_1) \le \hat{q}(\tau_2)$ by architecture; sorting restores monotonicity and weakly reduces pinball loss. |
+| [`quantiles_to_pmf` / `quantiles_to_distribution`](../src/opti_stock/distributions/quantile.py) | Converts predicted quantile vectors into `DiscreteDistribution` objects via `_quantiles_to_pmf_numba`. | `ContinuousQuantileDistribution.to_discrete`, `DDLTCalculator`. | Bridges non-parametric quantile forecasts with discrete convolution algebra (`+`, `random_sum`). |
+| [`quantiles_to_mean(levels, q_preds, tol)`](../src/opti_stock/distributions/quantile.py) | Computes expected value $\mathbb{E}[X]$ of the discrete distribution implied by each row's quantiles in parallel (`_batch_quantiles_to_mean_numba`). | `CatBoostQuantileForecaster.predict`, `EmpiricalQuantileForecaster.predict`. | Produces `<target>_mu` point forecasts directly from quantile grids without materializing Python `DiscreteDistribution` objects. |
+| [`pinball_loss(y_true, q_pred, alpha)`](../src/opti_stock/distributions/quantile.py) | Asymmetric quantile check loss $\rho_\alpha(y - \hat{q})$. | `evaluate_quantile_forecasts`, `evaluate_ddlt_calibration`. | Proper scoring rule for evaluating calibration and sharpness at a specific quantile level $\alpha$. |
+| [`quantile_crps(y_true, q_preds, quantiles)`](../src/opti_stock/distributions/quantile.py) | Approximates CRPS from a finite quantile grid using trapezoidal integration + tail triangles: $\text{CRPS}(F, y) = 2 \int_0^1 \rho_\alpha(y - F^{-1}(\alpha))\,d\alpha$. | `evaluate_quantile_forecasts`, `ContinuousQuantileDistribution.crps`. | Evaluates overall distributional accuracy of quantile forecasts without converting to a discrete PMF first. |
+| [`ContinuousQuantileDistribution`](../src/opti_stock/distributions/quantile.py) | Piecewise-linear continuous distribution backed by `(quantiles, values)` with `.to_discrete()`. | Exported at package root; `tests/test_catboost_quantile.py`. | Lightweight wrapper for inspecting, sampling, or converting single quantile predictions. |
 
 ---
 
-### 4.3 [`distributions/probability_utils.py`](../src/probabilistic_modeling/distributions/probability_utils.py)
+### 4.3 [`distributions/probability_utils.py`](../src/opti_stock/distributions/probability_utils.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`rmse_discrete(data, distr_name, params)`](../src/probabilistic_modeling/distributions/probability_utils.py) | Computes RMSE between empirical PMF and a SciPy discrete distribution (`nbinom`, `binom`, `poisson`, `geom`, `uniform`). | `compute_best_fit_distribution` in `distributions/discrete.py`. | Selects the best parametric family for each time series. |
-| [`fit_nbinom`, `fit_binom`, `fit_poisson`, `fit_geom`, `fit_uniform`](../src/probabilistic_modeling/distributions/probability_utils.py) | Closed-form Method-of-Moments parameter estimators from sample mean $\mu$ and variance $\sigma^2$. | `compute_best_fit_distribution` and `DiscreteDistribution.from_data`. | $O(N)$ closed-form fitting across thousands of series without slow iterative numerical MLE. |
-| [`plot_distr_fit(data, distr_dict)`](../src/probabilistic_modeling/distributions/probability_utils.py) | Plots empirical PMF bars against candidate parametric PMF curves. | Interactive exploratory notebooks. | Visual diagnostic for comparing parametric fits on demand or lead-time data. |
+| [`rmse_discrete(data, distr_name, params)`](../src/opti_stock/distributions/probability_utils.py) | Computes RMSE between empirical PMF and a SciPy discrete distribution (`nbinom`, `binom`, `poisson`, `geom`, `uniform`). | `compute_best_fit_distribution` in `distributions/discrete.py`. | Selects the best parametric family for each time series. |
+| [`fit_nbinom`, `fit_binom`, `fit_poisson`, `fit_geom`, `fit_uniform`](../src/opti_stock/distributions/probability_utils.py) | Closed-form Method-of-Moments parameter estimators from sample mean $\mu$ and variance $\sigma^2$. | `compute_best_fit_distribution` and `DiscreteDistribution.from_data`. | $O(N)$ closed-form fitting across thousands of series without slow iterative numerical MLE. |
+| [`plot_distr_fit(data, distr_dict)`](../src/opti_stock/distributions/probability_utils.py) | Plots empirical PMF bars against candidate parametric PMF curves. | Interactive exploratory notebooks. | Visual diagnostic for comparing parametric fits on demand or lead-time data. |
 
 ---
 
-### 4.4 [`time_series.py`](../src/probabilistic_modeling/time_series.py)
+### 4.4 [`time_series.py`](../src/opti_stock/time_series.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`_parse_serialized_dict(val)`](../src/probabilistic_modeling/time_series.py) | Parses a `dict` serialized as JSON or Python literal string (`ast.literal_eval`). | `load_glm_model_data`, `GLMModel.from_dataframe`. | Pandas `.to_csv()` serializes dictionary cells using single-quoted Python `repr()` rather than strict JSON. |
-| [`CalendarFeatureSpec` & `ExternalFeatureSpec`](../src/probabilistic_modeling/time_series.py) | Dataclasses recording arguments to `add_calendar_features` and `add_feature`. | Stored inside `TimeSeriesFeatureSpec`. | Allows replaying calendar and external covariate joins identically on new inference data. |
-| [`TimeSeriesFeatureSpec`](../src/probabilistic_modeling/time_series.py) | Serializable feature engineering specification (`to_dict`, `from_dict`, `save`, `load`, `get_features_for_horizon`, `transform`). | Bound to `DiscreteTimeSeries.feature_spec` and `ProbabilisticForecaster.feature_spec_`. | Enables `forecaster.predict_from_raw(new_sales_df)` after loading a saved model without rebuilding the training dataset. |
-| [`DiscreteTimeSeries`](../src/probabilistic_modeling/time_series.py) | Balanced panel builder with leak-free lags, 1-step-shifted rolling windows, boundary-masked multi-horizon targets, pre-launch zero trimming, and negative-lag future covariates. | Primary training/backtesting data pipeline (`scripts/run_m5_pipeline.py`). | Guarantees zero look-ahead leakage between training and test periods and provides a unified schema for all forecasters. |
-| [`compute_lead_time_demand(...)`](../src/probabilistic_modeling/time_series.py) | Functional dispatcher routing DDLT requests to `ProbabilisticForecaster.compute_ddlt`. | Top-level package export, scripts, and tests. | Single function signature supporting `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. |
-| [`compute_distribution_dict(df, value, keys, method)`](../src/probabilistic_modeling/time_series.py) | Groups `df` by `keys` and fits a `DiscreteDistribution` per group on `df[value]`. | `scripts/run_m5_pipeline.py` (fitting store lead-time distributions). | Converts raw historical shipment logs into a dictionary of `DiscreteDistribution` objects keyed by `store_id`. |
-| [`DiscreteTimeSeries.add_feature_block(block, calendar_df)`](../src/probabilistic_modeling/time_series.py) | Applies a `FeatureBlock` and appends its config to `feature_spec.block_specs`. | User pipelines; replayed by `TimeSeriesFeatureSpec.transform`. | Single extension point for all calendar / event / annual-lag / hierarchy features with automatic persistence. |
+| [`_parse_serialized_dict(val)`](../src/opti_stock/time_series.py) | Parses a `dict` serialized as JSON or Python literal string (`ast.literal_eval`). | `load_glm_model_data`, `GLMModel.from_dataframe`. | Pandas `.to_csv()` serializes dictionary cells using single-quoted Python `repr()` rather than strict JSON. |
+| [`CalendarFeatureSpec` & `ExternalFeatureSpec`](../src/opti_stock/time_series.py) | Dataclasses recording arguments to `add_calendar_features` and `add_feature`. | Stored inside `TimeSeriesFeatureSpec`. | Allows replaying calendar and external covariate joins identically on new inference data. |
+| [`TimeSeriesFeatureSpec`](../src/opti_stock/time_series.py) | Serializable feature engineering specification (`to_dict`, `from_dict`, `save`, `load`, `get_features_for_horizon`, `transform`). | Bound to `DiscreteTimeSeries.feature_spec` and `ProbabilisticForecaster.feature_spec_`. | Enables `forecaster.predict_from_raw(new_sales_df)` after loading a saved model without rebuilding the training dataset. |
+| [`DiscreteTimeSeries`](../src/opti_stock/time_series.py) | Balanced panel builder with leak-free lags, 1-step-shifted rolling windows, boundary-masked multi-horizon targets, pre-launch zero trimming, and negative-lag future covariates. | Primary training/backtesting data pipeline (`scripts/run_m5_pipeline.py`). | Guarantees zero look-ahead leakage between training and test periods and provides a unified schema for all forecasters. |
+| [`compute_lead_time_demand(...)`](../src/opti_stock/time_series.py) | Functional dispatcher routing DDLT requests to `ProbabilisticForecaster.compute_ddlt`. | Top-level package export, scripts, and tests. | Single function signature supporting `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. |
+| [`compute_distribution_dict(df, value, keys, method)`](../src/opti_stock/time_series.py) | Groups `df` by `keys` and fits a `DiscreteDistribution` per group on `df[value]`. | `scripts/run_m5_pipeline.py` (fitting store lead-time distributions). | Converts raw historical shipment logs into a dictionary of `DiscreteDistribution` objects keyed by `store_id`. |
+| [`DiscreteTimeSeries.add_feature_block(block, calendar_df)`](../src/opti_stock/time_series.py) | Applies a `FeatureBlock` and appends its config to `feature_spec.block_specs`. | User pipelines; replayed by `TimeSeriesFeatureSpec.transform`. | Single extension point for all calendar / event / annual-lag / hierarchy features with automatic persistence. |
 
 ---
 
-### 4.4.1 [`features/`](../src/probabilistic_modeling/features/) — calendars, calendar dimension & feature blocks
+### 4.4.1 [`features/`](../src/opti_stock/features/) — calendars, calendar dimension & feature blocks
 
 See [`FEATURE_ENGINEERING.md`](FEATURE_ENGINEERING.md) for concepts and the feature catalogue.
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`CalendarSource`, `register_source`, `source_from_config`](../src/probabilistic_modeling/features/calendars/base.py) | ABC for date-level calendars (`build(dates)`, `params()`, `categorical_columns()`) + registry for JSON round-trips. | All calendar implementations, `CalendarDimension.from_config`. | Makes calendars pluggable and reproducible from saved feature specs. |
-| [`GregorianCalendar`](../src/probabilistic_modeling/features/calendars/gregorian.py) | Weekday, weekend, date parts, annual Fourier terms, month start/end, payday distances, public holidays. | `CalendarDimension`. | Civil-calendar seasonality and salary-cycle effects. |
-| [`HinduCalendar`](../src/probabilistic_modeling/features/calendars/hindu.py) | Vectorized Meeus Sun/Moon longitudes, Lahiri ayanamsa, NOAA sunrise; tithi at sunrise, amanta/purnimanta masa, adhika masa, Hindu year, lunar phase, Ekadashi / Navratri / Shravan flags; `festival_events()` from `FestivalRule`s. | `CalendarDimension`, `EventCalendar(hindu_festivals=...)`. | Lunisolar consumption patterns and moving festivals without external dependencies. |
-| [`FestivalRule`, `DEFAULT_FESTIVAL_RULES`](../src/probabilistic_modeling/features/calendars/hindu.py) | (masa, tithi, observance time, duration, offset) or solar-ingress rules for ~20 festivals. | `HinduCalendar.festival_events`. | Declarative, extensible festival definitions (Bhadra-aware Holika Dahan, 6-ghati Raksha Bandhan rule). |
-| [`EventCalendar`](../src/probabilistic_modeling/features/calendars/events.py) | Explicit + derived event occurrences → event day, name/type, count, duration, day index, days to/since, pre/post windows, phase, affected flag, tracked-event signed distances, trailing event fraction; `instances()`. | `CalendarDimension`, `AnnualLagBlock`, `EventLiftBlock`. | Replaces a single `is_event` flag by event-response-curve features. |
-| [`CalendarDimension`](../src/probabilistic_modeling/features/calendar_dimension.py) | Merges sources into one date table; adds weekday / Gregorian / Hindu / festival annual anchors for `k` years with historical event context (`is_event`, `event_new`, `event_lost`, `event_match`, `event_transition`, `weekday_match`, `payday_match`). | All calendar-driven blocks. | Central "date mappings and event context" layer; precomputed once per date, not per SKU. |
-| [`FeatureBlock`, `register_block`, `feature_block_from_config`](../src/probabilistic_modeling/features/blocks.py) | ABC (`compute`, `params`, `apply`, `to_config`) + registry. | `DiscreteTimeSeries.add_feature_block`, `TimeSeriesFeatureSpec.transform`. | Uniform extension point with persistence. |
-| [`PeriodDateMapper`, `PanelGrid`, `_attach`](../src/probabilistic_modeling/features/blocks.py) | Period→date mapping; dense `series × date` demand grid with prefix sums; attaches matrices as origin or horizon-aligned (`<name>_lag_minus_<h>`) columns and registers `target_horizon_map`. | Every block. | O(1) window sums and vectorized gathers; exact compatibility with per-horizon GLMs and stacked CatBoost. |
-| [`CalendarFeatureBlock`](../src/probabilistic_modeling/features/blocks.py) | Attaches dimension columns at target days. | User pipelines. | Future-known calendar covariates for every horizon. |
-| [`DemandStatsBlock`](../src/probabilistic_modeling/features/blocks.py) | Rolling median/max/CV/zero-freq, EWMA, non-zero mean, mean ratios on shifted demand. | User pipelines. | Remaining short-term dynamics features (hurdle magnitude / intermittency). |
-| [`AnnualLagBlock`](../src/probabilistic_modeling/features/blocks.py) | Demand at anchor dates, centred window means, event-excluded normal means, zero frequency, window event fraction, anchor context; leakage guard. | User pipelines. | Multi-calendar seasonal memory robust to moving festivals. |
-| [`EventLiftBlock`](../src/probabilistic_modeling/features/blocks.py) | Per-occurrence, per-phase log-lifts vs. normal baseline; averages previous occurrences and shrinks to hierarchy lift. | User pipelines. | Learned SKU-specific festival sensitivity instead of manual spike factors. |
-| [`HierarchyBlock`](../src/probabilistic_modeling/features/blocks.py) | Group-level trailing mean, growth, SKU share. | User pipelines. | Borrow strength for sparse / new SKUs. |
+| [`CalendarSource`, `register_source`, `source_from_config`](../src/opti_stock/features/calendars/base.py) | ABC for date-level calendars (`build(dates)`, `params()`, `categorical_columns()`) + registry for JSON round-trips. | All calendar implementations, `CalendarDimension.from_config`. | Makes calendars pluggable and reproducible from saved feature specs. |
+| [`GregorianCalendar`](../src/opti_stock/features/calendars/gregorian.py) | Weekday, weekend, date parts, annual Fourier terms, month start/end, payday distances, public holidays. | `CalendarDimension`. | Civil-calendar seasonality and salary-cycle effects. |
+| [`HinduCalendar`](../src/opti_stock/features/calendars/hindu.py) | Vectorized Meeus Sun/Moon longitudes, Lahiri ayanamsa, NOAA sunrise; tithi at sunrise, amanta/purnimanta masa, adhika masa, Hindu year, lunar phase, Ekadashi / Navratri / Shravan flags; `festival_events()` from `FestivalRule`s. | `CalendarDimension`, `EventCalendar(hindu_festivals=...)`. | Lunisolar consumption patterns and moving festivals without external dependencies. |
+| [`FestivalRule`, `DEFAULT_FESTIVAL_RULES`](../src/opti_stock/features/calendars/hindu.py) | (masa, tithi, observance time, duration, offset) or solar-ingress rules for ~20 festivals. | `HinduCalendar.festival_events`. | Declarative, extensible festival definitions (Bhadra-aware Holika Dahan, 6-ghati Raksha Bandhan rule). |
+| [`EventCalendar`](../src/opti_stock/features/calendars/events.py) | Explicit + derived event occurrences → event day, name/type, count, duration, day index, days to/since, pre/post windows, phase, affected flag, tracked-event signed distances, trailing event fraction; `instances()`. | `CalendarDimension`, `AnnualLagBlock`, `EventLiftBlock`. | Replaces a single `is_event` flag by event-response-curve features. |
+| [`CalendarDimension`](../src/opti_stock/features/calendar_dimension.py) | Merges sources into one date table; adds weekday / Gregorian / Hindu / festival annual anchors for `k` years with historical event context (`is_event`, `event_new`, `event_lost`, `event_match`, `event_transition`, `weekday_match`, `payday_match`). | All calendar-driven blocks. | Central "date mappings and event context" layer; precomputed once per date, not per SKU. |
+| [`FeatureBlock`, `register_block`, `feature_block_from_config`](../src/opti_stock/features/blocks.py) | ABC (`compute`, `params`, `apply`, `to_config`) + registry. | `DiscreteTimeSeries.add_feature_block`, `TimeSeriesFeatureSpec.transform`. | Uniform extension point with persistence. |
+| [`PeriodDateMapper`, `PanelGrid`, `_attach`](../src/opti_stock/features/blocks.py) | Period→date mapping; dense `series × date` demand grid with prefix sums; attaches matrices as origin or horizon-aligned (`<name>_lag_minus_<h>`) columns and registers `target_horizon_map`. | Every block. | O(1) window sums and vectorized gathers; exact compatibility with per-horizon GLMs and stacked CatBoost. |
+| [`CalendarFeatureBlock`](../src/opti_stock/features/blocks.py) | Attaches dimension columns at target days. | User pipelines. | Future-known calendar covariates for every horizon. |
+| [`DemandStatsBlock`](../src/opti_stock/features/blocks.py) | Rolling median/max/CV/zero-freq, EWMA, non-zero mean, mean ratios on shifted demand. | User pipelines. | Remaining short-term dynamics features (hurdle magnitude / intermittency). |
+| [`AnnualLagBlock`](../src/opti_stock/features/blocks.py) | Demand at anchor dates, centred window means, event-excluded normal means, zero frequency, window event fraction, anchor context; leakage guard. | User pipelines. | Multi-calendar seasonal memory robust to moving festivals. |
+| [`EventLiftBlock`](../src/opti_stock/features/blocks.py) | Per-occurrence, per-phase log-lifts vs. normal baseline; averages previous occurrences and shrinks to hierarchy lift. | User pipelines. | Learned SKU-specific festival sensitivity instead of manual spike factors. |
+| [`HierarchyBlock`](../src/opti_stock/features/blocks.py) | Group-level trailing mean, growth, SKU share. | User pipelines. | Borrow strength for sparse / new SKUs. |
 
 ---
 
-### 4.5 [`models/forecasters.py`](../src/probabilistic_modeling/models/forecasters.py)
+### 4.5 [`models/forecasters.py`](../src/opti_stock/models/forecasters.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`compute_forecasting_metrics(pred_df, target_cols, pred_columns)`](../src/probabilistic_modeling/models/forecasters.py) | Computes cumulative `actual`, `pred`, `under_diff`, `over_diff`, `abs_diff` across non-missing horizons. | Called at the end of `.predict()` in all forecasters. | Masks out `NaN` horizons near the end of the panel so `actual` and `pred` always sum over the exact same realized days. |
-| [`evaluate_quantile_forecasts(...)`](../src/probabilistic_modeling/models/forecasters.py) | Computes per-horizon, per-quantile `pinball_loss`, empirical `coverage`, and `crps`. | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.evaluate_quantile_forecasts`. | Quantifies probabilistic calibration and sharpness at the individual daily horizon level. |
-| [`train_single_glm(...)`](../src/probabilistic_modeling/models/forecasters.py) | Fits a single Statsmodels Poisson or Negative Binomial GLM (`fit` or `fit_regularized`) and pops `"alpha"` out of `"coefficients"`. | `GLMForecaster.fit`, `time_series.train_glm`. | Isolates the NB2 dispersion parameter $\alpha$ from regression weights $\beta$ for clean matrix scoring. |
-| [`GLMModel`](../src/probabilistic_modeling/models/forecasters.py) | Serializable container for grouped multi-horizon GLMs (`to_dataframe`, `from_dataframe`, `coefficients_table`, `save`, `load`). | `GLMForecaster.model`. | Gives GLM models the same JSON persistence and inspection ergonomics as `CatBoostQuantileModel`. |
-| [`ProbabilisticForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Abstract base class managing training context (`feature_spec_`, `series_metadata_`), `_resolve_inference_inputs`, `transform`, `predict_from_raw`, and persistence. | Base class for `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. | Eliminates code duplication across forecasters and enables universal `load_forecaster(dir)`. |
-| [`GLMForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Grouped Poisson/NB2 multi-horizon forecaster (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_glm`. | Parametric count-distribution baseline with automatic per-series overdispersion routing. |
-| [`CatBoostQuantileForecaster`](../src/probabilistic_modeling/models/forecasters.py) | Single global multi-horizon CatBoost `MultiQuantile` forecaster: stacks all horizons with target-day-aligned covariates (`HorizonStackSpec`), staggered zero-target thinning (`stacked_zero_subsample_frac`), leak-free temporal validation, and one batched prediction call per group (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `scripts/run_m5_experiments.py`, `DiscreteTimeSeries.train_catboost`, `RegimeRouterForecaster`. | Non-parametric gradient-boosted quantile forecaster; ~3× faster to train than one model per horizon with equal or better accuracy. |
-| [`load_forecaster(out_dir)`](../src/probabilistic_modeling/models/forecasters.py) | Inspects `forecaster_meta.json` (or model metadata files) and loads the matching `ProbabilisticForecaster` subclass (GLM, global / legacy CatBoost, count CatBoost, router, empirical). | Top-level package export, `scripts/run_m5_pipeline.py`. | Lets downstream scoring scripts load any saved model directory without hardcoding the model type; legacy per-horizon CatBoost bundles are detected automatically. |
+| [`compute_forecasting_metrics(pred_df, target_cols, pred_columns)`](../src/opti_stock/models/forecasters.py) | Computes cumulative `actual`, `pred`, `under_diff`, `over_diff`, `abs_diff` across non-missing horizons. | Called at the end of `.predict()` in all forecasters. | Masks out `NaN` horizons near the end of the panel so `actual` and `pred` always sum over the exact same realized days. |
+| [`evaluate_quantile_forecasts(...)`](../src/opti_stock/models/forecasters.py) | Computes per-horizon, per-quantile `pinball_loss`, empirical `coverage`, and `crps`. | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.evaluate_quantile_forecasts`. | Quantifies probabilistic calibration and sharpness at the individual daily horizon level. |
+| [`train_single_glm(...)`](../src/opti_stock/models/forecasters.py) | Fits a single Statsmodels Poisson or Negative Binomial GLM (`fit` or `fit_regularized`) and pops `"alpha"` out of `"coefficients"`. | `GLMForecaster.fit`, `time_series.train_glm`. | Isolates the NB2 dispersion parameter $\alpha$ from regression weights $\beta$ for clean matrix scoring. |
+| [`GLMModel`](../src/opti_stock/models/forecasters.py) | Serializable container for grouped multi-horizon GLMs (`to_dataframe`, `from_dataframe`, `coefficients_table`, `save`, `load`). | `GLMForecaster.model`. | Gives GLM models the same JSON persistence and inspection ergonomics as `CatBoostQuantileModel`. |
+| [`ProbabilisticForecaster`](../src/opti_stock/models/forecasters.py) | Abstract base class managing training context (`feature_spec_`, `series_metadata_`), `_resolve_inference_inputs`, `transform`, `predict_from_raw`, and persistence. | Base class for `GLMForecaster`, `CatBoostQuantileForecaster`, and `EmpiricalQuantileForecaster`. | Eliminates code duplication across forecasters and enables universal `load_forecaster(dir)`. |
+| [`GLMForecaster`](../src/opti_stock/models/forecasters.py) | Grouped Poisson/NB2 multi-horizon forecaster (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_glm`. | Parametric count-distribution baseline with automatic per-series overdispersion routing. |
+| [`CatBoostQuantileForecaster`](../src/opti_stock/models/forecasters.py) | Single global multi-horizon CatBoost `MultiQuantile` forecaster: stacks all horizons with target-day-aligned covariates (`HorizonStackSpec`), staggered zero-target thinning (`stacked_zero_subsample_frac`), leak-free temporal validation, and one batched prediction call per group (`fit`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py`, `scripts/run_m5_experiments.py`, `DiscreteTimeSeries.train_catboost`, `RegimeRouterForecaster`. | Non-parametric gradient-boosted quantile forecaster; ~3× faster to train than one model per horizon with equal or better accuracy. |
+| [`load_forecaster(out_dir)`](../src/opti_stock/models/forecasters.py) | Inspects `forecaster_meta.json` (or model metadata files) and loads the matching `ProbabilisticForecaster` subclass (GLM, global / legacy CatBoost, count CatBoost, router, empirical). | Top-level package export, `scripts/run_m5_pipeline.py`. | Lets downstream scoring scripts load any saved model directory without hardcoding the model type; legacy per-horizon CatBoost bundles are detected automatically. |
 
 ---
 
-### 4.6 [`models/catboost_quantile.py`](../src/probabilistic_modeling/models/catboost_quantile.py)
+### 4.6 [`models/catboost_quantile.py`](../src/opti_stock/models/catboost_quantile.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`HorizonStackSpec`](../src/probabilistic_modeling/models/catboost_quantile.py) | Discovers horizon-aligned covariate families (`<feat>` + `<feat>_lag_minus_<h>`), relative-deviation columns to shift (`<feat>_rel_<w>`), integer weekday coding, and partial future leads; serializable via `to_dict` / `from_dict`. | `CatBoostQuantileForecaster`, `CatBoostCountForecaster`. | Lets one model serve every horizon with the covariate value of the target day instead of 14 shifted copies. |
-| [`build_stacked_horizon_frame(...)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Builds the stacked `(rows × horizons)` design matrix with `float32` numerics and zero-copy `pd.Categorical` codes, plus targets and (rescaled) weights. | Training and prediction of both CatBoost forecasters. | Avoids `pd.concat` of 14 frames and per-row string conversion (~25× faster `Pool` construction). |
-| [`stacked_fit_valid_indices(...)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Leak-free per-horizon train / validation indices (`target_pos = origin + h`), with staggered Horvitz–Thompson zero-target striding and optional uniform subsampling. | Both CatBoost forecasters. | Keeps every positive target while thinning redundant zero targets without biasing the zero/positive weight ratio. |
-| [`multiquantile_loss(quantiles)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Formats `"MultiQuantile:alpha=0.01,0.05,..."` string for CatBoost. | Training helpers. | Trains a single shared tree ensemble predicting all $K$ quantiles jointly. |
-| [`prepare_features(df, feature_cols, cat_feature_cols)`](../src/probabilistic_modeling/models/catboost_quantile.py) | Selects model columns; keeps clean string `pd.Categorical` columns as-is and casts other categoricals to `str`. | All CatBoost training / prediction helpers. | CatBoost requires string or integer categorical values. |
-| [`train_catboost_quantile_stacked`, `train_catboost_quantile` & `predict_catboost_quantile`](../src/probabilistic_modeling/models/catboost_quantile.py) | Fit a `MultiQuantile` regressor on a stacked panel (or a single target column, used by the legacy model) and predict rearranged, non-negative quantiles. | `CatBoostQuantileForecaster`, `LegacyPerHorizonCatBoostForecaster`. | Encapsulates `Pool` construction, defaults (`one_hot_max_size=16`), early stopping and quantile rearrangement. |
-| [`CatBoostQuantileModel`](../src/probabilistic_modeling/models/catboost_quantile.py) | Container holding one global model per partition group (key `"__global__"`) plus its `HorizonStackSpec`, `feature_importance()`, and `.cbm` + JSON persistence. | `CatBoostQuantileForecaster.model`. | Single `.cbm` file per group instead of one per horizon. |
+| [`HorizonStackSpec`](../src/opti_stock/models/catboost_quantile.py) | Discovers horizon-aligned covariate families (`<feat>` + `<feat>_lag_minus_<h>`), relative-deviation columns to shift (`<feat>_rel_<w>`), integer weekday coding, and partial future leads; serializable via `to_dict` / `from_dict`. | `CatBoostQuantileForecaster`, `CatBoostCountForecaster`. | Lets one model serve every horizon with the covariate value of the target day instead of 14 shifted copies. |
+| [`build_stacked_horizon_frame(...)`](../src/opti_stock/models/catboost_quantile.py) | Builds the stacked `(rows × horizons)` design matrix with `float32` numerics and zero-copy `pd.Categorical` codes, plus targets and (rescaled) weights. | Training and prediction of both CatBoost forecasters. | Avoids `pd.concat` of 14 frames and per-row string conversion (~25× faster `Pool` construction). |
+| [`stacked_fit_valid_indices(...)`](../src/opti_stock/models/catboost_quantile.py) | Leak-free per-horizon train / validation indices (`target_pos = origin + h`), with staggered Horvitz–Thompson zero-target striding and optional uniform subsampling. | Both CatBoost forecasters. | Keeps every positive target while thinning redundant zero targets without biasing the zero/positive weight ratio. |
+| [`multiquantile_loss(quantiles)`](../src/opti_stock/models/catboost_quantile.py) | Formats `"MultiQuantile:alpha=0.01,0.05,..."` string for CatBoost. | Training helpers. | Trains a single shared tree ensemble predicting all $K$ quantiles jointly. |
+| [`prepare_features(df, feature_cols, cat_feature_cols)`](../src/opti_stock/models/catboost_quantile.py) | Selects model columns; keeps clean string `pd.Categorical` columns as-is and casts other categoricals to `str`. | All CatBoost training / prediction helpers. | CatBoost requires string or integer categorical values. |
+| [`train_catboost_quantile_stacked`, `train_catboost_quantile` & `predict_catboost_quantile`](../src/opti_stock/models/catboost_quantile.py) | Fit a `MultiQuantile` regressor on a stacked panel (or a single target column, used by the legacy model) and predict rearranged, non-negative quantiles. | `CatBoostQuantileForecaster`, `LegacyPerHorizonCatBoostForecaster`. | Encapsulates `Pool` construction, defaults (`one_hot_max_size=16`), early stopping and quantile rearrangement. |
+| [`CatBoostQuantileModel`](../src/opti_stock/models/catboost_quantile.py) | Container holding one global model per partition group (key `"__global__"`) plus its `HorizonStackSpec`, `feature_importance()`, and `.cbm` + JSON persistence. | `CatBoostQuantileForecaster.model`. | Single `.cbm` file per group instead of one per horizon. |
 
 ---
 
-### 4.6.1 [`models/catboost_count.py`](../src/probabilistic_modeling/models/catboost_count.py)
+### 4.6.1 [`models/catboost_count.py`](../src/opti_stock/models/catboost_count.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`CatBoostCountForecaster`](../src/probabilistic_modeling/models/catboost_count.py) | Stacked multi-horizon count GBT: `distribution="poisson" \| "nbinom"`, optional `hurdle=True` (Logloss zero stage + Poisson positive stage). Outputs the GLM column contract (`_mu`, `_alpha`, `_pi`, `_lambda`). | `scripts/run_m5_experiments.py` (`catboost_poisson`, `catboost_nbinom`, `catboost_hurdle`, `catboost_hurdle_poisson`). | Exact discrete PMFs from a tree model, reusing the GLM DDLT / quantile / PIT Numba kernels unchanged. |
-| [`fit_nb2_alpha`, `fit_ztnb2_alpha`](../src/probabilistic_modeling/models/catboost_count.py) | Weighted 1-D MLE of NB2 / zero-truncated NB2 dispersion with means held fixed. | Dispersion table per demand regime × horizon bucket, fitted on the validation window. | In-sample boosted residuals are too small; validation-window α gives honest interval widths. |
-| [`zt_lambda_from_conditional_mean`](../src/probabilistic_modeling/models/catboost_count.py) | Vectorized bisection solving λ / (1 − p₀(λ, α)) = E[Y \| Y > 0]. | Hurdle predictions and ZTNB α estimation. | Converts the positive-stage conditional mean into the untruncated rate the hurdle kernels expect. |
-| [`CatBoostCountModel`](../src/probabilistic_modeling/models/catboost_count.py) | Container for stage models, `alpha_table`, degenerate-stage constants and the `HorizonStackSpec`, with `.cbm` + JSON persistence. | `CatBoostCountForecaster.model`. | Reproducible save / `load_forecaster` round-trip. |
+| [`CatBoostCountForecaster`](../src/opti_stock/models/catboost_count.py) | Stacked multi-horizon count GBT: `distribution="poisson" \| "nbinom"`, optional `hurdle=True` (Logloss zero stage + Poisson positive stage). Outputs the GLM column contract (`_mu`, `_alpha`, `_pi`, `_lambda`). | `scripts/run_m5_experiments.py` (`catboost_poisson`, `catboost_nbinom`, `catboost_hurdle`, `catboost_hurdle_poisson`). | Exact discrete PMFs from a tree model, reusing the GLM DDLT / quantile / PIT Numba kernels unchanged. |
+| [`fit_nb2_alpha`, `fit_ztnb2_alpha`](../src/opti_stock/models/catboost_count.py) | Weighted 1-D MLE of NB2 / zero-truncated NB2 dispersion with means held fixed. | Dispersion table per demand regime × horizon bucket, fitted on the validation window. | In-sample boosted residuals are too small; validation-window α gives honest interval widths. |
+| [`zt_lambda_from_conditional_mean`](../src/opti_stock/models/catboost_count.py) | Vectorized bisection solving λ / (1 − p₀(λ, α)) = E[Y \| Y > 0]. | Hurdle predictions and ZTNB α estimation. | Converts the positive-stage conditional mean into the untruncated rate the hurdle kernels expect. |
+| [`CatBoostCountModel`](../src/opti_stock/models/catboost_count.py) | Container for stage models, `alpha_table`, degenerate-stage constants and the `HorizonStackSpec`, with `.cbm` + JSON persistence. | `CatBoostCountForecaster.model`. | Reproducible save / `load_forecaster` round-trip. |
 
 ---
 
-### 4.6.2 [`models/xgboost_quantile.py`](../src/probabilistic_modeling/models/xgboost_quantile.py)
+### 4.6.2 [`models/xgboost_quantile.py`](../src/opti_stock/models/xgboost_quantile.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`XGBoostQuantileForecaster`](../src/probabilistic_modeling/models/xgboost_quantile.py) | GPU-accelerated global multi-horizon XGBoost quantile forecaster (`reg:quantileerror`, `multi_strategy="multi_output_tree"`, `enable_categorical=True`) reusing `HorizonStackSpec`. | `scripts/run_kings_vs_ddlt_experiment.py`, `scripts/run_m5_experiments.py`, `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_xgboost`. | True single-model vector-leaf multi-quantile training on CUDA GPUs (~6× faster than CatBoost's 13-model GPU ensemble on 8 GB VRAM, with zero structural quantile crossovers). |
-| [`_fit_two_regime_margin_offsets` & `_compute_base_margin`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Learns zero-regime ($m_i \le 0$) and active-regime ($m_i > 0$) empirical log-residual quantile offsets relative to `rolling_mean_<w>` for `QuantileDMatrix(..., base_margin=...)`. | `train_xgboost_quantile_stacked`, `predict_xgboost_quantile`. | Pairs exact monotone `log1p` quantile equivariance with per-SKU scale anchoring so upper quantiles (`q=0.99`) calibrate cleanly across 4 orders of magnitude in SKU velocity. |
-| [`prepare_xgboost_features`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Casts numericals to `float32` and aligns string `pd.Categorical` columns to the learned training category vocabulary (mapping unseen inference categories to `-1`). | Training and batched `DMatrix` prediction. | Guarantees bit-for-bit category code consistency on subset or unseen-SKU inference frames without Pandas deprecation warnings. |
-| [`XGBoostQuantileModel` & `XGBoostBoosterBundle`](../src/probabilistic_modeling/models/xgboost_quantile.py) | Serializable containers storing `.ubj` binaries, `HorizonStackSpec`, category vocabularies, `base_margin` offsets, and `feature_importance()`. | `XGBoostQuantileForecaster.model`, `load_forecaster`. | Self-contained `.ubj` + JSON persistence compatible with `load_forecaster` and `predict_from_raw`. |
+| [`XGBoostQuantileForecaster`](../src/opti_stock/models/xgboost_quantile.py) | GPU-accelerated global multi-horizon XGBoost quantile forecaster (`reg:quantileerror`, `multi_strategy="multi_output_tree"`, `enable_categorical=True`) reusing `HorizonStackSpec`. | `scripts/run_kings_vs_ddlt_experiment.py`, `scripts/run_m5_experiments.py`, `scripts/run_m5_pipeline.py`, `DiscreteTimeSeries.train_xgboost`. | True single-model vector-leaf multi-quantile training on CUDA GPUs (~6× faster than CatBoost's 13-model GPU ensemble on 8 GB VRAM, with zero structural quantile crossovers). |
+| [`_fit_two_regime_margin_offsets` & `_compute_base_margin`](../src/opti_stock/models/xgboost_quantile.py) | Learns zero-regime ($m_i \le 0$) and active-regime ($m_i > 0$) empirical log-residual quantile offsets relative to `rolling_mean_<w>` for `QuantileDMatrix(..., base_margin=...)`. | `train_xgboost_quantile_stacked`, `predict_xgboost_quantile`. | Pairs exact monotone `log1p` quantile equivariance with per-SKU scale anchoring so upper quantiles (`q=0.99`) calibrate cleanly across 4 orders of magnitude in SKU velocity. |
+| [`prepare_xgboost_features`](../src/opti_stock/models/xgboost_quantile.py) | Casts numericals to `float32` and aligns string `pd.Categorical` columns to the learned training category vocabulary (mapping unseen inference categories to `-1`). | Training and batched `DMatrix` prediction. | Guarantees bit-for-bit category code consistency on subset or unseen-SKU inference frames without Pandas deprecation warnings. |
+| [`XGBoostQuantileModel` & `XGBoostBoosterBundle`](../src/opti_stock/models/xgboost_quantile.py) | Serializable containers storing `.ubj` binaries, `HorizonStackSpec`, category vocabularies, `base_margin` offsets, and `feature_importance()`. | `XGBoostQuantileForecaster.model`, `load_forecaster`. | Self-contained `.ubj` + JSON persistence compatible with `load_forecaster` and `predict_from_raw`. |
 
 ---
 
-### 4.6.3 [`models/router.py`](../src/probabilistic_modeling/models/router.py)
+### 4.6.3 [`models/router.py`](../src/opti_stock/models/router.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`RegimeRouterForecaster`](../src/probabilistic_modeling/models/router.py) | Fits a primary forecaster on non-intermittent SBC regimes and an intermittent forecaster (e.g. hurdle GLM or empirical) on the rest; merges predictions in original row order and supports mixed-branch DDLT and persistence. | `router_*` models in `scripts/run_m5_experiments.py`. | Cuts primary-model training rows by 2–4× and lets each regime use the model family that suits it. |
+| [`RegimeRouterForecaster`](../src/opti_stock/models/router.py) | Fits a primary forecaster on non-intermittent SBC regimes and an intermittent forecaster (e.g. hurdle GLM or empirical) on the rest; merges predictions in original row order and supports mixed-branch DDLT and persistence. | `router_*` models in `scripts/run_m5_experiments.py`. | Cuts primary-model training rows by 2–4× and lets each regime use the model family that suits it. |
 
 ---
 
-### 4.6.4 [`models/legacy.py`](../src/probabilistic_modeling/models/legacy.py)
+### 4.6.4 [`models/legacy.py`](../src/opti_stock/models/legacy.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`LegacyPerHorizonCatBoostForecaster`](../src/probabilistic_modeling/models/legacy.py) (alias `LegacyCatBoostQuantileForecaster`) | The original CatBoost `MultiQuantile` forecaster with one model per `(group, horizon)`. | `legacy_catboost` in `scripts/run_m5_experiments.py`; `load_forecaster` for old `catboost_meta.json` bundles. | Reproducibility, ablations, and loading models saved before the global multi-horizon upgrade. |
+| [`LegacyPerHorizonCatBoostForecaster`](../src/opti_stock/models/legacy.py) (alias `LegacyCatBoostQuantileForecaster`) | The original CatBoost `MultiQuantile` forecaster with one model per `(group, horizon)`. | `legacy_catboost` in `scripts/run_m5_experiments.py`; `load_forecaster` for old `catboost_meta.json` bundles. | Reproducibility, ablations, and loading models saved before the global multi-horizon upgrade. |
 
 ---
 
-### 4.7 [`models/baseline.py`](../src/probabilistic_modeling/models/baseline.py)
+### 4.7 [`models/baseline.py`](../src/opti_stock/models/baseline.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`EmpiricalQuantileForecaster`](../src/probabilistic_modeling/models/baseline.py) | Zero-training rolling empirical quantile forecaster over the last $W$ historical observations per series (`fit`, `update_history`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py --model-type empirical`, benchmarks. | Provides a fast, dependency-free non-parametric benchmark that plugs into the exact same DDLT and inventory simulation pipeline as CatBoost and GLM. |
+| [`EmpiricalQuantileForecaster`](../src/opti_stock/models/baseline.py) | Zero-training rolling empirical quantile forecaster over the last $W$ historical observations per series (`fit`, `update_history`, `predict`, `compute_ddlt`, `save`, `load`). | `scripts/run_m5_pipeline.py --model-type empirical`, benchmarks. | Provides a fast, dependency-free non-parametric benchmark that plugs into the exact same DDLT and inventory simulation pipeline as CatBoost and GLM. |
 
 ---
 
-### 4.8 [`evaluation/ddlt_calibration.py`](../src/probabilistic_modeling/evaluation/ddlt_calibration.py)
+### 4.8 [`evaluation/ddlt_calibration.py`](../src/opti_stock/evaluation/ddlt_calibration.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`_pit_cdf(pmf, mn, bs, y)`](../src/probabilistic_modeling/evaluation/ddlt_calibration.py) | Computes $(F(y^-), F(y))$ for realized integer demand $y$. | `_ddlt_calibration_kernel`. | Needed for the non-randomized discrete PIT overlap $[F(y^-), F(y)] \cap [0, u]$. |
-| [`_ddlt_calibration_kernel(...)`](../src/probabilistic_modeling/evaluation/ddlt_calibration.py) | Numba kernel computing expected CRPS, non-randomized PIT histogram, empirical coverage, pinball loss, and bias across stochastic lead-time realizations. | `evaluate_ddlt_calibration`. | Evaluates compound DDLT distributions directly against realized multi-day demand trajectories $Y_{i,t}(l) = \sum_{k=0}^{l-1} y_{i, t+k}$. |
-| [`evaluate_ddlt_calibration(...)`](../src/probabilistic_modeling/evaluation/ddlt_calibration.py) | High-level entry point returning [`DDLTCalibrationResult`](../src/probabilistic_modeling/evaluation/ddlt_calibration.py) (`summary_df`, `coverage_df`, `pit_df`, `group_summary_df`, `row_metrics_df`). | Stage 4 of `scripts/run_m5_pipeline.py`, `tests/test_ddlt_calibration.py`. | Verifies whether the *convolved* DDLT distribution (which drives safety stock) is actually well-calibrated over the lead time. |
+| [`_pit_cdf(pmf, mn, bs, y)`](../src/opti_stock/evaluation/ddlt_calibration.py) | Computes $(F(y^-), F(y))$ for realized integer demand $y$. | `_ddlt_calibration_kernel`. | Needed for the non-randomized discrete PIT overlap $[F(y^-), F(y)] \cap [0, u]$. |
+| [`_ddlt_calibration_kernel(...)`](../src/opti_stock/evaluation/ddlt_calibration.py) | Numba kernel computing expected CRPS, non-randomized PIT histogram, empirical coverage, pinball loss, and bias across stochastic lead-time realizations. | `evaluate_ddlt_calibration`. | Evaluates compound DDLT distributions directly against realized multi-day demand trajectories $Y_{i,t}(l) = \sum_{k=0}^{l-1} y_{i, t+k}$. |
+| [`evaluate_ddlt_calibration(...)`](../src/opti_stock/evaluation/ddlt_calibration.py) | High-level entry point returning [`DDLTCalibrationResult`](../src/opti_stock/evaluation/ddlt_calibration.py) (`summary_df`, `coverage_df`, `pit_df`, `group_summary_df`, `row_metrics_df`). | Stage 4 of `scripts/run_m5_pipeline.py`, `tests/test_ddlt_calibration.py`. | Verifies whether the *convolved* DDLT distribution (which drives safety stock) is actually well-calibrated over the lead time. |
 
 ---
 
-### 4.9 [`inventory/newsvendor.py`](../src/probabilistic_modeling/inventory/newsvendor.py)
+### 4.9 [`inventory/newsvendor.py`](../src/opti_stock/inventory/newsvendor.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`solve_multi_product_newsvendor(...)`](../src/probabilistic_modeling/inventory/newsvendor.py) | Solves the budget-constrained multi-product newsvendor problem for a single group/day via Lagrangian bisection on the shadow price of capital $\theta \ge 0$. | `_solve_multi_product_newsvendor`, unit tests. | Allocates a finite purchasing budget $B$ across items by lowering each item's effective critical ratio $\frac{p_i - (1 + \theta)c_i + b_i}{p_i + b_i}$ until $\sum_i c_i q_i(\theta) \le B$. |
-| [`_solve_multi_product_newsvendor(...)`](../src/probabilistic_modeling/inventory/newsvendor.py) | Applies `solve_multi_product_newsvendor` across groups (e.g., per `(store_id, day)`) and attaches `target_inventory`. | `resolve_target_inventory` in `inventory/simulation.py` when `policy="newsvendor"`. | Enforces per-store, per-day replenishment budgets across multi-day backtest panels. |
+| [`solve_multi_product_newsvendor(...)`](../src/opti_stock/inventory/newsvendor.py) | Solves the budget-constrained multi-product newsvendor problem for a single group/day via Lagrangian bisection on the shadow price of capital $\theta \ge 0$. | `_solve_multi_product_newsvendor`, unit tests. | Allocates a finite purchasing budget $B$ across items by lowering each item's effective critical ratio $\frac{p_i - (1 + \theta)c_i + b_i}{p_i + b_i}$ until $\sum_i c_i q_i(\theta) \le B$. |
+| [`_solve_multi_product_newsvendor(...)`](../src/opti_stock/inventory/newsvendor.py) | Applies `solve_multi_product_newsvendor` across groups (e.g., per `(store_id, day)`) and attaches `target_inventory`. | `resolve_target_inventory` in `inventory/simulation.py` when `policy="newsvendor"`. | Enforces per-store, per-day replenishment budgets across multi-day backtest panels. |
 
 ---
 
-### 4.10 [`inventory/simulation.py`](../src/probabilistic_modeling/inventory/simulation.py)
+### 4.10 [`inventory/simulation.py`](../src/opti_stock/inventory/simulation.py)
 
 | Symbol | What It Does | Where It Is Used | Why It Is Needed |
 | :--- | :--- | :--- | :--- |
-| [`_sample_lead_times_numba`](../src/probabilistic_modeling/inventory/simulation.py) | Maps a `(n_items, n_days)` matrix of uniform random numbers into integer lead times via `_pmf_quantile_scalar_numba`. | `InventorySimulator.run`. | Zero-allocation inverse-CDF sampling of stochastic lead times across all items and days. |
-| [`_simulate_inventory_trajectory_numba`](../src/probabilistic_modeling/inventory/simulation.py) | Parallel Numba kernel simulating daily order-up-to replenishment using a look-ahead arrival buffer `arrivals_buf[t + lt]`. | `InventorySimulator.run`. | Simulates thousands of items across multi-week horizons in milliseconds while supporting order crossing, review cycles, and lost-sales vs. backorders. |
-| [`_simulate_inventory_mc_numba`](../src/probabilistic_modeling/inventory/simulation.py) | Parallel Monte Carlo kernel simulating `n_sims` stochastic lead-time replications per item. | `InventorySimulator.run(n_mc_simulations=...)`. | Quantifies 5th–95th percentile uncertainty bands on fill rate and stockout frequency due to lead-time randomness. |
-| [`compute_kings_target_inventory(...)`](../src/probabilistic_modeling/inventory/simulation.py) | Computes classical Gaussian King's formula targets $S_t = \text{round\_or\_ceil}((\mathbb{E}[L]+R)\hat{\mu}_D + \Phi^{-1}(\alpha)\sigma_{\text{King}})$ from trailing or seasonal historical moments. | `resolve_target_inventory(policy="kings")`, `scripts/run_kings_vs_ddlt_experiment.py`. | Industry-standard ERP safety-stock baseline under stochastic lead times. |
-| [`compute_forecast_kings_target_inventory(...)`](../src/probabilistic_modeling/inventory/simulation.py) | Hybrid policy summing daily point forecasts (`target_t_plus_<h>_mu`) over $M = \mathbb{E}[L]+R$ days (with linear interpolation for fractional $M$) for cycle stock and adding trailing King's safety stock. | `resolve_target_inventory(policy="forecast_kings")`, `scripts/run_kings_vs_ddlt_experiment.py`. | Isolates the operational gain of ML/GLM cycle-stock forecasting from exact non-Gaussian DDLT convolution. |
-| [`resolve_target_inventory(...)`](../src/probabilistic_modeling/inventory/simulation.py) | Computes `target_inventory` via `"quantile"`, `"kings"`, `"forecast_kings"`, `"newsvendor"`, `"precomputed"`, or `"auto"`. | `InventorySimulator.run`, `scripts/run_m5_pipeline.py`, `scripts/run_kings_vs_ddlt_experiment.py`. | Decouples replenishment policy selection from the physical inventory trajectory simulator. |
-| [`compute_simulation_kpis(...)`](../src/probabilistic_modeling/inventory/simulation.py) | Aggregates operational (`fill_rate`, `cycle_service_level`, `stockout_frequency`, `inventory_turnover`) and financial (`total_profit`, `profit_margin_pct`) KPIs. | `InventorySimulator.run`, `InventorySimulationResult.summarize`. | Produces standardized summary tables overall, per item, or per store/category. |
-| [`InventorySimulator` & `simulate_inventory`](../src/probabilistic_modeling/inventory/simulation.py) | Object-oriented and functional entry points returning [`InventorySimulationResult`](../src/probabilistic_modeling/inventory/simulation.py). | Stage 6 of `scripts/run_m5_pipeline.py`, top-level package export. | End-to-end validation of how probabilistic forecasts translate into realized service levels and profit. |
+| [`_sample_lead_times_numba`](../src/opti_stock/inventory/simulation.py) | Maps a `(n_items, n_days)` matrix of uniform random numbers into integer lead times via `_pmf_quantile_scalar_numba`. | `InventorySimulator.run`. | Zero-allocation inverse-CDF sampling of stochastic lead times across all items and days. |
+| [`_simulate_inventory_trajectory_numba`](../src/opti_stock/inventory/simulation.py) | Parallel Numba kernel simulating daily order-up-to replenishment using a look-ahead arrival buffer `arrivals_buf[t + lt]`. | `InventorySimulator.run`. | Simulates thousands of items across multi-week horizons in milliseconds while supporting order crossing, review cycles, and lost-sales vs. backorders. |
+| [`_simulate_inventory_mc_numba`](../src/opti_stock/inventory/simulation.py) | Parallel Monte Carlo kernel simulating `n_sims` stochastic lead-time replications per item. | `InventorySimulator.run(n_mc_simulations=...)`. | Quantifies 5th–95th percentile uncertainty bands on fill rate and stockout frequency due to lead-time randomness. |
+| [`compute_kings_target_inventory(...)`](../src/opti_stock/inventory/simulation.py) | Computes classical Gaussian King's formula targets $S_t = \text{round\_or\_ceil}((\mathbb{E}[L]+R)\hat{\mu}_D + \Phi^{-1}(\alpha)\sigma_{\text{King}})$ from trailing or seasonal historical moments. | `resolve_target_inventory(policy="kings")`, `scripts/run_kings_vs_ddlt_experiment.py`. | Industry-standard ERP safety-stock baseline under stochastic lead times. |
+| [`compute_forecast_kings_target_inventory(...)`](../src/opti_stock/inventory/simulation.py) | Hybrid policy summing daily point forecasts (`target_t_plus_<h>_mu`) over $M = \mathbb{E}[L]+R$ days (with linear interpolation for fractional $M$) for cycle stock and adding trailing King's safety stock. | `resolve_target_inventory(policy="forecast_kings")`, `scripts/run_kings_vs_ddlt_experiment.py`. | Isolates the operational gain of ML/GLM cycle-stock forecasting from exact non-Gaussian DDLT convolution. |
+| [`resolve_target_inventory(...)`](../src/opti_stock/inventory/simulation.py) | Computes `target_inventory` via `"quantile"`, `"kings"`, `"forecast_kings"`, `"newsvendor"`, `"precomputed"`, or `"auto"`. | `InventorySimulator.run`, `scripts/run_m5_pipeline.py`, `scripts/run_kings_vs_ddlt_experiment.py`. | Decouples replenishment policy selection from the physical inventory trajectory simulator. |
+| [`compute_simulation_kpis(...)`](../src/opti_stock/inventory/simulation.py) | Aggregates operational (`fill_rate`, `cycle_service_level`, `stockout_frequency`, `inventory_turnover`) and financial (`total_profit`, `profit_margin_pct`) KPIs. | `InventorySimulator.run`, `InventorySimulationResult.summarize`. | Produces standardized summary tables overall, per item, or per store/category. |
+| [`InventorySimulator` & `simulate_inventory`](../src/opti_stock/inventory/simulation.py) | Object-oriented and functional entry points returning [`InventorySimulationResult`](../src/opti_stock/inventory/simulation.py). | Stage 6 of `scripts/run_m5_pipeline.py`, top-level package export. | End-to-end validation of how probabilistic forecasts translate into realized service levels and profit. |
 
 ---
 
 ### 4.11 `__init__.py`, `logging_utils.py` & `scripts/`
 
-- [`src/probabilistic_modeling/__init__.py`](../src/probabilistic_modeling/__init__.py): Uses PEP 562 module-level `__getattr__` lazy imports (`_LAZY_EXPORTS`) so `import probabilistic_modeling` is instantaneous and only imports heavy dependencies (`catboost`, `statsmodels`) when a user actually accesses `CatBoostQuantileForecaster` or `GLMForecaster`.
-- [`src/probabilistic_modeling/logging_utils.py`](../src/probabilistic_modeling/logging_utils.py): Defines [`setup_logging`](../src/probabilistic_modeling/logging_utils.py) for uniform timestamped console + file logging across library modules and CLI scripts.
+- [`src/opti_stock/__init__.py`](../src/opti_stock/__init__.py): Uses PEP 562 module-level `__getattr__` lazy imports (`_LAZY_EXPORTS`) so `import opti_stock` is instantaneous and only imports heavy dependencies (`catboost`, `statsmodels`) when a user actually accesses `CatBoostQuantileForecaster` or `GLMForecaster`.
+- [`src/opti_stock/logging_utils.py`](../src/opti_stock/logging_utils.py): Defines [`setup_logging`](../src/opti_stock/logging_utils.py) for uniform timestamped console + file logging across library modules and CLI scripts.
 - [`scripts/process_m5_dataset.py`](../scripts/process_m5_dataset.py): Downloads, MD5-verifies, unpivots, and partitions the M5 competition dataset into per-store Parquet files (`sales_data_<store_id>.parquet`, `calendar.parquet`, `price.parquet`, `lead_time.parquet`, `newsvendor.parquet`).
 - [`scripts/run_m5_pipeline.py`](../scripts/run_m5_pipeline.py): 6-stage CLI orchestrator executing Feature Engineering $\to$ Training/Loading (`catboost`, `glm`, or `empirical`) $\to$ Multi-Horizon Evaluation $\to$ DDLT Propagation & Calibration $\to$ Target Inventory Optimization (`quantile` or `newsvendor`) $\to$ Multi-Period Inventory Simulation.

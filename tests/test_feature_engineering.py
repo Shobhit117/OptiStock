@@ -1,4 +1,4 @@
-"""Tests for the calendar sources, calendar dimension and feature blocks (`probabilistic_modeling.features`)."""
+"""Tests for the calendar sources, calendar dimension and feature blocks (`opti_stock.features`)."""
 from __future__ import annotations
 
 import json
@@ -7,14 +7,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostQuantileForecaster,
     DiscreteTimeSeries,
     GLMForecaster,
     TimeSeriesFeatureSpec,
     load_forecaster,
 )
-from probabilistic_modeling.features import (
+from opti_stock.features import (
     AnnualLagBlock,
     CalendarDimension,
     CalendarFeatureBlock,

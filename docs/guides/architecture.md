@@ -20,7 +20,7 @@ A complete map of OptiStock's package layout, layering, module responsibilities,
 OptiStock/
 ├── pyproject.toml
 ├── README.md
-├── src/probabilistic_modeling/
+├── src/opti_stock/
 │   ├── __init__.py                  # Lazy top-level re-exports (PEP 562)
 │   ├── _panel.py                    # DenseHistory O(1) 2D panel indexing
 │   ├── ddlt.py                      # Numba kernels (FFT, PMF, quantiles, DDLT) & DDLTCalculator
@@ -111,11 +111,11 @@ flowchart TD
 
 ## Import conventions and lazy exports
 
-The package root [`src/probabilistic_modeling/__init__.py`](../../src/probabilistic_modeling/__init__.py) uses PEP 562 module-level `__getattr__` to lazily re-export all public classes and functions. Importing `probabilistic_modeling` does **not** eagerly import `catboost`, `xgboost`, `statsmodels`, or `matplotlib` until you touch a symbol that needs them.
+The package root [`src/opti_stock/__init__.py`](../../src/opti_stock/__init__.py) uses PEP 562 module-level `__getattr__` to lazily re-export all public classes and functions. Importing `opti_stock` does **not** eagerly import `catboost`, `xgboost`, `statsmodels`, or `matplotlib` until you touch a symbol that needs them.
 
 ```python
 # Recommended for application code:
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteTimeSeries,
     GLMForecaster,
     XGBoostQuantileForecaster,
@@ -124,8 +124,8 @@ from probabilistic_modeling import (
 )
 
 # Subpackage imports are also supported:
-from probabilistic_modeling.features import CalendarDimension, GregorianCalendar, EventCalendar
-from probabilistic_modeling.inventory import generate_economic_scenario
+from opti_stock.features import CalendarDimension, GregorianCalendar, EventCalendar
+from opti_stock.inventory import generate_economic_scenario
 ```
 
 ---
@@ -136,53 +136,53 @@ from probabilistic_modeling.inventory import generate_economic_scenario
 
 | Module | What it does | Why it exists |
 |---|---|---|
-| [`time_series.py`](../../src/probabilistic_modeling/time_series.py) | `DiscreteTimeSeries`, `TimeSeriesFeatureSpec`, `classify_demand_regimes`, `compute_lead_time_demand`, `compute_distribution_dict` | Leak-free balanced panel builder, serializable feature replay, SBC classification, and unified DDLT dispatcher. |
-| [`time_granularity.py`](../../src/probabilistic_modeling/time_granularity.py) | `TimeGranularity`, `parse_time_granularity` | Generalizes horizons, lags, calendar alignment, and holding-cost rates across daily, sub-daily (`h`, `30min`), and super-daily (`W`, `MS`) data. |
-| [`_panel.py`](../../src/probabilistic_modeling/_panel.py) | `DenseHistory` | Maps `(series, period)` into a contiguous 2D `float64` matrix for $O(1)$ window slicing in DDLT and empirical baselines. |
-| [`ddlt.py`](../../src/probabilistic_modeling/ddlt.py) | Numba kernels (`_convolve_1d_numba`, `_fft_convolve_radix2_numba`, `_count_pmf_truncated_numba`, `_quantiles_to_pmf_numba`, `_random_sum_aligned_numba`, ...) and `DDLTCalculator` | High-speed, allocation-minimal discrete distribution algebra and compound lead-time demand propagation. |
-| [`logging_utils.py`](../../src/probabilistic_modeling/logging_utils.py) | `setup_logging` | Standardized console and optional file logging for pipelines and scripts. |
+| [`time_series.py`](../../src/opti_stock/time_series.py) | `DiscreteTimeSeries`, `TimeSeriesFeatureSpec`, `classify_demand_regimes`, `compute_lead_time_demand`, `compute_distribution_dict` | Leak-free balanced panel builder, serializable feature replay, SBC classification, and unified DDLT dispatcher. |
+| [`time_granularity.py`](../../src/opti_stock/time_granularity.py) | `TimeGranularity`, `parse_time_granularity` | Generalizes horizons, lags, calendar alignment, and holding-cost rates across daily, sub-daily (`h`, `30min`), and super-daily (`W`, `MS`) data. |
+| [`_panel.py`](../../src/opti_stock/_panel.py) | `DenseHistory` | Maps `(series, period)` into a contiguous 2D `float64` matrix for $O(1)$ window slicing in DDLT and empirical baselines. |
+| [`ddlt.py`](../../src/opti_stock/ddlt.py) | Numba kernels (`_convolve_1d_numba`, `_fft_convolve_radix2_numba`, `_count_pmf_truncated_numba`, `_quantiles_to_pmf_numba`, `_random_sum_aligned_numba`, ...) and `DDLTCalculator` | High-speed, allocation-minimal discrete distribution algebra and compound lead-time demand propagation. |
+| [`logging_utils.py`](../../src/opti_stock/logging_utils.py) | `setup_logging` | Standardized console and optional file logging for pipelines and scripts. |
 
 ### Distributions (`distributions/`)
 
 | Module | Key symbols | Role |
 |---|---|---|
-| [`distributions/discrete.py`](../../src/probabilistic_modeling/distributions/discrete.py) | `PredictiveDistribution`, `DiscreteDistribution`, `TruncatedSupportWarning`, `compute_best_fit_distribution` | Unified 1D discrete PMF type with `+`, `@`, `random_sum`, `quantile`, `cdf_at`, `crps`, `sample`, tail-lumping truncation tracking. |
-| [`distributions/quantile.py`](../../src/probabilistic_modeling/distributions/quantile.py) | `DEFAULT_QUANTILES`, `rearrange_quantiles`, `quantiles_to_distribution`, `quantiles_to_mean`, `ContinuousQuantileDistribution`, `pinball_loss`, `quantile_crps` | Bridges quantile-grid predictions to discrete PMFs and proper scoring rules. |
-| [`distributions/probability_utils.py`](../../src/probabilistic_modeling/distributions/probability_utils.py) | `fit_nbinom`, `fit_binom`, `fit_poisson`, `fit_geom`, `fit_uniform`, `rmse_discrete`, `plot_distr_fit` | Closed-form method-of-moments fitters for stationary fallback distributions and lead-time histograms. |
+| [`distributions/discrete.py`](../../src/opti_stock/distributions/discrete.py) | `PredictiveDistribution`, `DiscreteDistribution`, `TruncatedSupportWarning`, `compute_best_fit_distribution` | Unified 1D discrete PMF type with `+`, `@`, `random_sum`, `quantile`, `cdf_at`, `crps`, `sample`, tail-lumping truncation tracking. |
+| [`distributions/quantile.py`](../../src/opti_stock/distributions/quantile.py) | `DEFAULT_QUANTILES`, `rearrange_quantiles`, `quantiles_to_distribution`, `quantiles_to_mean`, `ContinuousQuantileDistribution`, `pinball_loss`, `quantile_crps` | Bridges quantile-grid predictions to discrete PMFs and proper scoring rules. |
+| [`distributions/probability_utils.py`](../../src/opti_stock/distributions/probability_utils.py) | `fit_nbinom`, `fit_binom`, `fit_poisson`, `fit_geom`, `fit_uniform`, `rmse_discrete`, `plot_distr_fit` | Closed-form method-of-moments fitters for stationary fallback distributions and lead-time histograms. |
 
 ### Feature engineering (`features/`)
 
 | Module | Key symbols | Role |
 |---|---|---|
-| [`features/calendars/base.py`](../../src/probabilistic_modeling/features/calendars/base.py) | `CalendarSource`, `register_source`, `source_from_config` | Pluggable calendar interface with JSON config serialization. |
-| [`features/calendars/gregorian.py`](../../src/probabilistic_modeling/features/calendars/gregorian.py) | `GregorianCalendar` | Weekday, Fourier seasonality, month boundaries, paydays, public holidays. |
-| [`features/calendars/hindu.py`](../../src/probabilistic_modeling/features/calendars/hindu.py) | `HinduCalendar`, `FestivalRule`, `DEFAULT_FESTIVAL_RULES`, `MASA_NAMES` | Dependency-free astronomical lunisolar calendar (tithi, masa, adhika masa, derived festivals). |
-| [`features/calendars/events.py`](../../src/probabilistic_modeling/features/calendars/events.py) | `EventCalendar` | Pre/post event windows, days to/since, tracked-event proximity, multi-day events. |
-| [`features/calendar_dimension.py`](../../src/probabilistic_modeling/features/calendar_dimension.py) | `CalendarDimension`, `ANCHORS` | Merges calendar sources and precomputes multi-calendar annual anchors + event mismatch context once per date. |
-| [`features/blocks.py`](../../src/probabilistic_modeling/features/blocks.py) | `FeatureBlock`, `CalendarFeatureBlock`, `DemandStatsBlock`, `AnnualLagBlock`, `EventLiftBlock`, `HierarchyBlock`, `IntradayFeatureBlock`, `PeriodDateMapper`, `PeriodGrid` | Vectorized, leak-free feature blocks registered in `TimeSeriesFeatureSpec` and replayed automatically at inference. |
+| [`features/calendars/base.py`](../../src/opti_stock/features/calendars/base.py) | `CalendarSource`, `register_source`, `source_from_config` | Pluggable calendar interface with JSON config serialization. |
+| [`features/calendars/gregorian.py`](../../src/opti_stock/features/calendars/gregorian.py) | `GregorianCalendar` | Weekday, Fourier seasonality, month boundaries, paydays, public holidays. |
+| [`features/calendars/hindu.py`](../../src/opti_stock/features/calendars/hindu.py) | `HinduCalendar`, `FestivalRule`, `DEFAULT_FESTIVAL_RULES`, `MASA_NAMES` | Dependency-free astronomical lunisolar calendar (tithi, masa, adhika masa, derived festivals). |
+| [`features/calendars/events.py`](../../src/opti_stock/features/calendars/events.py) | `EventCalendar` | Pre/post event windows, days to/since, tracked-event proximity, multi-day events. |
+| [`features/calendar_dimension.py`](../../src/opti_stock/features/calendar_dimension.py) | `CalendarDimension`, `ANCHORS` | Merges calendar sources and precomputes multi-calendar annual anchors + event mismatch context once per date. |
+| [`features/blocks.py`](../../src/opti_stock/features/blocks.py) | `FeatureBlock`, `CalendarFeatureBlock`, `DemandStatsBlock`, `AnnualLagBlock`, `EventLiftBlock`, `HierarchyBlock`, `IntradayFeatureBlock`, `PeriodDateMapper`, `PeriodGrid` | Vectorized, leak-free feature blocks registered in `TimeSeriesFeatureSpec` and replayed automatically at inference. |
 
 ### Forecasting models (`models/`)
 
 | Module | Key symbols | Role |
 |---|---|---|
-| [`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py) | `ProbabilisticForecaster`, `GLMForecaster`, `CatBoostQuantileForecaster`, `GLMModel`, `load_forecaster`, `compute_forecasting_metrics`, `evaluate_quantile_forecasts` | Core forecaster ABC, fast Numba-assisted Poisson/NB2/hurdle GLMs, global multi-horizon CatBoost wrapper, universal bundle loader. |
-| [`models/catboost_quantile.py`](../../src/probabilistic_modeling/models/catboost_quantile.py) | `HorizonStackSpec`, `build_stacked_horizon_frame`, `GPUQuantileEnsemble`, `CatBoostQuantileModel` | Horizon stacking, target-day covariate alignment, staggered zero thinning, CPU `MultiQuantile` and GPU ensemble training. |
-| [`models/catboost_count.py`](../../src/probabilistic_modeling/models/catboost_count.py) | `CatBoostCountForecaster`, `CatBoostCountModel` | Parametric count GBT (Poisson mean + held-out NB2 dispersion, optional zero-hurdle stage). |
-| [`models/xgboost_quantile.py`](../../src/probabilistic_modeling/models/xgboost_quantile.py) | `XGBoostQuantileForecaster`, `XGBoostQuantileModel`, `is_xgboost_cuda_available`, `resolve_xgboost_device` | GPU-native vector-leaf `multi_output_tree` `reg:quantileerror` with `log1p` equivariance and two-regime `base_margin`. |
-| [`models/xgboost_mean.py`](../../src/probabilistic_modeling/models/xgboost_mean.py) | `XGBoostMeanForecaster`, `XGBoostMeanModel` | Fast mean-only global multi-horizon XGBoost forecaster (used to power hybrid `forecast_kings` policies). |
-| [`models/router.py`](../../src/probabilistic_modeling/models/router.py) | `RegimeRouterForecaster` | Routes SBC demand regimes to specialized sub-forecasters behind one `ProbabilisticForecaster` API. |
-| [`models/baseline.py`](../../src/probabilistic_modeling/models/baseline.py) | `EmpiricalQuantileForecaster` | Trailing or weekday-seasonal rolling empirical-quantile yardstick. |
-| [`models/legacy.py`](../../src/probabilistic_modeling/models/legacy.py) | `LegacyPerHorizonCatBoostForecaster` | Deprecated one-model-per-horizon CatBoost retained for backward-compatible bundle loading and ablations. |
+| [`models/forecasters.py`](../../src/opti_stock/models/forecasters.py) | `ProbabilisticForecaster`, `GLMForecaster`, `CatBoostQuantileForecaster`, `GLMModel`, `load_forecaster`, `compute_forecasting_metrics`, `evaluate_quantile_forecasts` | Core forecaster ABC, fast Numba-assisted Poisson/NB2/hurdle GLMs, global multi-horizon CatBoost wrapper, universal bundle loader. |
+| [`models/catboost_quantile.py`](../../src/opti_stock/models/catboost_quantile.py) | `HorizonStackSpec`, `build_stacked_horizon_frame`, `GPUQuantileEnsemble`, `CatBoostQuantileModel` | Horizon stacking, target-day covariate alignment, staggered zero thinning, CPU `MultiQuantile` and GPU ensemble training. |
+| [`models/catboost_count.py`](../../src/opti_stock/models/catboost_count.py) | `CatBoostCountForecaster`, `CatBoostCountModel` | Parametric count GBT (Poisson mean + held-out NB2 dispersion, optional zero-hurdle stage). |
+| [`models/xgboost_quantile.py`](../../src/opti_stock/models/xgboost_quantile.py) | `XGBoostQuantileForecaster`, `XGBoostQuantileModel`, `is_xgboost_cuda_available`, `resolve_xgboost_device` | GPU-native vector-leaf `multi_output_tree` `reg:quantileerror` with `log1p` equivariance and two-regime `base_margin`. |
+| [`models/xgboost_mean.py`](../../src/opti_stock/models/xgboost_mean.py) | `XGBoostMeanForecaster`, `XGBoostMeanModel` | Fast mean-only global multi-horizon XGBoost forecaster (used to power hybrid `forecast_kings` policies). |
+| [`models/router.py`](../../src/opti_stock/models/router.py) | `RegimeRouterForecaster` | Routes SBC demand regimes to specialized sub-forecasters behind one `ProbabilisticForecaster` API. |
+| [`models/baseline.py`](../../src/opti_stock/models/baseline.py) | `EmpiricalQuantileForecaster` | Trailing or weekday-seasonal rolling empirical-quantile yardstick. |
+| [`models/legacy.py`](../../src/opti_stock/models/legacy.py) | `LegacyPerHorizonCatBoostForecaster` | Deprecated one-model-per-horizon CatBoost retained for backward-compatible bundle loading and ablations. |
 
 ### Evaluation & inventory (`evaluation/`, `inventory/`)
 
 | Module | Key symbols | Role |
 |---|---|---|
-| [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py) | `PanelSection`, `build_panel_sections`, `M5Section`, `build_m5_sections`, `populate_model_quantiles`, `evaluate_quantile_wmape`, `evaluate_forecast_pit`, `evaluate_wspl` | Rolling-origin section builder, multi-quantile WMAPE, non-randomized discrete PIT, and M5 WSPL. |
-| [`evaluation/ddlt_calibration.py`](../../src/probabilistic_modeling/evaluation/ddlt_calibration.py) | `evaluate_ddlt_calibration`, `DDLTCalibrationResult` | Decision-level DDLT PIT, service-level coverage, dispersion ratio, pinball loss, and CRPS. |
-| [`inventory/economics.py`](../../src/probabilistic_modeling/inventory/economics.py) | `ECONOMIC_SCENARIOS`, `generate_economic_scenario`, `generate_economic_scenario_suite`, `attach_dynamic_economics`, `validate_economic_dataframe` | Causal hierarchical retail unit economics and scale-free working-capital store budgets. |
-| [`inventory/newsvendor.py`](../../src/probabilistic_modeling/inventory/newsvendor.py) | `PackedDDLTBundle`, `solve_multi_product_newsvendor`, `solve_multi_product_newsvendor_kings`, `solve_packed_newsvendor_matrix`, `solve_kings_newsvendor_matrix` | Budget-constrained multi-product newsvendor solvers via Numba Lagrangian bisection. |
-| [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py) | `InventorySimulator`, `simulate_inventory`, `resolve_target_inventory`, `compute_kings_target_inventory`, `compute_forecast_kings_target_inventory`, `compute_simulation_kpis`, `REGIME_ADAPTIVE_ROUNDING` | Multi-period inventory simulator with Numba-parallel trajectories, Monte Carlo bands, warm-up, and operational + financial KPIs. |
+| [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py) | `PanelSection`, `build_panel_sections`, `M5Section`, `build_m5_sections`, `populate_model_quantiles`, `evaluate_quantile_wmape`, `evaluate_forecast_pit`, `evaluate_wspl` | Rolling-origin section builder, multi-quantile WMAPE, non-randomized discrete PIT, and M5 WSPL. |
+| [`evaluation/ddlt_calibration.py`](../../src/opti_stock/evaluation/ddlt_calibration.py) | `evaluate_ddlt_calibration`, `DDLTCalibrationResult` | Decision-level DDLT PIT, service-level coverage, dispersion ratio, pinball loss, and CRPS. |
+| [`inventory/economics.py`](../../src/opti_stock/inventory/economics.py) | `ECONOMIC_SCENARIOS`, `generate_economic_scenario`, `generate_economic_scenario_suite`, `attach_dynamic_economics`, `validate_economic_dataframe` | Causal hierarchical retail unit economics and scale-free working-capital store budgets. |
+| [`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py) | `PackedDDLTBundle`, `solve_multi_product_newsvendor`, `solve_multi_product_newsvendor_kings`, `solve_packed_newsvendor_matrix`, `solve_kings_newsvendor_matrix` | Budget-constrained multi-product newsvendor solvers via Numba Lagrangian bisection. |
+| [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py) | `InventorySimulator`, `simulate_inventory`, `resolve_target_inventory`, `compute_kings_target_inventory`, `compute_forecast_kings_target_inventory`, `compute_simulation_kpis`, `REGIME_ADAPTIVE_ROUNDING` | Multi-period inventory simulator with Numba-parallel trajectories, Monte Carlo bands, warm-up, and operational + financial KPIs. |
 
 ---
 
@@ -192,7 +192,7 @@ OptiStock provides three clean extension interfaces:
 
 ### 1. Custom `ProbabilisticForecaster`
 
-Subclass [`ProbabilisticForecaster`](../../src/probabilistic_modeling/models/forecasters.py) and implement `fit(ts)`, `predict(ts, ...)`, `compute_ddlt(...)`, `save(out_dir)`, and `load(out_dir)`:
+Subclass [`ProbabilisticForecaster`](../../src/opti_stock/models/forecasters.py) and implement `fit(ts)`, `predict(ts, ...)`, `compute_ddlt(...)`, `save(out_dir)`, and `load(out_dir)`:
 
 - Call `self._bind_training_context(ts)` inside `fit()` so `feature_spec_`, `series_metadata_`, and column lists are captured automatically.
 - Use `self._resolve_inference_inputs(ts=ts, df=df, period=period)` inside `predict()` so your model automatically inherits `transform()` and `predict_from_raw()`.
@@ -200,10 +200,10 @@ Subclass [`ProbabilisticForecaster`](../../src/probabilistic_modeling/models/for
 
 ### 2. Custom `FeatureBlock`
 
-Subclass [`FeatureBlock`](../../src/probabilistic_modeling/features/blocks.py) and decorate it with `@register_block`:
+Subclass [`FeatureBlock`](../../src/opti_stock/features/blocks.py) and decorate it with `@register_block`:
 
 ```python
-from probabilistic_modeling.features import FeatureBlock, register_block
+from opti_stock.features import FeatureBlock, register_block
 
 @register_block
 class MyCustomBlock(FeatureBlock):
@@ -221,13 +221,13 @@ Once registered, `ts.add_feature_block(MyCustomBlock(...))` records its config i
 
 ### 3. Custom `CalendarSource`
 
-Subclass [`CalendarSource`](../../src/probabilistic_modeling/features/calendars/base.py) with `@register_source` and implement `build(dates)`, `params()`, and `categorical_columns()`. Pass it into `CalendarDimension([GregorianCalendar(), MyCalendar()])` to integrate any regional or domain calendar.
+Subclass [`CalendarSource`](../../src/opti_stock/features/calendars/base.py) with `@register_source` and implement `build(dates)`, `params()`, and `categorical_columns()`. Pass it into `CalendarDimension([GregorianCalendar(), MyCalendar()])` to integrate any regional or domain calendar.
 
 ---
 
 ## Adapting OptiStock to other domains
 
-OptiStock has no M5-specific logic inside `src/probabilistic_modeling/`. Any problem with **non-negative integer counts per entity per period** and a **random replenishment or response delay** fits directly:
+OptiStock has no M5-specific logic inside `src/opti_stock/`. Any problem with **non-negative integer counts per entity per period** and a **random replenishment or response delay** fits directly:
 
 | Domain | Demand | Lead time | Decision |
 |---|---|---|---|

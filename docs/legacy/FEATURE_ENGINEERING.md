@@ -1,6 +1,6 @@
 # Feature Engineering Guide — Calendars, Events, Annual Lags & Feature Blocks
 
-This guide covers the `probabilistic_modeling.features` subpackage: how it is put together, which
+This guide covers the `opti_stock.features` subpackage: how it is put together, which
 features it can produce, and how to use it. It also explains how the library handles **events that
 happen this year but not last year (or vice versa)**, and which Python libraries to use for **Hindu
 festivals**.
@@ -62,20 +62,20 @@ Source files:
 
 | File | Content |
 |---|---|
-| [`features/calendars/base.py`](../src/probabilistic_modeling/features/calendars/base.py) | `CalendarSource` ABC, registry |
-| [`features/calendars/gregorian.py`](../src/probabilistic_modeling/features/calendars/gregorian.py) | `GregorianCalendar` |
-| [`features/calendars/hindu.py`](../src/probabilistic_modeling/features/calendars/hindu.py) | `HinduCalendar`, astronomical engine, `FestivalRule`, `DEFAULT_FESTIVAL_RULES` |
-| [`features/calendars/events.py`](../src/probabilistic_modeling/features/calendars/events.py) | `EventCalendar` |
-| [`features/calendar_dimension.py`](../src/probabilistic_modeling/features/calendar_dimension.py) | `CalendarDimension`, annual anchors |
-| [`features/blocks.py`](../src/probabilistic_modeling/features/blocks.py) | `FeatureBlock` ABC, all blocks, `PeriodDateMapper`, `PanelGrid` |
+| [`features/calendars/base.py`](../src/opti_stock/features/calendars/base.py) | `CalendarSource` ABC, registry |
+| [`features/calendars/gregorian.py`](../src/opti_stock/features/calendars/gregorian.py) | `GregorianCalendar` |
+| [`features/calendars/hindu.py`](../src/opti_stock/features/calendars/hindu.py) | `HinduCalendar`, astronomical engine, `FestivalRule`, `DEFAULT_FESTIVAL_RULES` |
+| [`features/calendars/events.py`](../src/opti_stock/features/calendars/events.py) | `EventCalendar` |
+| [`features/calendar_dimension.py`](../src/opti_stock/features/calendar_dimension.py) | `CalendarDimension`, annual anchors |
+| [`features/blocks.py`](../src/opti_stock/features/blocks.py) | `FeatureBlock` ABC, all blocks, `PeriodDateMapper`, `PanelGrid` |
 
 ---
 
 ## 2. Quick start
 
 ```python
-from probabilistic_modeling import DiscreteTimeSeries, GLMForecaster
-from probabilistic_modeling.features import (
+from opti_stock import DiscreteTimeSeries, GLMForecaster
+from opti_stock.features import (
     GregorianCalendar, HinduCalendar, EventCalendar, CalendarDimension,
     CalendarFeatureBlock, AnnualLagBlock, EventLiftBlock, DemandStatsBlock, HierarchyBlock,
 )

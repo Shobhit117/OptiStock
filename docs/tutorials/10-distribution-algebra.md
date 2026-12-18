@@ -4,17 +4,17 @@
 > **Prerequisites:** Basic NumPy and Python.  
 > **Time:** ~10 min
 
-OptiStock's distribution layer (`probabilistic_modeling.distributions`) is completely standalone. You can use it for risk modeling, supply-chain lead-time math, queue sizing, or converting any external model's quantile predictions into exact discrete PMFs.
+OptiStock's distribution layer (`opti_stock.distributions`) is completely standalone. You can use it for risk modeling, supply-chain lead-time math, queue sizing, or converting any external model's quantile predictions into exact discrete PMFs.
 
 ---
 
 ## 1. Create distributions from parametric families or data
 
-Use [`DiscreteDistribution`](../../src/probabilistic_modeling/distributions/discrete.py) to construct distributions from parametric families (`poisson`, `nbinom`, `binom`, `geom`, `uniform`), from a raw PMF array, or directly from historical observations.
+Use [`DiscreteDistribution`](../../src/opti_stock/distributions/discrete.py) to construct distributions from parametric families (`poisson`, `nbinom`, `binom`, `geom`, `uniform`), from a raw PMF array, or directly from historical observations.
 
 ```python
 import numpy as np
-from probabilistic_modeling import DiscreteDistribution
+from opti_stock import DiscreteDistribution
 
 # From a parametric family: SciPy parameter tuple (mu, loc) for Poisson
 daily_demand = DiscreteDistribution.from_parametric("poisson", (4.5, 0))
@@ -124,7 +124,7 @@ print(
 If you have quantile forecasts from **any** model (CatBoost, XGBoost, LightGBM, neural nets, etc.), OptiStock converts them into a proper `DiscreteDistribution` or `ContinuousQuantileDistribution`:
 
 ```python
-from probabilistic_modeling import (
+from opti_stock import (
     ContinuousQuantileDistribution,
     pinball_loss,
     quantile_crps,

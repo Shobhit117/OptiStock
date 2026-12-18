@@ -5,7 +5,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     EmpiricalQuantileForecaster,
@@ -17,8 +17,8 @@ from probabilistic_modeling import (
     load_forecaster,
     simulate_inventory,
 )
-from probabilistic_modeling.models.catboost_quantile import GLOBAL_MODEL_KEY
-from probabilistic_modeling.models.xgboost_quantile import (
+from opti_stock.models.catboost_quantile import GLOBAL_MODEL_KEY
+from opti_stock.models.xgboost_quantile import (
     is_xgboost_cuda_available,
     prepare_xgboost_features,
     resolve_xgboost_device,

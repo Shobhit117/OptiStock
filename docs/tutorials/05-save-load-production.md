@@ -19,7 +19,7 @@ When `num_test_periods=0` (`num_test_days=0` is accepted as an alias), OptiStock
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import DiscreteTimeSeries, GLMForecaster
+from opti_stock import DiscreteTimeSeries, GLMForecaster
 
 def make_demo_data(n_stores=2, n_items=15, n_days=300, seed=0):
     rng = np.random.default_rng(seed)
@@ -74,7 +74,7 @@ print("Saved bundle to:", bundle_dir)
 In a separate script or nightly job, call `load_forecaster(bundle_dir)` (it auto-detects GLM, CatBoost, XGBoost, count GBT, router, or empirical bundles) and pass the latest raw sales + calendar to `predict_from_raw(...)`:
 
 ```python
-from probabilistic_modeling import load_forecaster
+from opti_stock import load_forecaster
 
 loaded = load_forecaster("artifacts/prod_glm_v1")
 
@@ -101,7 +101,7 @@ print(live_preds[["store_id", "item_id", "day", "target_t_plus_0_mu", "target_t_
 Use `loaded.transform(...)` followed by `loaded.compute_ddlt(...)` to produce live order-up-to levels directly from raw tables:
 
 ```python
-from probabilistic_modeling import DiscreteDistribution
+from opti_stock import DiscreteDistribution
 
 transformed_ts = loaded.transform(recent_sales, calendar_dfs=[full_cal])
 

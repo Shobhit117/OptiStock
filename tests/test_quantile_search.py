@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 from scipy import stats
 
-from probabilistic_modeling.ddlt import (
+from opti_stock.ddlt import (
     DEFAULT_SUPPORT_TOL,
     QUANTILE_BSEARCH_MIN_QUERIES,
     QUANTILE_BSEARCH_MIN_SUPPORT,
@@ -29,8 +29,8 @@ from probabilistic_modeling.ddlt import (
     build_cdf_table,
     support_tol_for_service_level,
 )
-from probabilistic_modeling.distributions.discrete import DiscreteDistribution, TruncatedSupportWarning
-from probabilistic_modeling.inventory.newsvendor import solve_multi_product_newsvendor
+from opti_stock.distributions.discrete import DiscreteDistribution, TruncatedSupportWarning
+from opti_stock.inventory.newsvendor import solve_multi_product_newsvendor
 
 
 def _edge_quantiles(rng, m):
@@ -128,7 +128,7 @@ def test_batch_cdf_quantiles_match_batch_pmf_quantiles():
 def test_prefix_cdfs_answer_all_lower_queries_exactly():
     from numba.typed import List as NumbaList
 
-    from probabilistic_modeling.ddlt import _build_prefix_cdfs_numba
+    from opti_stock.ddlt import _build_prefix_cdfs_numba
 
     rng = np.random.default_rng(21)
     nl = NumbaList()
@@ -321,7 +321,7 @@ def test_ddlt_quantile_path_extends_tail_for_high_service_levels():
                 row[f"target_t_plus_{h}_q{lv:g}"] = v
         rows.append(row)
     gdf = pd.DataFrame(rows)
-    from probabilistic_modeling.models.catboost_quantile import quantile_col_name
+    from opti_stock.models.catboost_quantile import quantile_col_name
 
     gdf = gdf.rename(columns={f"target_t_plus_{h}_q{lv:g}": quantile_col_name(f"target_t_plus_{h}", lv)
                               for h in range(2) for lv in levels})

@@ -1,6 +1,6 @@
 # Synthetic Retail Unit-Economics & Budget Generation Guide
 
-This document details the mathematical design, retail calibration, experimental scenarios, and API usage of [`src/probabilistic_modeling/inventory/economics.py`](../src/probabilistic_modeling/inventory/economics.py) and [`scripts/generate_m5_economic_scenarios.py`](../scripts/generate_m5_economic_scenarios.py).
+This document details the mathematical design, retail calibration, experimental scenarios, and API usage of [`src/opti_stock/inventory/economics.py`](../src/opti_stock/inventory/economics.py) and [`scripts/generate_m5_economic_scenarios.py`](../scripts/generate_m5_economic_scenarios.py).
 
 ---
 
@@ -39,13 +39,13 @@ Generating these quantities naively (e.g., i.i.d. `purchase_cost ~ Uniform(0.3p,
 
 ## 2. Mathematical Alignment: Multi-Product Newsvendor vs. Multi-Period Simulation
 
-In [`src/probabilistic_modeling/inventory/newsvendor.py`](../src/probabilistic_modeling/inventory/newsvendor.py), given DDLT distributions $F_{i,t}$ over exposure window $L_i + R$, selling price $p_{i,t}$, unit purchase cost $c_i$, shortage goodwill penalty $b_i$, salvage value $v_i$, and shared procurement budget $B$, the Lagrangian relaxation with shadow price of capital $k \ge 0$ yields the critical fractile:
+In [`src/opti_stock/inventory/newsvendor.py`](../src/opti_stock/inventory/newsvendor.py), given DDLT distributions $F_{i,t}$ over exposure window $L_i + R$, selling price $p_{i,t}$, unit purchase cost $c_i$, shortage goodwill penalty $b_i$, salvage value $v_i$, and shared procurement budget $B$, the Lagrangian relaxation with shadow price of capital $k \ge 0$ yields the critical fractile:
 
 $$
 \alpha_{i,t}(k) = \operatorname{clip}\!\left(\frac{p_{i,t} - c_i(1 + k) + b_i}{p_{i,t} - v_i + b_i},\, 0,\, 1\right), \qquad q_{i,t}(k) = F_{i,t}^{-1}\!\big(\alpha_{i,t}(k)\big)
 $$
 
-In the multi-period lost-sales replenishment simulator ([`src/probabilistic_modeling/inventory/simulation.py`](../src/probabilistic_modeling/inventory/simulation.py)) with review period $R$ (`cycle_time`):
+In the multi-period lost-sales replenishment simulator ([`src/opti_stock/inventory/simulation.py`](../src/opti_stock/inventory/simulation.py)) with review period $R$ (`cycle_time`):
 - **Underage cost ($C_{u,i,t}$):** Losing 1 unit of demand forfeits current gross margin $(p_{i,t} - c_i)$ plus customer goodwill penalty $b_i$:
   $$
   C_{u,i,t} = (p_{i,t} - c_i) + b_i
@@ -168,7 +168,7 @@ Category & SBC-regime structure inside `retail_realistic` (`seed = 42`):
 
 ## 5. Accrual Operational Cost vs. Cash-Flow P&L Metrics
 
-Over a finite simulation horizon (e.g., 28 test days), raw cash-flow procurement spend (`order_placed * purchase_cost`) charges full unit cost $c_i$ for replenishment orders placed near Day 28 that remain in ending on-hand or in-transit pipeline stock. To ensure policies are evaluated without end-of-window inventory buildup distortion, [`InventorySimulator`](../src/probabilistic_modeling/inventory/simulation.py) computes both **Cash-Flow P&L** and **Accrual Operational Cost** metrics automatically whenever price and cost columns are present:
+Over a finite simulation horizon (e.g., 28 test days), raw cash-flow procurement spend (`order_placed * purchase_cost`) charges full unit cost $c_i$ for replenishment orders placed near Day 28 that remain in ending on-hand or in-transit pipeline stock. To ensure policies are evaluated without end-of-window inventory buildup distortion, [`InventorySimulator`](../src/opti_stock/inventory/simulation.py) computes both **Cash-Flow P&L** and **Accrual Operational Cost** metrics automatically whenever price and cost columns are present:
 
 | Trajectory Column | Summary KPI Column | Formula & Meaning |
 | :--- | :--- | :--- |
@@ -204,7 +204,7 @@ Outputs written to `data/synthetic_data/economic_scenarios/`:
 ### 6.2 Python Workflow: Solving Multi-Product Newsvendor & Evaluating Cost
 
 ```python
-from probabilistic_modeling import (
+from opti_stock import (
     generate_economic_scenario,
     simulate_inventory,
 )

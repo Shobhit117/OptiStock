@@ -17,18 +17,18 @@ import numpy as np
 import pandas as pd
 
 try:  # allow running from a fresh clone without `pip install -e .`
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from probabilistic_modeling.models.forecasters import CatBoostQuantileForecaster, GLMForecaster, evaluate_quantile_forecasts
-from probabilistic_modeling.models.xgboost_quantile import XGBoostQuantileForecaster
-from probabilistic_modeling.models.baseline import EmpiricalQuantileForecaster
-from probabilistic_modeling.evaluation import evaluate_ddlt_calibration
-from probabilistic_modeling.inventory.simulation import resolve_target_inventory, simulate_inventory
-from probabilistic_modeling.logging_utils import setup_logging
-from probabilistic_modeling.distributions.quantile import DEFAULT_QUANTILES
-from probabilistic_modeling.time_series import DiscreteTimeSeries, compute_distribution_dict, compute_lead_time_demand
+from opti_stock.models.forecasters import CatBoostQuantileForecaster, GLMForecaster, evaluate_quantile_forecasts
+from opti_stock.models.xgboost_quantile import XGBoostQuantileForecaster
+from opti_stock.models.baseline import EmpiricalQuantileForecaster
+from opti_stock.evaluation import evaluate_ddlt_calibration
+from opti_stock.inventory.simulation import resolve_target_inventory, simulate_inventory
+from opti_stock.logging_utils import setup_logging
+from opti_stock.distributions.quantile import DEFAULT_QUANTILES
+from opti_stock.time_series import DiscreteTimeSeries, compute_distribution_dict, compute_lead_time_demand
 
 logger = logging.getLogger(__name__)
 

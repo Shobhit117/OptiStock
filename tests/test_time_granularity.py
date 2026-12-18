@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     AnnualLagBlock,
     CalendarDimension,
     CalendarFeatureBlock,
@@ -39,8 +39,8 @@ from probabilistic_modeling import (
     parse_time_granularity,
     simulate_inventory,
 )
-from probabilistic_modeling.features import feature_block_from_config
-from probabilistic_modeling.models.catboost_quantile import HorizonStackSpec, build_stacked_horizon_frame
+from opti_stock.features import feature_block_from_config
+from opti_stock.models.catboost_quantile import HorizonStackSpec, build_stacked_horizon_frame
 
 
 # ---------------------------------------------------------------------------
@@ -588,7 +588,7 @@ def test_end_to_end_hourly_glm_seasonal_empirical_ddlt_and_simulation():
 
 
 def test_period_generic_parameters_and_legacy_aliases_across_library(tmp_path):
-    from probabilistic_modeling import (
+    from opti_stock import (
         CatBoostCountForecaster,
         CatBoostQuantileForecaster,
         InventorySimulator,

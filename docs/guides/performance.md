@@ -17,7 +17,7 @@ How OptiStock keeps discrete distribution algebra, multi-horizon GBDT training, 
 
 ## Numba kernels and JIT caching
 
-The numerically heavy routines in [`ddlt.py`](../../src/probabilistic_modeling/ddlt.py), [`inventory/newsvendor.py`](../../src/probabilistic_modeling/inventory/newsvendor.py), [`inventory/simulation.py`](../../src/probabilistic_modeling/inventory/simulation.py), and [`evaluation/`](../../src/probabilistic_modeling/evaluation/) are compiled with Numba (`@njit(cache=True)`).
+The numerically heavy routines in [`ddlt.py`](../../src/opti_stock/ddlt.py), [`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py), [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py), and [`evaluation/`](../../src/opti_stock/evaluation/) are compiled with Numba (`@njit(cache=True)`).
 
 | Technique | Module | Effect |
 |---|---|---|
@@ -37,7 +37,7 @@ The numerically heavy routines in [`ddlt.py`](../../src/probabilistic_modeling/d
 
 ## Convolution: direct vs. radix-2 FFT
 
-When convolving two discrete PMFs $a$ (length $n$) and $b$ (length $m$), [`_convolve_1d_numba`](../../src/probabilistic_modeling/ddlt.py) switches automatically based on the work estimate $n \cdot m$:
+When convolving two discrete PMFs $a$ (length $n$) and $b$ (length $m$), [`_convolve_1d_numba`](../../src/opti_stock/ddlt.py) switches automatically based on the work estimate $n \cdot m$:
 
 - **Small supports ($n \cdot m \le 4096$)**: runs `_direct_convolve_1d_numba`, a cache-friendly $O(n \cdot m)$ loop that skips zero entries (`if ai == 0.0: continue`) with no FFT buffer allocations.
 - **Large supports ($n \cdot m > 4096$)**: runs `_fft_convolve_radix2_numba` in $O(N \log N)$ where $N = 2^{\lceil \log_2(n + m - 1) \rceil}$.
@@ -62,11 +62,11 @@ Instead of dividing every probability by $1 - \varepsilon$ (which would inflate 
 
 - Every interior CDF value $F(x)$ for $x < K$ remains **exact**.
 - Each `DiscreteDistribution` tracks its cumulative upper-tail truncation bound `truncation_tol` across `+` and `random_sum`.
-- If you later query `dist.quantile(alpha)` where $1 - \alpha \le \text{truncation\_tol}$ and the quantile lands on the last bin $K$, OptiStock emits a [`TruncatedSupportWarning`](../../src/probabilistic_modeling/distributions/discrete.py).
+- If you later query `dist.quantile(alpha)` where $1 - \alpha \le \text{truncation\_tol}$ and the quantile lands on the last bin $K$, OptiStock emits a [`TruncatedSupportWarning`](../../src/opti_stock/distributions/discrete.py).
 
 ### Guarding high service levels (99.9%+ / high-margin newsvendor)
 
-When solving high-margin newsvendor problems or targeting very high service levels $\alpha_{\max}$, use [`support_tol_for_service_level(max_service_level, n_terms)`](../../src/probabilistic_modeling/ddlt.py):
+When solving high-margin newsvendor problems or targeting very high service levels $\alpha_{\max}$, use [`support_tol_for_service_level(max_service_level, n_terms)`](../../src/opti_stock/ddlt.py):
 
 $$\text{tol}_{\text{daily}} = \min\!\left(\text{base\_tol},\; \frac{1 - \alpha_{\max}}{10 \cdot m}\right)$$
 
@@ -96,7 +96,7 @@ so the combined upper-tail mass across $m$ convolutions stays an order of magnit
 
 ## O(1) panel indexing with DenseHistory
 
-[`DenseHistory`](../../src/probabilistic_modeling/_panel.py) maps `(series_key, period)` pairs into a contiguous 2D `float64` matrix `values[s, t]` plus a boolean `valid[s, t]` mask. Multi-step DDLT lookups and rolling empirical baselines (`EmpiricalQuantileForecaster`) slice `values[s, t_start:t_end]` in $O(1)$ time instead of repeated DataFrame boolean filtering.
+[`DenseHistory`](../../src/opti_stock/_panel.py) maps `(series_key, period)` pairs into a contiguous 2D `float64` matrix `values[s, t]` plus a boolean `valid[s, t]` mask. Multi-step DDLT lookups and rolling empirical baselines (`EmpiricalQuantileForecaster`) slice `values[s, t_start:t_end]` in $O(1)$ time instead of repeated DataFrame boolean filtering.
 
 ---
 
@@ -113,4 +113,4 @@ so the combined upper-tail mass across $m$ convolutions stays an order of magnit
 2. **Be selective with horizon-aligned feature blocks**: `CalendarFeatureBlock` and `AnnualLagBlock` create one column per horizon (`rows × features × H`, stored as `float32`). Pass an explicit `columns=[...]` list rather than materializing every calendar column.
 3. **Use `stacked_zero_subsample_frac`** on `CatBoostQuantileForecaster` and `XGBoostQuantileForecaster` to thin redundant zero-target rows with Horvitz–Thompson reweighting (preserves unbiased calibration while cutting memory and training time).
 4. **Use `return_distribution=False`** in `compute_lead_time_demand` when you only need a single service-level quantile target and do not need the full `DiscreteDistribution` objects in memory.
-5. **Packed newsvendor solver**: for large multi-scenario or multi-budget sweeps, pack DDLT distributions once into a [`PackedDDLTBundle`](../../src/probabilistic_modeling/inventory/newsvendor.py) and reuse it across scenarios and budget levels with `solve_packed_newsvendor_matrix`.
+5. **Packed newsvendor solver**: for large multi-scenario or multi-budget sweeps, pack DDLT distributions once into a [`PackedDDLTBundle`](../../src/opti_stock/inventory/newsvendor.py) and reuse it across scenarios and budget levels with `solve_packed_newsvendor_matrix`.

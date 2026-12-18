@@ -82,18 +82,18 @@ Covariates whose future values are known at decision time — such as calendar d
 
 ## Predictive distributions
 
-Every forecast distribution implements the abstract [`PredictiveDistribution`](../src/probabilistic_modeling/distributions/discrete.py) interface with `mean`, `variance`, `std`, `quantile`, `cdf_at`, `crps`, and `sample`.
+Every forecast distribution implements the abstract [`PredictiveDistribution`](../src/opti_stock/distributions/discrete.py) interface with `mean`, `variance`, `std`, `quantile`, `cdf_at`, `crps`, and `sample`.
 
 Two concrete implementations are provided:
 
-- **[`DiscreteDistribution`](../src/probabilistic_modeling/distributions/discrete.py)** — represents a PMF over an integer grid `min + k * bin_size`. Supports exact discrete convolution (`+`), i.i.d. random sums (`N @ X`), non-identical random sums (`N.random_sum([X_1, X_2, ...])`), shifting (`shift`), bin merging/splitting, parametric construction (`from_parametric`), empirical/best-fit construction (`from_data`), and plotting.
-- **[`ContinuousQuantileDistribution`](../src/probabilistic_modeling/distributions/quantile.py)** — a piecewise-linear continuous quantile function built from `(quantiles, values)`. Converts to a `DiscreteDistribution` via `.to_discrete()` (or in bulk via `quantiles_to_distribution` / Numba kernels).
+- **[`DiscreteDistribution`](../src/opti_stock/distributions/discrete.py)** — represents a PMF over an integer grid `min + k * bin_size`. Supports exact discrete convolution (`+`), i.i.d. random sums (`N @ X`), non-identical random sums (`N.random_sum([X_1, X_2, ...])`), shifting (`shift`), bin merging/splitting, parametric construction (`from_parametric`), empirical/best-fit construction (`from_data`), and plotting.
+- **[`ContinuousQuantileDistribution`](../src/opti_stock/distributions/quantile.py)** — a piecewise-linear continuous quantile function built from `(quantiles, values)`. Converts to a `DiscreteDistribution` via `.to_discrete()` (or in bulk via `quantiles_to_distribution` / Numba kernels).
 
 ---
 
 ## The forecaster interface and bundles
 
-Every forecasting model subclasses [`ProbabilisticForecaster`](../src/probabilistic_modeling/models/forecasters.py) and exposes the same core workflow:
+Every forecasting model subclasses [`ProbabilisticForecaster`](../src/opti_stock/models/forecasters.py) and exposes the same core workflow:
 
 | Method | Purpose |
 |---|---|
@@ -110,7 +110,7 @@ See [Tutorial 05 — Save, Load & Production](tutorials/05-save-load-production.
 
 ## SBC demand regimes
 
-Retail demand varies dramatically across SKUs. OptiStock implements the **Syntetos–Boylan–Croston (SBC)** taxonomy via [`classify_demand_regimes`](../src/probabilistic_modeling/time_series.py), classifying each series from its training-period **Average Inter-Demand Interval (ADI)** and squared **Coefficient of Variation ($\text{CV}^2$)** of positive demands:
+Retail demand varies dramatically across SKUs. OptiStock implements the **Syntetos–Boylan–Croston (SBC)** taxonomy via [`classify_demand_regimes`](../src/opti_stock/time_series.py), classifying each series from its training-period **Average Inter-Demand Interval (ADI)** and squared **Coefficient of Variation ($\text{CV}^2$)** of positive demands:
 
 | Regime | Condition (default thresholds) | Characteristics |
 |---|---|---|
@@ -128,7 +128,7 @@ SBC regimes are used in three places:
 
 ## Time granularities
 
-Although retail examples are often daily (`freq="D"`), `DiscreteTimeSeries` supports arbitrary period granularities via [`TimeGranularity`](../src/probabilistic_modeling/time_granularity.py) (`freq="h"`, `"30min"`, `"D"`, `"W"`, `"MS"`, etc.). Calendar and annual-anchor feature blocks automatically stay on a daily calendar axis and map onto each target period, while short-term blocks and `IntradayFeatureBlock` operate at the native period resolution. Lead times and review periods are expressed in the same period units as `freq`. See [Tutorial 11 — Time Granularity](tutorials/11-time-granularity.md).
+Although retail examples are often daily (`freq="D"`), `DiscreteTimeSeries` supports arbitrary period granularities via [`TimeGranularity`](../src/opti_stock/time_granularity.py) (`freq="h"`, `"30min"`, `"D"`, `"W"`, `"MS"`, etc.). Calendar and annual-anchor feature blocks automatically stay on a daily calendar axis and map onto each target period, while short-term blocks and `IntradayFeatureBlock` operate at the native period resolution. Lead times and review periods are expressed in the same period units as `freq`. See [Tutorial 11 — Time Granularity](tutorials/11-time-granularity.md).
 
 ---
 

@@ -1,6 +1,6 @@
 # Synthetic Retail Unit-Economics & Budget Generation
 
-Mathematical design, retail department priors, causal store budgets, and scenario suite implemented in [`src/probabilistic_modeling/inventory/economics.py`](../../src/probabilistic_modeling/inventory/economics.py) and [`scripts/generate_m5_economic_scenarios.py`](../../scripts/generate_m5_economic_scenarios.py).
+Mathematical design, retail department priors, causal store budgets, and scenario suite implemented in [`src/opti_stock/inventory/economics.py`](../../src/opti_stock/inventory/economics.py) and [`scripts/generate_m5_economic_scenarios.py`](../../scripts/generate_m5_economic_scenarios.py).
 
 ## Contents
 
@@ -30,7 +30,7 @@ In multi-period lost-sales replenishment with review period $R$ (`cycle_time`):
 - **Underage cost**: $C_{u,i,t} = (p_{i,t} - c_i) + b_i$ (forfeited gross margin + walk-away goodwill).
 - **Per-cycle overage cost**: $C_{o,i} = h_i R$ (leftover units carry forward rather than being written off).
 
-Setting the effective salvage value to the carry-over value $v_i = \max(0, c_i - h_i R)$ aligns [`solve_multi_product_newsvendor`](../../src/probabilistic_modeling/inventory/newsvendor.py) directly with [`InventorySimulator`](../../src/probabilistic_modeling/inventory/simulation.py):
+Setting the effective salvage value to the carry-over value $v_i = \max(0, c_i - h_i R)$ aligns [`solve_multi_product_newsvendor`](../../src/opti_stock/inventory/newsvendor.py) directly with [`InventorySimulator`](../../src/opti_stock/inventory/simulation.py):
 
 $$\alpha_{i,t}(k) = \operatorname{clip}\!\left(\frac{(p_{i,t} - c_i + b_i) - k\,c_i}{(p_{i,t} - c_i + b_i) + h_i R},\; 0,\; 1\right), \qquad q_{i,t}(k) = F_{i,t}^{-1}\!\big(\alpha_{i,t}(k)\big)$$
 

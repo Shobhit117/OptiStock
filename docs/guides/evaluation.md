@@ -1,6 +1,6 @@
 # Evaluation & Calibration Guide
 
-Reference for all forecast accuracy, probabilistic calibration, and rolling-origin evaluation utilities in `probabilistic_modeling.evaluation` and `probabilistic_modeling.models`.
+Reference for all forecast accuracy, probabilistic calibration, and rolling-origin evaluation utilities in `opti_stock.evaluation` and `opti_stock.models`.
 
 ## Contents
 
@@ -29,17 +29,17 @@ Evaluating only point WMAPE hides tail miscalibration, which directly drives sto
 
 ## 2. Point and quantile forecast metrics
 
-- **`compute_forecasting_metrics(pred_df, target_cols, pred_columns)`** ([`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py)): called automatically at the end of `.predict()`. Masks `NaN` horizons near the end of the panel so `actual` and `pred` always sum over the exact same realized days, adding `actual`, `pred`, `under_diff`, `over_diff`, and `abs_diff`. Overall WMAPE is `pred_df["abs_diff"].sum() / pred_df["actual"].sum()`.
-- **`pinball_loss(y, q_pred, level)`** ([`distributions/quantile.py`](../../src/probabilistic_modeling/distributions/quantile.py)): asymmetric quantile check loss:
+- **`compute_forecasting_metrics(pred_df, target_cols, pred_columns)`** ([`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)): called automatically at the end of `.predict()`. Masks `NaN` horizons near the end of the panel so `actual` and `pred` always sum over the exact same realized days, adding `actual`, `pred`, `under_diff`, `over_diff`, and `abs_diff`. Overall WMAPE is `pred_df["abs_diff"].sum() / pred_df["actual"].sum()`.
+- **`pinball_loss(y, q_pred, level)`** ([`distributions/quantile.py`](../../src/opti_stock/distributions/quantile.py)): asymmetric quantile check loss:
   $$\rho_\tau(y - \hat{q}) = \max\bigl(\tau (y - \hat{q}),\; (\tau - 1)(y - \hat{q})\bigr)$$
-- **`quantile_crps(y, q_pred, levels)`** ([`distributions/quantile.py`](../../src/probabilistic_modeling/distributions/quantile.py)): approximates CRPS via trapezoidal integration of $2 \int_0^1 \rho_\tau(y - F^{-1}(\tau))\,d\tau$ across the quantile grid.
-- **`evaluate_quantile_forecasts(pred_df, target_cols, quantiles, ...)`** ([`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py)): returns per-horizon, per-quantile `pinball_loss`, empirical `coverage`, and `crps`.
+- **`quantile_crps(y, q_pred, levels)`** ([`distributions/quantile.py`](../../src/opti_stock/distributions/quantile.py)): approximates CRPS via trapezoidal integration of $2 \int_0^1 \rho_\tau(y - F^{-1}(\tau))\,d\tau$ across the quantile grid.
+- **`evaluate_quantile_forecasts(pred_df, target_cols, quantiles, ...)`** ([`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)): returns per-horizon, per-quantile `pinball_loss`, empirical `coverage`, and `crps`.
 
 ---
 
 ## 3. Multi-quantile WMAPE (`evaluate_quantile_wmape`)
 
-Source: [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py)
+Source: [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py)
 
 Evaluates WMAPE, under/over WMAPE, pinball loss, pinball WMAPE, and empirical coverage across all quantile levels (and `"mean"` from `<target>_mu`). Automatically calls `populate_model_quantiles` if `pred_df` comes from a parametric GLM or count GBT.
 
@@ -52,7 +52,7 @@ Reports three aggregation levels in the `target` column:
 
 ## 4. Weighted Scaled Pinball Loss (`evaluate_wspl`)
 
-Source: [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py)
+Source: [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py)
 
 In volume-weighted metrics like WMAPE, fast-moving `smooth` and `erratic` SKUs dominate total error while the majority of `intermittent` and `lumpy` SKUs barely register. `evaluate_wspl` follows the M5 Uncertainty competition:
 
@@ -64,7 +64,7 @@ In volume-weighted metrics like WMAPE, fast-moving `smooth` and `erratic` SKUs d
 
 ## 5. Non-randomized discrete PIT (`evaluate_forecast_pit`)
 
-Source: [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py)
+Source: [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py)
 
 For discrete count data, naive $F(Y)$ is biased upward because of probability jumps at integers (especially at $Y = 0$). OptiStock uses the **non-randomized discrete PIT** (Czado, Gneiting & Held, 2009): each observation $y$ contributes uniform mass over the interval $[F(y - 1), F(y)]$ instead of a single point.
 
@@ -78,7 +78,7 @@ Returns a `ForecastPITResult` containing:
 
 ## 6. DDLT calibration (`evaluate_ddlt_calibration`)
 
-Source: [`evaluation/ddlt_calibration.py`](../../src/probabilistic_modeling/evaluation/ddlt_calibration.py)
+Source: [`evaluation/ddlt_calibration.py`](../../src/opti_stock/evaluation/ddlt_calibration.py)
 
 Evaluates predicted **compound DDLT distributions** (`demand_distribution` column from `compute_lead_time_demand(..., return_distribution=True)`) against realized cumulative demand over the replenishment window $t \dots t + L + R - 1$ weighted by the lead-time PMF $P(L = l)$:
 
@@ -89,7 +89,7 @@ Evaluates predicted **compound DDLT distributions** (`demand_distribution` colum
 
 ## 7. Rolling-origin evaluation sections (`build_panel_sections` / `build_m5_sections`)
 
-Source: [`evaluation/forecast_evaluation.py`](../../src/probabilistic_modeling/evaluation/forecast_evaluation.py)
+Source: [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py)
 
 `build_panel_sections(min_period, max_period, train_periods=365, test_periods=14, step_periods=None, max_sections=None)` (and its M5 daily alias `build_m5_sections(...)`) partitions any integer period index into a list of `PanelSection` (`M5Section`) windows (each exposing `train_start_period`, `train_end_period`, `test_start_period`, `test_end_period`, `train_periods`, `test_periods`, and `section_id`). Use `step_periods=train_periods` (default) for non-overlapping blocks or a smaller stride (e.g. `180` or `90`) for overlapping rolling-origin backtests.
 

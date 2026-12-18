@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     BaseForecaster,
     CatBoostCountForecaster,
     CatBoostQuantileForecaster,
@@ -38,7 +38,7 @@ from probabilistic_modeling import (
     register_forecaster,
     registered_forecasters,
 )
-from probabilistic_modeling.models.base import _FORECASTER_REGISTRY
+from opti_stock.models.base import _FORECASTER_REGISTRY
 
 
 def _make_synthetic_panel(n_days: int = 50) -> pd.DataFrame:
@@ -62,10 +62,10 @@ def test_time_series_and_contracts_import_isolation():
     """Importing `time_series` or `models.base`/`models.contracts` must not load statsmodels, catboost, or glm."""
     code = (
         "import sys; "
-        "import probabilistic_modeling.time_series; "
-        "import probabilistic_modeling.models.base; "
-        "import probabilistic_modeling.models.contracts; "
-        "loaded = {m for m in ('statsmodels', 'catboost', 'xgboost', 'probabilistic_modeling.models.glm') if m in sys.modules}; "
+        "import opti_stock.time_series; "
+        "import opti_stock.models.base; "
+        "import opti_stock.models.contracts; "
+        "loaded = {m for m in ('statsmodels', 'catboost', 'xgboost', 'opti_stock.models.glm') if m in sys.modules}; "
         "print(sorted(loaded))"
     )
     out = subprocess.run(

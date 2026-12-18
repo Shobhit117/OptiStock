@@ -38,5 +38,5 @@ docs/slides/*.fdb_latexmk
 docs/slides/*.fls
 
 # R code
-src/probabilistic_modeling/models/r_glmtree
+src/opti_stock/models/r_glmtree
 m5_results

@@ -15,7 +15,7 @@ We use a 42-period test window so we can run a **14-period steady-state warm-up*
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
@@ -94,7 +94,7 @@ ddlt_df = compute_lead_time_demand(
 Using the same `random_seed=42` ensures all policies experience the exact same stochastic lead-time draws (Common Random Numbers):
 
 ```python
-from probabilistic_modeling import REGIME_ADAPTIVE_ROUNDING
+from opti_stock import REGIME_ADAPTIVE_ROUNDING
 
 common_sim = dict(
     lead_time=lead_time,

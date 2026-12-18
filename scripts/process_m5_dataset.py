@@ -20,11 +20,11 @@ import polars as pl
 import requests
 
 try:  # allow running from a fresh clone without `pip install -e .`
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from probabilistic_modeling.logging_utils import setup_logging
+from opti_stock.logging_utils import setup_logging
 
 logger = logging.getLogger(__name__)
 

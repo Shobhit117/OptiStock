@@ -5,19 +5,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostQuantileForecaster,
     DiscreteDistribution,
     DiscreteTimeSeries,
     LegacyPerHorizonCatBoostForecaster,
     load_forecaster,
 )
-from probabilistic_modeling.models.catboost_quantile import (
+from opti_stock.models.catboost_quantile import (
     GLOBAL_MODEL_KEY,
     HorizonStackSpec,
     build_stacked_horizon_frame,
 )
-from probabilistic_modeling.models.legacy import LegacyCatBoostQuantileForecaster
+from opti_stock.models.legacy import LegacyCatBoostQuantileForecaster
 
 
 def _make_panel(num_days: int = 45, wday_base: int = 1) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -321,7 +321,7 @@ def test_stacked_zero_subsample_exercises_large_panel_branch():
 
 def test_global_catboost_gpu_quantile_ensemble_and_persistence(tmp_path):
     from catboost.utils import get_gpu_device_count
-    from probabilistic_modeling.models.catboost_quantile import GPUQuantileEnsemble
+    from opti_stock.models.catboost_quantile import GPUQuantileEnsemble
 
     if get_gpu_device_count() == 0:
         pytest.skip("No CUDA GPU available for GPUQuantileEnsemble test.")

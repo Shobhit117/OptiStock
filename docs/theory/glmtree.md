@@ -1,7 +1,7 @@
 # Research Note: Mathematical Foundations of `glmtree` (GLM Trees via Stochastic EM)
 
 > [!NOTE]
-> **Research / design note:** `glmtree` (GLM Trees via Stochastic EM) is **not** currently implemented in the OptiStock Python package (`src/probabilistic_modeling/`). This document captures the mathematical foundations of Adrien Ehrhardt's R `glmtree` algorithm and our blueprint for extending its leaf models to OptiStock's Zero-Hurdle GLMs (`GLMForecaster(hurdle=True)`).
+> **Research / design note:** `glmtree` (GLM Trees via Stochastic EM) is **not** currently implemented in the OptiStock Python package (`src/opti_stock/`). This document captures the mathematical foundations of Adrien Ehrhardt's R `glmtree` algorithm and our blueprint for extending its leaf models to OptiStock's Zero-Hurdle GLMs (`GLMForecaster(hurdle=True)`).
 
 ## Contents
 
@@ -32,7 +32,7 @@ flowchart TD
     N2 -- "x1 in {5, 6}" --> L3["Leaf 3 (Segment c = 3)<br/>GLM(theta_3): eta_3 = x^T beta_3"]
 ```
 
-In OptiStock, this would generalize manual `train_groups` / `velocity_tiers="demand_regime"` partitioning in [`GLMForecaster`](../../src/probabilistic_modeling/models/forecasters.py) by learning the segmentation automatically from covariates.
+In OptiStock, this would generalize manual `train_groups` / `velocity_tiers="demand_regime"` partitioning in [`GLMForecaster`](../../src/opti_stock/models/forecasters.py) by learning the segmentation automatically from covariates.
 
 ---
 
@@ -124,6 +124,6 @@ $$\text{BIC}_k^{\text{hurdle}} = -2 \sum_{i \in \mathcal{I}_k} \ell_{ik}^{\text{
 ## 7. Performance considerations for a Python implementation
 
 A future Python implementation in OptiStock can avoid R's overhead by:
-1. Reusing OptiStock's existing Numba analytical gradients (`_logit_nll_and_grad_eta`, `_ztp_nll_and_grad_eta`, `_ztnb2_nll_and_grad_eta` in [`models/forecasters.py`](../../src/probabilistic_modeling/models/forecasters.py)) with warm-starting from $\hat{\boldsymbol{\beta}}_k^{(t-1)}$.
+1. Reusing OptiStock's existing Numba analytical gradients (`_logit_nll_and_grad_eta`, `_ztp_nll_and_grad_eta`, `_ztnb2_nll_and_grad_eta` in [`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)) with warm-starting from $\hat{\boldsymbol{\beta}}_k^{(t-1)}$.
 2. Supporting fast `DecisionTreeClassifier` gating or a Numba-compiled `ctree` permutation test.
 3. Fusing the $n \times K$ log-likelihood evaluation and Gumbel-Max draw into a single `@njit(parallel=True)` kernel with zero intermediate $n \times K$ allocations.

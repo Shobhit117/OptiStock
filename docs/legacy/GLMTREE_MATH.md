@@ -1,6 +1,6 @@
 # Mathematical Foundations of `glmtree` (GLM Trees via Stochastic EM)
 
-This document explains the mathematical formulation and algorithmic mechanics of the R package [`glmtree`](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R) (by Adrien Ehrhardt), and shows how to generalize its leaf models from binary logistic regression to the **Zero-Hurdle GLMs** (`hurdle_poisson` and `hurdle_nbinom`) in [`src/probabilistic_modeling/models/forecasters.py`](../src/probabilistic_modeling/models/forecasters.py).
+This document explains the mathematical formulation and algorithmic mechanics of the R package [`glmtree`](../src/opti_stock/models/r_glmtree/R/glmtree.R) (by Adrien Ehrhardt), and shows how to generalize its leaf models from binary logistic regression to the **Zero-Hurdle GLMs** (`hurdle_poisson` and `hurdle_nbinom`) in [`src/opti_stock/models/forecasters.py`](../src/opti_stock/models/forecasters.py).
 
 ---
 
@@ -39,7 +39,7 @@ flowchart TD
     N2 -- "x₁ ∈ {5, 6}" --> L3["Leaf 3 (Segment c = 3)<br/>GLM(θ₃): η₃ = xᵀβ₃"]
 ```
 
-In `generateData(scenario = "tree")` ([`R/generateData.R`](../src/probabilistic_modeling/models/r_glmtree/R/generateData.R)), for example, the slopes on continuous covariates $(x_2, x_3)$ flip signs depending on which pair of levels categorical feature $x_1$ takes:
+In `generateData(scenario = "tree")` ([`R/generateData.R`](../src/opti_stock/models/r_glmtree/R/generateData.R)), for example, the slopes on continuous covariates $(x_2, x_3)$ flip signs depending on which pair of levels categorical feature $x_1$ takes:
 
 $$
 \boldsymbol{\beta}_1 = (0, -1, 0.5)^\top, \quad
@@ -62,7 +62,7 @@ In the R ecosystem, there are actually two functions named `glmtree`:
 | **Horizon / Lookahead** | Myopic (greedy one-split-at-a-time). If a pure interaction requires two splits before the GLM improves, a greedy test at the root may fail to split | Global across up to $K$ segments simultaneously; can discover multi-way segmentations that only make sense jointly |
 | **Optimization Nature** | Deterministic top-down pass + pruning | Stochastic Markov chain of length $T$ (`iterations`), keeping the best tree after `burn_in` |
 
-The R code in `src/probabilistic_modeling/models/r_glmtree` implements the second approach: **Stochastic Expectation-Maximization (SEM)**.
+The R code in `src/opti_stock/models/r_glmtree` implements the second approach: **Stochastic Expectation-Maximization (SEM)**.
 
 ---
 
@@ -127,7 +127,7 @@ Standard EM fails or struggles for GLM trees for three reasons:
 
 ## 5. Step-by-Step Mathematical Walkthrough of the Algorithm
 
-Below is the exact mathematical correspondence to [`R/glmtree.R`](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R) and [`R/helpers.R`](../src/probabilistic_modeling/models/r_glmtree/R/helpers.R).
+Below is the exact mathematical correspondence to [`R/glmtree.R`](../src/opti_stock/models/r_glmtree/R/glmtree.R) and [`R/helpers.R`](../src/opti_stock/models/r_glmtree/R/helpers.R).
 
 ```mermaid
 flowchart LR
@@ -141,7 +141,7 @@ flowchart LR
 
 ### 5.1 Initialization
 
-Before the loop starts ([`R/glmtree.R` lines 97–118](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R#L97-L118)):
+Before the loop starts ([`R/glmtree.R` lines 97–118](../src/opti_stock/models/r_glmtree/R/glmtree.R#L97-L118)):
 1. **Design Matrix Construction (`design_matrix`):**
    Build a single numeric matrix $\mathbf{X} \in \mathbb{R}^{n \times p}$ once:
    - Column 1 is the intercept $\mathbf{1}_n$.
@@ -162,7 +162,7 @@ Before the loop starts ([`R/glmtree.R` lines 97–118](../src/probabilistic_mode
 
 ### 5.2 M-Step Part 1: Fitting Segment GLMs
 
-At the start of iteration $t \in \{1, \dots, T\}$ ([`R/glmtree.R` lines 122–133](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R#L122-L133)):
+At the start of iteration $t \in \{1, \dots, T\}$ ([`R/glmtree.R` lines 122–133](../src/opti_stock/models/r_glmtree/R/glmtree.R#L122-L133)):
 
 Notice that the code maintains **two** segmentations at iteration $t$:
 - $\hat{\mathbf{c}}^{(t)}$ (`c_hat`): the **stochastically sampled** segment labels from the previous iteration's S-step.
@@ -172,7 +172,7 @@ Why both?
 - $\hat{\mathbf{c}}^{(t)}$ drives the **Markov chain exploration** (fitting the GLMs used in the likelihood weight calculation and training the next tree $\mathcal{T}^{(t)}$).
 - $\mathbf{c}_{\text{MAP}}^{(t)}$ evaluates how good the **actual deployable tree** $\mathcal{T}^{(t-1)}$ is when used deterministically at test time!
 
-For each active label $k \in \mathcal{L}_{\text{hat}}^{(t)} = \text{unique}(\hat{\mathbf{c}}^{(t)})$, let $\mathcal{I}_k = \{i : \hat{c}_i^{(t)} = k\}$ with size $n_k = |\mathcal{I}_k|$. Inside `fit_logit` ([`R/helpers.R` lines 110–115](../src/probabilistic_modeling/models/r_glmtree/R/helpers.R#L110-L115)), a binary logistic regression is fitted by Maximum Likelihood (Iteratively Reweighted Least Squares / `glm.fit`):
+For each active label $k \in \mathcal{L}_{\text{hat}}^{(t)} = \text{unique}(\hat{\mathbf{c}}^{(t)})$, let $\mathcal{I}_k = \{i : \hat{c}_i^{(t)} = k\}$ with size $n_k = |\mathcal{I}_k|$. Inside `fit_logit` ([`R/helpers.R` lines 110–115](../src/opti_stock/models/r_glmtree/R/helpers.R#L110-L115)), a binary logistic regression is fitted by Maximum Likelihood (Iteratively Reweighted Least Squares / `glm.fit`):
 
 $$
 \hat{\boldsymbol{\beta}}_k^{(t)} = \arg\max_{\boldsymbol{\beta} \in \mathbb{R}^p} \sum_{i \in \mathcal{I}_k} \Big[ y_i \ln \sigma(\mathbf{X}_i^\top \boldsymbol{\beta}) + (1 - y_i) \ln\big(1 - \sigma(\mathbf{X}_i^\top \boldsymbol{\beta})\big) \Big]
@@ -187,7 +187,7 @@ The exact same fitting procedure (`fit_segments`) is run on $\mathbf{c}_{\text{M
 
 ### 5.3 Model Selection Criteria (BIC, AIC, Normalized Gini)
 
-Next ([`R/glmtree.R` lines 134–154](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R#L134-L154) and [`R/helpers.R` lines 166–184](../src/probabilistic_modeling/models/r_glmtree/R/helpers.R#L166-L184)), the algorithm evaluates the quality of the deterministic segmentation $\mathbf{c}_{\text{MAP}}^{(t)}$ produced by $\mathcal{T}^{(t-1)}$.
+Next ([`R/glmtree.R` lines 134–154](../src/opti_stock/models/r_glmtree/R/glmtree.R#L134-L154) and [`R/helpers.R` lines 166–184](../src/opti_stock/models/r_glmtree/R/helpers.R#L166-L184)), the algorithm evaluates the quality of the deterministic segmentation $\mathbf{c}_{\text{MAP}}^{(t)}$ produced by $\mathcal{T}^{(t-1)}$.
 
 For every observation $i$ with segment $k(i) = c_{\text{MAP}, i}^{(t)}$, its predicted probability is:
 
@@ -228,7 +228,7 @@ Depending on the settings (`validation` and `criterion`), the scalar score $S^{(
    $$
 
 4. **Normalized Gini Index (`criterion = "gini"`):**
-   Defined in [`R/normalizedGini.R`](../src/probabilistic_modeling/models/r_glmtree/R/normalizedGini.R) via the Wilcoxon-Mann-Whitney rank formula:
+   Defined in [`R/normalizedGini.R`](../src/opti_stock/models/r_glmtree/R/normalizedGini.R) via the Wilcoxon-Mann-Whitney rank formula:
 
    $$
    \text{Gini}(\mathbf{y}, \hat{\mathbf{p}}) = 2 \cdot \text{AUC}(\mathbf{y}, \hat{\mathbf{p}}) - 1
@@ -246,7 +246,7 @@ Depending on the settings (`validation` and `criterion`), the scalar score $S^{(
 
 ### 5.4 M-Step Part 2: Fitting the Gating Tree (`ctree`)
 
-Next ([`R/glmtree.R` lines 157–163](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R#L157-L163)):
+Next ([`R/glmtree.R` lines 157–163](../src/opti_stock/models/r_glmtree/R/glmtree.R#L157-L163)):
 If $|\mathcal{L}_{\text{hat}}^{(t)}| < 2$ (all observations collapsed into a single segment), the chain stops early. Otherwise, we fit a classification tree $\mathcal{T}^{(t)}$ to predict the categorical label $\text{factor}(\hat{c}_i^{(t)})$ from the raw features $\mathbf{x}_i$:
 
 ```r
@@ -279,7 +279,7 @@ $$
 
 ### 5.5 E-Step & S-Step: Posterior Weights & Gumbel-Max Sampling
 
-Now comes the core Bayesian update + Stochastic step ([`R/glmtree.R` lines 164–167](../src/probabilistic_modeling/models/r_glmtree/R/glmtree.R#L164-L167) and `draw_segments` in [`R/helpers.R` lines 192–195](../src/probabilistic_modeling/models/r_glmtree/R/helpers.R#L192-L195)):
+Now comes the core Bayesian update + Stochastic step ([`R/glmtree.R` lines 164–167](../src/opti_stock/models/r_glmtree/R/glmtree.R#L164-L167) and `draw_segments` in [`R/helpers.R` lines 192–195](../src/opti_stock/models/r_glmtree/R/helpers.R#L192-L195)):
 
 1. **Evaluate Every Observation Under Every Segment's GLM (`p_hat` & `likelihood`):**
    We compute the $n \times |\mathcal{L}_{\text{hat}}^{(t)}|$ matrix of predicted probabilities:
@@ -334,7 +334,7 @@ Now comes the core Bayesian update + Stochastic step ([`R/glmtree.R` lines 164�
 
 Once the loop finishes, `glmtree` extracts the best iteration's tree $\mathcal{T}^*$ and fits the final segment GLMs on $\mathbf{c}_{\text{MAP}}^*$.
 
-When predicting on new data $\mathbf{x}_{\text{new}}$ (`predict_core` in [`R/helpers.R` lines 202–214](../src/probabilistic_modeling/models/r_glmtree/R/helpers.R#L202-L214)):
+When predicting on new data $\mathbf{x}_{\text{new}}$ (`predict_core` in [`R/helpers.R` lines 202–214](../src/opti_stock/models/r_glmtree/R/helpers.R#L202-L214)):
 1. **Route through the tree:** Find the predicted segment $k^* = \arg\max_k P(C = k \mid \mathbf{x}_{\text{new}}; \mathcal{T}^*)$.
 2. **Apply segment GLM:** Compute $\hat{p} = \sigma(\mathbf{X}_{\text{new}}^\top \hat{\boldsymbol{\beta}}_{k^*}^*)$.
 3. **Fallback 1 (Missing segment GLM):** If segment $k^*$ somehow had no fitted GLM, use the global GLM coefficients $\hat{p} = \sigma(\mathbf{X}_{\text{new}}^\top \boldsymbol{\beta}_{\text{global}})$.
@@ -344,7 +344,7 @@ When predicting on new data $\mathbf{x}_{\text{new}}$ (`predict_core` in [`R/hel
 
 ## 6. Extending `glmtree` to Zero-Hurdle GLMs
 
-In [`src/probabilistic_modeling/models/forecasters.py`](../src/probabilistic_modeling/models/forecasters.py), our demand forecasting models use a **Two-Part Zero-Hurdle GLM** (`hurdle_poisson` or `hurdle_nbinom`) for count targets $y_i \in \{0, 1, 2, \dots\}$.
+In [`src/opti_stock/models/forecasters.py`](../src/opti_stock/models/forecasters.py), our demand forecasting models use a **Two-Part Zero-Hurdle GLM** (`hurdle_poisson` or `hurdle_nbinom`) for count targets $y_i \in \{0, 1, 2, \dots\}$.
 
 Because the SEM framework of `glmtree` interacts with the leaf model **strictly through its log-likelihood and degrees of freedom**, replacing the binary logistic regression leaves with our Zero-Hurdle GLM is mathematically clean and modular!
 
@@ -432,7 +432,7 @@ When we build the high-performance Python version of `GLMTree`, the R implementa
 
 1. **Eliminating R DataFrame & Formula Overhead Inside the SEM Loop:**
    - In `R/glmtree.R`, every single SEM iteration $t = 1, \dots, 200$ constructs a new `data.frame(.segment = factor(c_hat), x_train)` and calls `partykit::ctree(.segment ~ ., ...)`, followed by $2K$ calls to `stats::glm.fit` on sliced sub-matrices.
-   - In Python, we already have Numba-compiled analytical gradients (`_ztp_nll_and_grad_eta`, `_ztnb2_nll_and_grad_eta` in [`forecasters.py`](../src/probabilistic_modeling/models/forecasters.py#L235-L339)) and can add a Numba-compiled Newton-Raphson / IRLS solver for the binary logit stage and warm-start $\hat{\boldsymbol{\beta}}_k^{(t)}$ from $\hat{\boldsymbol{\beta}}_k^{(t-1)}$!
+   - In Python, we already have Numba-compiled analytical gradients (`_ztp_nll_and_grad_eta`, `_ztnb2_nll_and_grad_eta` in [`forecasters.py`](../src/opti_stock/models/forecasters.py#L235-L339)) and can add a Numba-compiled Newton-Raphson / IRLS solver for the binary logit stage and warm-start $\hat{\boldsymbol{\beta}}_k^{(t)}$ from $\hat{\boldsymbol{\beta}}_k^{(t-1)}$!
 2. **Avoid Duplicate GLM Fits When $c_{\text{MAP}} \ne \hat{c}$:**
    - In `R/glmtree.R` lines 124–133, every iteration fits **two** full sets of $K$ GLMs (`fit_hat` on $\hat{\mathbf{c}}^{(t)}$ and `fit_map` on $\mathbf{c}_{\text{MAP}}^{(t)}$). Warm-starting both from the previous iteration's coefficients reduces IRLS/L-BFGS-B iterations from ~15–50 down to 2–4 per segment.
 3. **Fast Multi-Class Tree Gating in Python:**

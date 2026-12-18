@@ -42,9 +42,9 @@ Three layers of abstraction keep date math decoupled from panel operations:
 
 | Layer | Base class | Responsibility | Built-in implementations |
 |---|---|---|---|
-| **Calendar source** | [`CalendarSource`](../../src/probabilistic_modeling/features/calendars/base.py) | Pure function `dates -> date-level DataFrame`; JSON-serializable config | `GregorianCalendar`, `HinduCalendar`, `EventCalendar` |
-| **Calendar dimension** | [`CalendarDimension`](../../src/probabilistic_modeling/features/calendar_dimension.py) | Merges sources into one date table; precomputes **annual anchors** and historical event context once per date | — |
-| **Feature block** | [`FeatureBlock`](../../src/probabilistic_modeling/features/blocks.py) | Computes vectorized features on a dense `PanelGrid` (daily) or `PeriodGrid` (native granularity) and attaches them to `ts.df` | `CalendarFeatureBlock`, `DemandStatsBlock`, `AnnualLagBlock`, `EventLiftBlock`, `HierarchyBlock`, `IntradayFeatureBlock` |
+| **Calendar source** | [`CalendarSource`](../../src/opti_stock/features/calendars/base.py) | Pure function `dates -> date-level DataFrame`; JSON-serializable config | `GregorianCalendar`, `HinduCalendar`, `EventCalendar` |
+| **Calendar dimension** | [`CalendarDimension`](../../src/opti_stock/features/calendar_dimension.py) | Merges sources into one date table; precomputes **annual anchors** and historical event context once per date | — |
+| **Feature block** | [`FeatureBlock`](../../src/opti_stock/features/blocks.py) | Computes vectorized features on a dense `PanelGrid` (daily) or `PeriodGrid` (native granularity) and attaches them to `ts.df` | `CalendarFeatureBlock`, `DemandStatsBlock`, `AnnualLagBlock`, `EventLiftBlock`, `HierarchyBlock`, `IntradayFeatureBlock` |
 
 Custom calendars (`@register_source`) and custom feature blocks (`@register_block`) serialize automatically into `TimeSeriesFeatureSpec` and replay identically on `load_forecaster(...).predict_from_raw(...)`.
 
@@ -52,7 +52,7 @@ Custom calendars (`@register_source`) and custom feature blocks (`@register_bloc
 
 ## 2. Built-in `DiscreteTimeSeries` features
 
-Constructing [`DiscreteTimeSeries`](../../src/probabilistic_modeling/time_series.py) automatically generates leak-free autoregressive features (all computed strictly from past periods `<= t - 1` and `log1p`-scaled):
+Constructing [`DiscreteTimeSeries`](../../src/opti_stock/time_series.py) automatically generates leak-free autoregressive features (all computed strictly from past periods `<= t - 1` and `log1p`-scaled):
 
 | Constructor parameter | Default | Generated columns |
 |---|---|---|
@@ -88,7 +88,7 @@ Joins any external table (prices, promotions, weather, SNAP flags) onto the pane
 
 ### 3.1 `GregorianCalendar`
 
-Source: [`features/calendars/gregorian.py`](../../src/probabilistic_modeling/features/calendars/gregorian.py)
+Source: [`features/calendars/gregorian.py`](../../src/opti_stock/features/calendars/gregorian.py)
 
 | Column | Description |
 |---|---|
@@ -101,7 +101,7 @@ Source: [`features/calendars/gregorian.py`](../../src/probabilistic_modeling/fea
 
 ### 3.2 `HinduCalendar`
 
-Source: [`features/calendars/hindu.py`](../../src/probabilistic_modeling/features/calendars/hindu.py)
+Source: [`features/calendars/hindu.py`](../../src/opti_stock/features/calendars/hindu.py)
 
 | Column | Description |
 |---|---|
@@ -119,7 +119,7 @@ Source: [`features/calendars/hindu.py`](../../src/probabilistic_modeling/feature
 
 ### 3.3 `EventCalendar`
 
-Source: [`features/calendars/events.py`](../../src/probabilistic_modeling/features/calendars/events.py)
+Source: [`features/calendars/events.py`](../../src/opti_stock/features/calendars/events.py)
 
 Replaces a single `is_event` flag with response-curve features:
 
@@ -135,7 +135,7 @@ Events can come from a DataFrame (`events=...`), a wide M5-style calendar (`Even
 
 ## 4. Calendar dimension and annual anchors
 
-[`CalendarDimension.build(start, end)`](../../src/probabilistic_modeling/features/calendar_dimension.py) merges all sources into one date table and adds, for each anchor `a` in `anchors` and year offset `k` in `anchor_years`, the comparable past date and its historical context (prefix `<a>_y<k>_`):
+[`CalendarDimension.build(start, end)`](../../src/opti_stock/features/calendar_dimension.py) merges all sources into one date table and adds, for each anchor `a` in `anchors` and year offset `k` in `anchor_years`, the comparable past date and its historical context (prefix `<a>_y<k>_`):
 
 | Anchor | Comparable date for target day `d` | Best suited for |
 |---|---|---|
@@ -150,7 +150,7 @@ Context columns per anchor: `available`, `lag_days`, `date`, `is_event`, `is_eve
 
 ## 5. Feature blocks
 
-All blocks live in [`features/blocks.py`](../../src/probabilistic_modeling/features/blocks.py):
+All blocks live in [`features/blocks.py`](../../src/opti_stock/features/blocks.py):
 
 | Block | Resolution & alignment | Main columns |
 |---|---|---|

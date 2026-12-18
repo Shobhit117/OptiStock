@@ -15,7 +15,7 @@ A fixed 95% service level treats a low-margin perishable item and a high-margin 
 ```python
 import numpy as np
 import pandas as pd
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
@@ -95,7 +95,7 @@ ddlt_df = compute_lead_time_demand(
 Use `generate_economic_scenario` on the training window (`period <= train_end_period`), inspect the summary with `summarize_economic_scenario`, and validate invariants with `validate_economic_dataframe`:
 
 ```python
-from probabilistic_modeling import (
+from opti_stock import (
     DEFAULT_BUDGET_TIGHTNESS_GRID,
     generate_economic_scenario,
     summarize_economic_scenario,
@@ -128,7 +128,7 @@ Notice `DEFAULT_BUDGET_TIGHTNESS_GRID = (inf, 0.95, 0.80, 0.65)`: each store's b
 Attach SKU unit economics and dynamic daily selling prices onto `ddlt_df`, then run `simulate_inventory(..., policy="newsvendor")` across unconstrained ($\beta = \infty$) and constrained ($\beta = 0.80, 0.65$) budgets:
 
 ```python
-from probabilistic_modeling import simulate_inventory
+from opti_stock import simulate_inventory
 
 ddlt_with_econ = econ_bundle.attach_to_panel(ddlt_df, prices_df=prices_df, cycle_time=1)
 

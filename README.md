@@ -15,7 +15,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> **Status:** v0.3 (alpha) — the public API may still change. OptiStock is currently installed as the `probabilistic-modeling` distribution and imported as **`probabilistic_modeling`**.
+> **Status:** v0.3 (alpha) — the public API may still change. OptiStock is installed as the `opti-stock` distribution and imported as **`opti_stock`**.
 
 ---
 
@@ -69,7 +69,7 @@ GPU training (CatBoost / XGBoost CUDA) is optional. See [Getting started](docs/g
 ## Quick start
 
 ```python
-from probabilistic_modeling import (
+from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
@@ -156,7 +156,7 @@ See [Tutorial 12 — M5 end to end](docs/tutorials/12-m5-end-to-end.md), the [sc
 ## Repository layout
 
 ```text
-src/probabilistic_modeling/
+src/opti_stock/
 ├── distributions/   discrete PMF algebra · quantile → distribution tools
 ├── models/          GLM · CatBoost quantile & count · XGBoost quantile & mean · router · empirical baseline · legacy
 ├── features/        calendars (Gregorian · Hindu · events) · CalendarDimension · feature blocks

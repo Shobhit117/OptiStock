@@ -33,13 +33,13 @@ Marginalizing over the lead-time distribution yields the exact **mixture of pref
 
 $$\mathbb{P}(D_t = x) = \sum_{l = l_{\min} + R}^{l_{\max} + R} \mathbb{P}(L + R = l) \, \mathbb{P}(S_l = x)$$
 
-Implemented in [`ddlt.py`](../../src/probabilistic_modeling/ddlt.py) (`_random_sum_aligned_numba`, `DDLTCalculator`) and [`distributions/discrete.py`](../../src/probabilistic_modeling/distributions/discrete.py) (`DiscreteDistribution.random_sum`).
+Implemented in [`ddlt.py`](../../src/opti_stock/ddlt.py) (`_random_sum_aligned_numba`, `DDLTCalculator`) and [`distributions/discrete.py`](../../src/opti_stock/distributions/discrete.py) (`DiscreteDistribution.random_sum`).
 
 ---
 
 ## 2. Periodic-review base-stock physics
 
-In [`InventorySimulator`](../../src/probabilistic_modeling/inventory/simulation.py), each SKU $i$ maintains on-hand stock $I_{i,t}$, in-transit pipeline orders $Q^{\text{pipe}}_{i,t}$, and optional backlog $B_{i,t}$. At each period $t$:
+In [`InventorySimulator`](../../src/opti_stock/inventory/simulation.py), each SKU $i$ maintains on-hand stock $I_{i,t}$, in-transit pipeline orders $Q^{\text{pipe}}_{i,t}$, and optional backlog $B_{i,t}$. At each period $t$:
 
 1. **Arrivals**: orders placed at earlier times $s$ with realized lead time $L_{i,s} = t - s$ arrive and increment on-hand stock.
 2. **Demand realization**: realized demand $Y_{i,t}$ is fulfilled up to available on-hand stock:
@@ -65,13 +65,13 @@ For intermittent demand (many zero-demand days), CSL is naturally high even with
 
 ## 4. King's formula and hybrid forecast-King's
 
-Classical **King's formula** ([`compute_kings_target_inventory`](../../src/probabilistic_modeling/inventory/simulation.py)) approximates DDLT as Gaussian using the law of total variance on historical trailing (or weekday-seasonal) demand moments $(\hat{\mu}_X, \hat{\sigma}_X)$ and lead-time moments $(\mu_N, \sigma_N^2)$ where $N = L + R$:
+Classical **King's formula** ([`compute_kings_target_inventory`](../../src/opti_stock/inventory/simulation.py)) approximates DDLT as Gaussian using the law of total variance on historical trailing (or weekday-seasonal) demand moments $(\hat{\mu}_X, \hat{\sigma}_X)$ and lead-time moments $(\mu_N, \sigma_N^2)$ where $N = L + R$:
 
 $$\mu_D = \mu_N \, \hat{\mu}_X, \qquad \sigma_D = \sqrt{\mu_N \, \hat{\sigma}_X^2 + \sigma_N^2 \, \hat{\mu}_X^2}$$
 
 $$S^{\text{King}} = \text{round\_fn}\!\left(\mu_D + \Phi^{-1}(\alpha)\,\sigma_D\right)$$
 
-**Hybrid forecast-King's** (`policy="forecast_kings"`, [`compute_forecast_kings_target_inventory`](../../src/probabilistic_modeling/inventory/simulation.py)) replaces the static historical cycle stock $\mu_N \hat{\mu}_X$ with the sum of multi-horizon ML mean forecasts $\sum_{h=1}^{\lfloor \mu_N \rfloor} \hat{\mu}_{t,h}$ (with fractional interpolation for non-integer $\mu_N$), while retaining King's normal safety stock $\Phi^{-1}(\alpha) \sigma_D$. This cleanly isolates the value of better point forecasts vs. exact DDLT convolution.
+**Hybrid forecast-King's** (`policy="forecast_kings"`, [`compute_forecast_kings_target_inventory`](../../src/opti_stock/inventory/simulation.py)) replaces the static historical cycle stock $\mu_N \hat{\mu}_X$ with the sum of multi-horizon ML mean forecasts $\sum_{h=1}^{\lfloor \mu_N \rfloor} \hat{\mu}_{t,h}$ (with fractional interpolation for non-integer $\mu_N$), while retaining King's normal safety stock $\Phi^{-1}(\alpha) \sigma_D$. This cleanly isolates the value of better point forecasts vs. exact DDLT convolution.
 
 ---
 
@@ -81,7 +81,7 @@ For a single SKU with selling price $p_i$, purchase cost $c_i$, goodwill shortag
 
 $$\alpha_i^* = \frac{c_{u,i}}{c_{u,i} + c_{o,i}} = \frac{p_i - c_i + b_i}{p_i - v_i + b_i}, \qquad S_i^* = F_{D_i}^{-1}(\alpha_i^*)$$
 
-When all SKUs in a store share a working-capital budget $\sum_i c_i S_i \le B$, introducing a non-negative Lagrange multiplier (shadow price of capital) $k \ge 0$ yields the coupled optimality condition ([`inventory/newsvendor.py`](../../src/probabilistic_modeling/inventory/newsvendor.py)):
+When all SKUs in a store share a working-capital budget $\sum_i c_i S_i \le B$, introducing a non-negative Lagrange multiplier (shadow price of capital) $k \ge 0$ yields the coupled optimality condition ([`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py)):
 
 $$\alpha_i(k) = \operatorname{clip}\!\left(\frac{p_i - c_i(1 + k) + b_i}{p_i - v_i + b_i},\; 0,\; 1\right), \qquad S_i(k) = F_{D_i}^{-1}\!\big(\alpha_i(k)\big)$$
 
@@ -95,7 +95,7 @@ $$v_i = \max(0,\; c_i - h_i R) \implies \alpha_i(k) = \operatorname{clip}\!\left
 
 ## 6. Multi-period accrual operational cost
 
-Over a finite backtest window, cash-flow procurement spend (`order_placed * purchase_cost`) penalizes policies for pipeline orders placed near the end of the window. OptiStock therefore tracks **accrual operational cost** ([`compute_simulation_kpis`](../../src/probabilistic_modeling/inventory/simulation.py)):
+Over a finite backtest window, cash-flow procurement spend (`order_placed * purchase_cost`) penalizes policies for pipeline orders placed near the end of the window. OptiStock therefore tracks **accrual operational cost** ([`compute_simulation_kpis`](../../src/opti_stock/inventory/simulation.py)):
 
 $$\text{Operational Cost} = \sum_{i, t} \Big[\underbrace{h_i \, I^{\text{close}}_{i,t}}_{\text{holding}} + \underbrace{\bigl(\max(0, p_{i,t} - c_i) + b_i\bigr)\,\text{lost}_{i,t}}_{\text{underage}}\Big]$$
 

@@ -1,6 +1,6 @@
 # OptiStock Documentation
 
-Welcome to the **OptiStock** documentation. OptiStock connects probabilistic demand forecasting, exact discrete lead-time demand (DDLT) propagation, target-inventory optimization, and multi-period simulation in one Python library (`import probabilistic_modeling`).
+Welcome to the **OptiStock** documentation. OptiStock connects probabilistic demand forecasting, exact discrete lead-time demand (DDLT) propagation, target-inventory optimization, and multi-period simulation in one Python library (`import opti_stock`).
 
 ---
 

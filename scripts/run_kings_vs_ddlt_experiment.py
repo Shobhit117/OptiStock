@@ -59,12 +59,12 @@ import numpy as np
 import pandas as pd
 
 try:  # allow running from repository root without `pip install -e .`
-    import probabilistic_modeling  # noqa: F401
+    import opti_stock  # noqa: F401
 except ImportError:  # pragma: no cover
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from probabilistic_modeling import (
+from opti_stock import (
     CatBoostQuantileForecaster,
     DEFAULT_QUANTILES,
     EmpiricalQuantileForecaster,
@@ -78,7 +78,7 @@ from probabilistic_modeling import (
     setup_logging,
     simulate_inventory,
 )
-from probabilistic_modeling.models.xgboost_quantile import resolve_xgboost_device
+from opti_stock.models.xgboost_quantile import resolve_xgboost_device
 from scripts.run_m5_experiments import (
     ALL_M5_STORES,
     DEFAULT_LEAD_TIME_PROFILES,
@@ -836,7 +836,7 @@ def main() -> None:
                     sec_cat_list.append(c_df)
 
             # Precompute trailing and seasonal daily demand moments once per section for King's Formula:
-            from probabilistic_modeling._panel import DenseHistory
+            from opti_stock._panel import DenseHistory
             dense_hist = DenseHistory.from_frame(sales_slice, ["store_id", "item_id"], "day", "demand")
             r_idx, c_idx = dense_hist.locate(base_test_df)
             hist_mat = dense_hist.matrix
