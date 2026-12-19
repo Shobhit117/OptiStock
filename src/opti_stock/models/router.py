@@ -251,11 +251,13 @@ class RegimeRouterForecaster(ProbabilisticForecaster):
                 train_Slice = src_df[src_df[ts.period_col] < ts.test_start_period]
             else:
                 train_Slice = src_df
+            dec_src_col = f"{ts.var_col}_decensored"
+            sbc_var_col = dec_src_col if dec_src_col in train_Slice.columns else ts.var_col
             sbc = classify_demand_regimes(
                 train_Slice,
                 ts_id_cols=ts.ts_id_cols,
                 period_col=ts.period_col,
-                var_col=ts.var_col,
+                var_col=sbc_var_col,
                 train_end_period=train_end,
                 freq=getattr(ts, "freq", "D"),
             )

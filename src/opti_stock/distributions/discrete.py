@@ -28,13 +28,18 @@ from scipy import stats
 from opti_stock.distributions import probability_utils as prob
 from numba.typed import List as NumbaList
 
-# Mapping from supported parametric family names to their `scipy.stats` discrete distributions.
-# Used by `compute_best_fit_distribution`, `DiscreteDistribution.from_parametric`, and `split_bins`.
-SUPPORTED_DISTRS = {'nbinom': stats.nbinom,
-                    'binom': stats.binom,
-                    'poisson': stats.poisson,
-                    'geom': stats.geom,
-                    'uniform': stats.randint}
+# Mapping from supported parametric family names to their `scipy.stats`-compatible discrete distributions.
+# Used by `compute_best_fit_distribution`, `DiscreteDistribution.from_parametric`, `split_bins`,
+# and right-censored OOS de-censoring.
+SUPPORTED_DISTRS = {
+    'nbinom': stats.nbinom,
+    'binom': stats.binom,
+    'poisson': stats.poisson,
+    'geom': stats.geom,
+    'uniform': stats.randint,
+    'hurdle_poisson': prob.hurdle_poisson_dist,
+    'hurdle_nbinom': prob.hurdle_nbinom_dist,
+}
 
 
 class TruncatedSupportWarning(UserWarning):
@@ -134,24 +139,8 @@ class PredictiveDistribution(ABC):
         ...
 
 
-def compute_best_fit_distribution(data : np.ndarray) -> tuple[str, tuple[float]]:
-    """
-    Fit all 5 candidate parametric families in ``SUPPORTED_DISTRS`` (`nbinom`, `binom`,
-    `poisson`, `geom`, `uniform`) to ``data`` via method-of-moments and return the family
-    ``(best_fit_name, best_fit_params)`` that minimizes empirical PMF RMSE.
-
-    Why it is needed
-    ----------------
-    When the replenishment protection window ``max(L + R)`` is longer than the model's explicit
-    forecast horizon ``H`` (e.g. ``H = 7`` days but ``L + R`` can reach 9 days), :class:`DDLTCalculator`
-    fills days ``H + 1 .. max(L + R)`` using each series' historical best-fit distribution. Also
-    optionally used as a categorical feature (`use_best_fit_feature=True`) in :class:`DiscreteTimeSeries`.
-
-    Where it is used
-    ----------------
-    - :meth:`DiscreteTimeSeries._fit_distributions`
-    - :meth:`DiscreteDistribution.from_data` (when ``method='best_fit'``)
-    """
+def _compute_best_fit_python(data: np.ndarray) -> tuple[str, tuple]:
+    """Pure-Python fallback for :func:`compute_best_fit_distribution` when support span > 250,000."""
     best_fit = None
     best_fit_params = None
     best_rmse = np.inf
@@ -166,12 +155,46 @@ def compute_best_fit_distribution(data : np.ndarray) -> tuple[str, tuple[float]]
             params = prob.fit_geom(data)
         elif distr_name == 'uniform':
             params = prob.fit_uniform(data)
+        elif distr_name == 'hurdle_poisson':
+            params = prob.fit_hurdle_poisson(data)
+        elif distr_name == 'hurdle_nbinom':
+            params = prob.fit_hurdle_nbinom(data)
+        else:
+            continue
         rmse = prob.rmse_discrete(data, distr, params)
         if rmse < best_rmse:
             best_rmse = rmse
             best_fit = distr_name
             best_fit_params = params
     return best_fit, best_fit_params
+
+
+def compute_best_fit_distribution(data : np.ndarray) -> tuple[str, tuple[float]]:
+    """
+    Fit all 7 candidate parametric families in ``SUPPORTED_DISTRS`` (`nbinom`, `binom`,
+    `poisson`, `geom`, `uniform`, `hurdle_poisson`, `hurdle_nbinom`) to ``data`` via
+    Numba-accelerated method-of-moments and return ``(best_fit_name, best_fit_params)``
+    minimizing empirical PMF RMSE.
+
+    Why it is needed
+    ----------------
+    1. When the replenishment protection window ``max(L + R)`` is longer than the model's explicit
+       forecast horizon ``H`` (e.g. ``H = 7`` days but ``L + R`` can reach 9 days), :class:`DDLTCalculator`
+       fills days ``H + 1 .. max(L + R)`` using each series' historical best-fit distribution.
+    2. Powers optional right-censored Out-Of-Stock (OOS) demand de-censoring via
+       ``E[D | D >= c]`` in :class:`DiscreteTimeSeries`.
+    3. Optionally exposed as a categorical feature (`use_best_fit_feature=True`) in :class:`DiscreteTimeSeries`.
+
+    Where it is used
+    ----------------
+    - :meth:`DiscreteTimeSeries._fit_distributions`
+    - :meth:`DiscreteDistribution.from_data` (when ``method='best_fit'``)
+    """
+    arr = np.ascontiguousarray(np.asarray(data), dtype=np.int64).ravel()
+    did, p0, p1, p2, p3 = prob._fit_single_series_numba(arr)
+    if did < 0:
+        return _compute_best_fit_python(arr)
+    return prob.unpack_numba_fit_result(did, p0, p1, p2, p3)
 
 
 class DiscreteDistribution(PredictiveDistribution):
@@ -262,6 +285,29 @@ class DiscreteDistribution(PredictiveDistribution):
         mu = float(np.dot(sup, self.pmf))
         return float(np.dot((sup - mu) ** 2, self.pmf))
 
+    def conditional_tail_mean(self, c: float | int) -> float:
+        """
+        Compute the right-censored conditional expectation ``E[X | X >= c]``:
+
+            E[X | X >= c] = (E[X] - sum_{k < c} k * P(X = k)) / (1 - sum_{k < c} P(X = k))
+
+        When ``self.best_fit`` and ``self.best_fit_params`` are available with ``bin_size == 1``,
+        evaluates the exact unbounded parametric tail expectation via
+        :func:`opti_stock.distributions.probability_utils.conditional_tail_mean_parametric`;
+        otherwise evaluates directly on ``self.pmf`` (returning ``float(c)`` if ``c > self.max``).
+        """
+        if self.bin_size == 1 and self.best_fit is not None and self.best_fit_params is not None:
+            return prob.conditional_tail_mean_parametric(self.best_fit, self.best_fit_params, c)
+        c_f = float(c)
+        sup = self.support.astype(np.float64)
+        mask = sup >= c_f
+        if not np.any(mask):
+            return c_f
+        tail_prob = float(np.sum(self.pmf[mask]))
+        if tail_prob <= 1e-15:
+            return c_f
+        return max(float(np.dot(sup[mask], self.pmf[mask])) / tail_prob, c_f)
+
     def cdf_at(self, x: list | np.ndarray | float) -> np.ndarray:
         """
         Evaluate ``P(X <= x)`` at one or more values ``x`` (returns ``0.0`` below ``self.min``
@@ -342,9 +388,14 @@ class DiscreteDistribution(PredictiveDistribution):
         
         elif method == 'best_fit':
             best_fit, best_fit_params = compute_best_fit_distribution(data)
-            max_value = int(SUPPORTED_DISTRS[best_fit].ppf(1 - tol, *best_fit_params))
-            pmf = _lump_upper_tail(SUPPORTED_DISTRS[best_fit], best_fit_params, min_value, max_value)
-            return cls(pmf, min_value, bin_size, best_fit, best_fit_params, truncation_tol=float(tol))
+            distr = SUPPORTED_DISTRS[best_fit]
+            supp_low, supp_high = distr.support(*best_fit_params)
+            if np.isfinite(supp_low):
+                min_value = min(int(min_value), int(supp_low))
+            bounded = bool(np.isfinite(supp_high))
+            max_value = int(supp_high) if bounded else int(distr.ppf(1 - tol, *best_fit_params))
+            pmf = _lump_upper_tail(distr, best_fit_params, min_value, max_value)
+            return cls(pmf, min_value, bin_size, best_fit, best_fit_params, truncation_tol=0.0 if bounded else float(tol))
         else:
             raise ValueError(f"Invalid probability distribution initialization method: {method}. Available methods are: 'actual' and 'best_fit'.")
         return cls(pmf, min_value, bin_size, best_fit, best_fit_params, truncation_tol=0.0)
@@ -515,7 +566,10 @@ class DiscreteDistribution(PredictiveDistribution):
         target.min += int(by)
         if (target.best_fit is not None) and (target.best_fit_params is not None):
             params = list(target.best_fit_params)
-            params[-1] += by # shift the location parameter
+            if target.best_fit == 'hurdle_nbinom' and len(params) == 3:
+                params.append(int(by))
+            else:
+                params[-1] += by  # shift the location parameter
             target.best_fit_params = tuple(params)
         return target
 

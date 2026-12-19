@@ -248,7 +248,9 @@ class PeriodGrid:
                 self._epoch_seconds = None
 
         self.demand = np.zeros((self.n_series, self.n_dates), dtype=np.float64)
-        vals = pd.to_numeric(raw[ts.var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        dec_raw_col = f"{ts.var_col}_decensored"
+        src_var_col = dec_raw_col if dec_raw_col in raw.columns else ts.var_col
+        vals = pd.to_numeric(raw[src_var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
         np.add.at(self.demand, (raw_series, raw_tick), vals)
         self.observed = np.zeros(self.n_dates, dtype=bool)
         self.observed[np.unique(raw_tick)] = True
@@ -310,7 +312,9 @@ class PanelGrid:
         self._target_day_cols: list[np.ndarray] | None = None
         self._superdaily_spans: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
-        vals = pd.to_numeric(raw[ts.var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+        dec_raw_col = f"{ts.var_col}_decensored"
+        src_var_col = dec_raw_col if dec_raw_col in raw.columns else ts.var_col
+        vals = pd.to_numeric(raw[src_var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
 
         if self.granularity.is_daily:
             raw_day = mapper.to_day_int(raw[ts.period_col])

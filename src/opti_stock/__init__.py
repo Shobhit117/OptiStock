@@ -30,6 +30,13 @@ _LAZY_EXPORTS: dict[str, str] = {
     # distributions
     "DiscreteDistribution": "distributions.discrete",
     "PredictiveDistribution": "distributions.discrete",
+    "SUPPORTED_DISTRS": "distributions.discrete",
+    "compute_best_fit_distribution": "distributions.discrete",
+    "conditional_tail_mean_parametric": "distributions.probability_utils",
+    "fit_hurdle_poisson": "distributions.probability_utils",
+    "fit_hurdle_nbinom": "distributions.probability_utils",
+    "hurdle_poisson_dist": "distributions.probability_utils",
+    "hurdle_nbinom_dist": "distributions.probability_utils",
     "ContinuousQuantileDistribution": "distributions.quantile",
     "DEFAULT_QUANTILES": "distributions.quantile",
     "quantiles_to_distribution": "distributions.quantile",

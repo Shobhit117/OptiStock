@@ -61,8 +61,18 @@ Constructing [`DiscreteTimeSeries`](../../src/opti_stock/time_series.py) automat
 | `include_std_dev` | `False` | `rolling_std_<w>` |
 | `include_zero_freq` | `False` | `zero_freq_<w>`, `log_periods_since_last_sale` |
 | `include_trend_features` | `False` | `trend_<short>_vs_<long>` |
-| `use_best_fit_feature` | `False` | Per-series historical best-fit distribution parameters as features |
+| `use_best_fit_feature` | `False` | Per-series historical best-fit distribution (`nbinom`, `binom`, `poisson`, `geom`, `uniform`, `hurdle_poisson`, `hurdle_nbinom`) as features |
 | `use_one_hot_encoding` | `True` | One-hot encodes categoricals (for GLMs) vs. keeps native categoricals (for CatBoost / XGBoost) |
+| `stockout_col` / `in_stock_col` / `available_stock_col` | `None` | Optional right-censoring indicator or available inventory column for Out-of-Stock (OOS) de-censoring |
+| `decensor_oos` | `"auto"` | `"auto"` enables Numba-accelerated `best_fit` EM + conditional tail expectation `E[D \| D >= c]` iff a censoring column is passed (`False` disables) |
+
+### Optional Out-of-Stock (OOS) De-censoring
+
+When historical sales are right-censored by stockouts, pass any one of `stockout_col` (`1`/`True` = stockout), `in_stock_col` (`0`/`False` = stockout), or `available_stock_col` (`sales >= available_stock` = right-censored) to `DiscreteTimeSeries`:
+
+1. **Right-censored Expected-Histogram EM** (`decensor_em_iters=5`) fits the best parametric family across all 7 families (`nbinom`, `binom`, `poisson`, `geom`, `uniform`, `hurdle_poisson`, `hurdle_nbinom`) strictly on training rows (`is_test == 0`) in parallel via Numba.
+2. **Conditional tail expectation** replaces censored observations $c_{i,t}$ with $\tilde{D}_{i,t} = \mathbb{E}[D \mid D \ge c_{i,t}]$ for all autoregressive features, feature blocks, SBC regime classification, and (when `decensor_targets=True`) training targets — while leaving test-window `target_t_plus_h` actuals and `ts.raw_df[var_col]` untouched for leak-free evaluation.
+3. Persists automatically in `TimeSeriesFeatureSpec` so `load_forecaster(...).predict_from_raw(...)` replays causal lag de-censoring at inference time.
 
 ### `add_calendar_features(...)`
 

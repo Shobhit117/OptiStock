@@ -167,7 +167,12 @@ class EmpiricalQuantileForecaster(ProbabilisticForecaster):
                 hist = ts.raw_df
             else:
                 hist = ts.df
-        self.history_ = DenseHistory.from_frame(hist, self.ts_id_cols_, self.period_col_, self.var_col_)
+        hist_var_col = (
+            f"{self.var_col_}_decensored"
+            if f"{self.var_col_}_decensored" in hist.columns
+            else self.var_col_
+        )
+        self.history_ = DenseHistory.from_frame(hist, self.ts_id_cols_, self.period_col_, hist_var_col)
         return self
 
     def update_history(self, history: pd.DataFrame) -> "EmpiricalQuantileForecaster":

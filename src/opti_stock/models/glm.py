@@ -593,13 +593,14 @@ def _fit_hurdle_binary_stage(
     if len(train_df) == 0:
         return {"Intercept": -30.0, **zero_coefs}, None
 
+    y_raw = train_df[target_col].to_numpy(dtype=np.float64, copy=False)
     y_bin = np.ascontiguousarray(
-        (train_df[target_col].to_numpy(dtype=np.float64, copy=False) > 0.0).astype(np.float64)
+        np.where(y_raw >= 1.0, 1.0, np.clip(y_raw, 0.0, 1.0)), dtype=np.float64
     )
-    n_pos = int(y_bin.sum())
+    n_pos = int((y_bin > 0.0).sum())
     if n_pos == 0:
         return {"Intercept": -30.0, **zero_coefs}, None
-    if n_pos == len(train_df):
+    if bool(np.all(y_bin >= 1.0 - 1e-12)):
         return {"Intercept": 30.0, **zero_coefs}, None
 
     w = (
@@ -754,7 +755,7 @@ def _fit_hurdle_count_stage(
     """
     zero_coefs = {str(f): 0.0 for f in feature_cols}
     y_all = train_df[target_col].to_numpy(dtype=np.float64, copy=False)
-    pos_mask = y_all > 0.0
+    pos_mask = y_all >= 1.0 - 1e-9
     n_pos = int(pos_mask.sum())
     if n_pos == 0:
         return {"Intercept": -20.0, **zero_coefs}, None, None
@@ -1350,11 +1351,13 @@ class GLMForecaster(ProbabilisticForecaster):
         else:
             train_slice = src_df
 
+        dec_src_col = f"{ts.var_col}_decensored"
+        sbc_var_col = dec_src_col if dec_src_col in train_slice.columns else ts.var_col
         sbc_df = classify_demand_regimes(
             train_slice,
             ts_id_cols=ts.ts_id_cols,
             period_col=ts.period_col,
-            var_col=ts.var_col,
+            var_col=sbc_var_col,
             freq=getattr(ts, "freq", "D"),
         )
         add_cols = [c for c in missing if c in sbc_df.columns]

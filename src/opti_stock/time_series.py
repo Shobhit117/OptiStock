@@ -41,6 +41,7 @@ import pandas as pd
 from pandas.core.groupby.generic import DataFrameGroupBy
 
 from opti_stock.ddlt import DDLTCalculator
+from opti_stock.distributions import probability_utils as prob
 from opti_stock.distributions.discrete import DiscreteDistribution, compute_best_fit_distribution
 from opti_stock.distributions.quantile import DEFAULT_QUANTILES
 from opti_stock.time_granularity import TimeGranularity, parse_time_granularity
@@ -379,12 +380,34 @@ class TimeSeriesFeatureSpec:
     future_lead_horizon_map: dict[str, int] = field(default_factory=dict)
     target_horizon_map: dict[str, int] = field(default_factory=dict)
     freq: str = "D"
+    stockout_col: str | None = None
+    in_stock_col: str | None = None
+    available_stock_col: str | None = None
+    decensor_oos: bool | str = "auto"
+    decensor_em_iters: int = 5
+    decensor_targets: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Converts this specification into a JSON-serializable dictionary (replacing `NaN` defaults with `None`)."""
         d = asdict(self)
         if self.freq == "D":
             d.pop("freq", None)
+        has_oos_cfg = (
+            self.stockout_col is not None
+            or self.in_stock_col is not None
+            or self.available_stock_col is not None
+            or self.decensor_oos != "auto"
+        )
+        if not has_oos_cfg:
+            for k in (
+                "stockout_col",
+                "in_stock_col",
+                "available_stock_col",
+                "decensor_oos",
+                "decensor_em_iters",
+                "decensor_targets",
+            ):
+                d.pop(k, None)
         for ext in d.get("external_specs", []):
             val = ext.get("default_value")
             if isinstance(val, float) and np.isnan(val):
@@ -401,6 +424,13 @@ class TimeSeriesFeatureSpec:
             if e_copy.get("default_value") is None:
                 e_copy["default_value"] = np.nan
             ext_specs.append(ExternalFeatureSpec(**e_copy))
+        raw_decensor = data.get("decensor_oos", "auto")
+        if isinstance(raw_decensor, bool):
+            decensor_val: bool | str = raw_decensor
+        elif raw_decensor is None:
+            decensor_val = False
+        else:
+            decensor_val = str(raw_decensor)
         return cls(
             ts_id_cols=list(data["ts_id_cols"]),
             period_col=str(data["period_col"]),
@@ -426,6 +456,12 @@ class TimeSeriesFeatureSpec:
             future_lead_horizon_map={str(k): int(v) for k, v in data.get("future_lead_horizon_map", {}).items()},
             target_horizon_map={str(k): int(v) for k, v in data.get("target_horizon_map", {}).items()},
             freq=parse_time_granularity(data.get("freq", "D")).freq,
+            stockout_col=data.get("stockout_col"),
+            in_stock_col=data.get("in_stock_col"),
+            available_stock_col=data.get("available_stock_col"),
+            decensor_oos=decensor_val,
+            decensor_em_iters=int(data.get("decensor_em_iters", 5)),
+            decensor_targets=bool(data.get("decensor_targets", True)),
         )
 
     def save(self, path: str | Path) -> None:
@@ -539,6 +575,12 @@ class TimeSeriesFeatureSpec:
             pretrained_series_metadata=series_metadata,
             freq=self.freq,
             num_test_days=num_test_days,
+            stockout_col=self.stockout_col,
+            in_stock_col=self.in_stock_col,
+            available_stock_col=self.available_stock_col,
+            decensor_oos=self.decensor_oos,
+            decensor_em_iters=self.decensor_em_iters,
+            decensor_targets=self.decensor_targets,
         )
         if calendar_df is not None:
             for cal_spec in self.calendar_specs:
@@ -711,6 +753,12 @@ class DiscreteTimeSeries:
         freq: str | TimeGranularity = "D",
         num_test_days: int | None = None,
         complete_periods: bool | None = None,
+        stockout_col: str | None = None,
+        in_stock_col: str | None = None,
+        available_stock_col: str | None = None,
+        decensor_oos: bool | str = "auto",
+        decensor_em_iters: int = 5,
+        decensor_targets: bool = True,
     ):
         t0 = time.perf_counter()
         self.granularity: TimeGranularity = parse_time_granularity(freq)
@@ -724,7 +772,31 @@ class DiscreteTimeSeries:
         self.num_test_days = eff_test
         self.downsample_zeros_frac = downsample_zeros_frac
         self.trim_leading_zeros = bool(trim_leading_zeros)
-        self.df = df[self.ts_id_cols + [period_col, var_col]].copy()
+        self.stockout_col = stockout_col
+        self.in_stock_col = in_stock_col
+        self.available_stock_col = available_stock_col
+        self.decensor_oos = decensor_oos
+        self.decensor_em_iters = max(0, int(decensor_em_iters))
+        self.decensor_targets = bool(decensor_targets)
+
+        is_transform_replay = pretrained_series_metadata is not None and not pretrained_series_metadata.empty
+        configured_oos_cols = [
+            c for c in (stockout_col, in_stock_col, available_stock_col) if c is not None
+        ]
+        present_oos_cols: list[str] = []
+        for c in configured_oos_cols:
+            if c in df.columns:
+                present_oos_cols.append(c)
+            elif not is_transform_replay:
+                raise KeyError(
+                    f"Censoring column '{c}' was specified on DiscreteTimeSeries but is not in df.columns."
+                )
+
+        decensor_flag = self._resolve_decensor_flag(decensor_oos, bool(present_oos_cols), bool(configured_oos_cols), is_transform_replay)
+        self.oos_decensoring_active_: bool = decensor_flag
+
+        base_cols = list(dict.fromkeys(self.ts_id_cols + [period_col, var_col] + present_oos_cols))
+        self.df = df[base_cols].copy()
         for col in self.ts_id_cols:
             self.df[col] = self.df[col].astype("category")
         if to_datetime:
@@ -765,6 +837,12 @@ class DiscreteTimeSeries:
             use_one_hot_encoding=use_one_hot_encoding,
             trim_leading_zeros=self.trim_leading_zeros,
             freq=self.freq,
+            stockout_col=self.stockout_col,
+            in_stock_col=self.in_stock_col,
+            available_stock_col=self.available_stock_col,
+            decensor_oos=self.decensor_oos,
+            decensor_em_iters=self.decensor_em_iters,
+            decensor_targets=self.decensor_targets,
         )
         self.logger = logger
 
@@ -797,26 +875,46 @@ class DiscreteTimeSeries:
             .sort_values(by=self.ts_id_cols + [period_col], ignore_index=True)
         )
 
+        # Build binary right-censoring indicator if censoring columns are present (missing grid rows = uncensored):
+        if present_oos_cols:
+            cens_mask = self._compute_censoring_mask(self.df, present_oos_cols)
+            self.df = self.df.drop(columns=[c for c in present_oos_cols if c not in (self.ts_id_cols + [period_col, var_col])])
+            if self.oos_decensoring_active_:
+                self.df["is_censored"] = cens_mask.astype(np.int8)
+        elif self.oos_decensoring_active_:
+            self.df["is_censored"] = np.zeros(len(self.df), dtype=np.int8)
+
         # Retain lightweight balanced raw panel before pre-launch trimming, lag warm-up dropping,
-        # or zero-row downsampling so EmpiricalQuantileForecaster and WSPL have full history:
-        self.raw_df: pd.DataFrame = self.df[self.ts_id_cols + [period_col, var_col]].copy()
+        # or zero-row downsampling so EmpiricalQuantileForecaster, feature blocks, and WSPL have full history:
+        raw_keep = self.ts_id_cols + [period_col, var_col]
+        if self.oos_decensoring_active_ and "is_censored" in self.df.columns:
+            raw_keep = raw_keep + ["is_censored"]
+        self.raw_df: pd.DataFrame = self.df[raw_keep].copy()
 
         # Step 2: Optionally drop pre-launch leading zeros for each series:
         if self.trim_leading_zeros:
             self._trim_pre_launch_zeros()
 
-        # Step 3: Flag test periods and compute/attach series-level metadata:
+        # Step 3: Flag test periods, fit/attach series metadata, and optionally de-censor OOS observations:
         self._add_test_flag(self.num_test_periods)
         if pretrained_series_metadata is not None and not pretrained_series_metadata.empty:
             self._attach_pretrained_series_metadata(
                 pretrained_series_metadata, use_best_fit_feature, use_one_hot_encoding
             )
+            if self.oos_decensoring_active_:
+                self._apply_oos_decensoring()
         else:
-            grouped = self.df.groupby(self.ts_id_cols, observed=True)
-            self._add_overdispersion_flag(grouped)
-            if fit_historical_distributions or use_best_fit_feature:
-                grouped = self.df.groupby(self.ts_id_cols, observed=True)
-                self._fit_distributions(grouped, use_best_fit_feature, use_one_hot_encoding)
+            if self.oos_decensoring_active_:
+                # When OOS de-censoring is enabled, fit parametric distributions FIRST (using right-censored EM
+                # strictly on training periods), de-censor the series, and then classify SBC demand regimes on
+                # the de-censored training series so stockout zeros do not misclassify smooth sellers as intermittent:
+                self._fit_distributions(None, use_best_fit_feature, use_one_hot_encoding)
+                self._apply_oos_decensoring()
+                self._add_overdispersion_flag(None)
+            else:
+                self._add_overdispersion_flag(None)
+                if fit_historical_distributions or use_best_fit_feature:
+                    self._fit_distributions(None, use_best_fit_feature, use_one_hot_encoding)
             self._extract_series_metadata()
 
         # Step 4: Engineer lags, rolling windows, and multi-horizon targets:
@@ -838,9 +936,150 @@ class DiscreteTimeSeries:
             len(self.target_cols),
         )
 
+    @staticmethod
+    def _resolve_decensor_flag(
+        decensor_oos: bool | str | None,
+        has_present_cols: bool,
+        has_configured_cols: bool,
+        is_transform_replay: bool,
+    ) -> bool:
+        """Resolve ``decensor_oos`` (`'auto'`, `True`/`'best_fit'`, or `False`/`'none'`) into a boolean."""
+        if decensor_oos is None or decensor_oos is False:
+            return False
+        if decensor_oos is True:
+            if not has_present_cols and not is_transform_replay:
+                raise ValueError(
+                    "decensor_oos=True requires at least one of 'stockout_col', 'in_stock_col', or 'available_stock_col'."
+                )
+            return has_present_cols
+        mode = str(decensor_oos).strip().lower()
+        if mode in ("none", "false", "off", "0"):
+            return False
+        if mode == "auto":
+            return has_present_cols
+        if mode in ("best_fit", "true", "em", "parametric"):
+            if not has_present_cols and not has_configured_cols and not is_transform_replay:
+                raise ValueError(
+                    f"decensor_oos={decensor_oos!r} requires at least one of 'stockout_col', "
+                    "'in_stock_col', or 'available_stock_col'."
+                )
+            return has_present_cols
+        raise ValueError(
+            f"Invalid decensor_oos={decensor_oos!r}. Expected 'auto', 'best_fit' (or True), or 'none' (or False)."
+        )
+
+    def _compute_censoring_mask(self, frame: pd.DataFrame, present_cols: list[str]) -> np.ndarray:
+        """
+        Compute a boolean array indicating right-censored / out-of-stock observations on ``frame``:
+        - ``stockout_col``: non-zero / ``True`` -> censored (``NaN`` -> uncensored)
+        - ``in_stock_col``: ``0`` / ``False`` -> censored (``NaN`` -> uncensored)
+        - ``available_stock_col``: ``frame[var_col] >= frame[available_stock_col]`` when finite -> censored
+        """
+        n = len(frame)
+        cens = np.zeros(n, dtype=bool)
+        if self.stockout_col is not None and self.stockout_col in present_cols:
+            s_raw = frame[self.stockout_col]
+            if s_raw.dtype == bool:
+                cens |= s_raw.to_numpy(dtype=bool)
+            else:
+                s_num = pd.to_numeric(s_raw, errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+                cens |= s_num > 0.0
+        if self.in_stock_col is not None and self.in_stock_col in present_cols:
+            in_raw = frame[self.in_stock_col]
+            if in_raw.dtype == bool:
+                cens |= ~in_raw.to_numpy(dtype=bool)
+            else:
+                in_num = pd.to_numeric(in_raw, errors="coerce").fillna(1.0).to_numpy(dtype=np.float64)
+                cens |= in_num <= 0.0
+        if self.available_stock_col is not None and self.available_stock_col in present_cols:
+            avail = pd.to_numeric(frame[self.available_stock_col], errors="coerce").to_numpy(dtype=np.float64)
+            sales = pd.to_numeric(frame[self.var_col], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+            cens |= np.isfinite(avail) & (sales >= avail)
+        return cens
+
+    def _apply_oos_decensoring(self) -> None:
+        """
+        Causally de-censors right-censored demand observations via ``E[D | D >= c]`` under each
+        series' training-fitted ``best_fit`` parametric distribution using the parallel Numba
+        kernel :func:`opti_stock.distributions.probability_utils.decensor_panel_numba`.
+
+        Stores:
+        - ``self.df[f"{var_col}_raw"]``: untouched observed sales
+        - ``self.df[f"{var_col}_decensored"]``: de-censored demand ``E[D | D >= c]`` on censored rows
+        - ``self.df[var_col]``: de-censored demand on training rows (when ``decensor_targets=True``)
+          and untouched observed sales on test rows (``is_test == 1``)
+        - ``self.raw_df[f"{var_col}_decensored"]``: de-censored full-history series for feature blocks
+          and empirical baselines while leaving ``self.raw_df[var_col]`` untouched.
+        """
+        if "best_fit" not in self.df.columns or "is_censored" not in self.df.columns:
+            return
+        t0 = time.perf_counter()
+        raw_col = f"{self.var_col}_raw"
+        dec_col = f"{self.var_col}_decensored"
+        if raw_col not in self.df.columns:
+            self.df[raw_col] = self.df[self.var_col].to_numpy(copy=True)
+
+        # Build compact per-series distribution table from unique series on self.df:
+        dedup_mask = ~self.df.duplicated(subset=self.ts_id_cols)
+        meta_cols = ["best_fit", "distr_param_0", "distr_param_1", "distr_param_2"]
+        present_mcols = [c for c in meta_cols if c in self.df.columns]
+        series_table = self.df.loc[dedup_mask, self.ts_id_cols + present_mcols].reset_index(drop=True)
+        n_series = len(series_table)
+        if n_series == 0:
+            self.df[dec_col] = self.df[raw_col].to_numpy(dtype=np.float64, copy=True)
+            return
+
+        bf_strs = series_table["best_fit"].astype(str).to_numpy()
+        series_dids = np.array([prob.DISTR_NAME_TO_ID.get(s, -1) for s in bf_strs], dtype=np.int64)
+        series_params = np.zeros((n_series, 4), dtype=np.float64)
+        for j, pcol in enumerate(("distr_param_0", "distr_param_1", "distr_param_2")):
+            if pcol in series_table.columns:
+                vals = pd.to_numeric(series_table[pcol], errors="coerce").to_numpy(dtype=np.float64)
+                series_params[:, j] = np.nan_to_num(vals, nan=0.0)
+
+        # Map self.df rows -> [0 .. n_series - 1]:
+        if len(self.ts_id_cols) == 1:
+            id_col = self.ts_id_cols[0]
+            key_index = pd.Index(series_table[id_col])
+            df_sidx = key_index.get_indexer(self.df[id_col]).astype(np.int64)
+        else:
+            key_index = pd.MultiIndex.from_frame(series_table[self.ts_id_cols])
+            df_sidx = key_index.get_indexer(pd.MultiIndex.from_frame(self.df[self.ts_id_cols])).astype(np.int64)
+
+        y_obs = self.df[raw_col].to_numpy(dtype=np.float64, copy=False)
+        cens_u8 = self.df["is_censored"].to_numpy(dtype=np.uint8, copy=False)
+        dec_vals = prob.decensor_panel_numba(y_obs, cens_u8, df_sidx, series_dids, series_params)
+        self.df[dec_col] = dec_vals
+
+        if self.decensor_targets:
+            is_test_arr = self.df["is_test"].to_numpy(dtype=np.int64, copy=False)
+            self.df[self.var_col] = np.where(is_test_arr == 0, dec_vals, y_obs)
+
+        # Also attach `<var_col>_decensored` onto `self.raw_df` (leaving `self.raw_df[var_col]` untouched):
+        if hasattr(self, "raw_df") and not self.raw_df.empty and "is_censored" in self.raw_df.columns:
+            if len(self.ts_id_cols) == 1:
+                id_col = self.ts_id_cols[0]
+                raw_sidx = key_index.get_indexer(self.raw_df[id_col]).astype(np.int64)
+            else:
+                raw_sidx = key_index.get_indexer(pd.MultiIndex.from_frame(self.raw_df[self.ts_id_cols])).astype(np.int64)
+            raw_y = self.raw_df[self.var_col].to_numpy(dtype=np.float64, copy=False)
+            raw_cens = self.raw_df["is_censored"].to_numpy(dtype=np.uint8, copy=False)
+            self.raw_df[dec_col] = prob.decensor_panel_numba(
+                raw_y, raw_cens, raw_sidx, series_dids, series_params
+            )
+
+        n_cens_rows = int(cens_u8.sum())
+        self.logger.info(
+            "OOS de-censoring completed in %.3fs (%d/%d rows censored, %.2f%%)",
+            time.perf_counter() - t0,
+            n_cens_rows,
+            len(cens_u8),
+            (100.0 * n_cens_rows / max(len(cens_u8), 1)),
+        )
+
     def _trim_pre_launch_zeros(self):
         """
-        Removes leading zero-demand periods prior to each series' first active (`> 0`) period.
+        Removes leading zero-demand periods prior to each series' first active (`> 0` or censored OOS) period.
 
         Why it is needed
         ----------------
@@ -851,7 +1090,10 @@ class DiscreteTimeSeries:
         for that series are retained so the series is not dropped from the panel.
         """
         self.df = self.df.sort_values(by=self.ts_id_cols + [self.period_col])
-        active = (self.df[self.var_col] > 0).astype(int)
+        is_active = self.df[self.var_col] > 0
+        if "is_censored" in self.df.columns:
+            is_active = is_active | (self.df["is_censored"] > 0)
+        active = is_active.astype(int)
         cum_active = active.groupby([self.df[c] for c in self.ts_id_cols], observed=True).cumsum()
         # Keep rows from the first positive observation onward; if a series is all-zero, keep all rows:
         has_any_positive = active.groupby([self.df[c] for c in self.ts_id_cols], observed=True).transform("max") > 0
@@ -1087,17 +1329,20 @@ class DiscreteTimeSeries:
         feature_df = self.df.copy().sort_values(by=self.ts_id_cols + [self.period_col])
         grouped_df = feature_df.groupby(self.ts_id_cols, observed=True)
         demand_level_cols: list[str] = []
+        dec_col = f"{self.var_col}_decensored"
+        raw_col = f"{self.var_col}_raw"
+        ar_source_col = dec_col if (self.oos_decensoring_active_ and dec_col in feature_df.columns) else self.var_col
 
         # Create Lag Features (log1p-transformed when apply_log_transformation=True):
         for lag in lags:
             col_name = f"lag_{lag}"
-            shifted_val = grouped_df[self.var_col].shift(lag)
+            shifted_val = grouped_df[ar_source_col].shift(lag)
             feature_df[col_name] = np.log1p(shifted_val) if apply_log_transformation else shifted_val
             self.feature_cols.append(col_name)
             demand_level_cols.append(col_name)
 
         # Create Rolling Window Features (vectorized Cython groupby rolling on 1-step-shifted series):
-        shifted_var = grouped_df[self.var_col].shift(1)
+        shifted_var = grouped_df[ar_source_col].shift(1)
         group_keys = [feature_df[c] for c in self.ts_id_cols]
         is_zero_shifted = (shifted_var == 0).astype(np.float64) if include_zero_freq else None
         for window in rolling_windows:
@@ -1154,10 +1399,24 @@ class DiscreteTimeSeries:
                 self.feature_cols.append(t_col)
 
         # Create Future Target Columns (target_t_plus_0 .. target_t_plus_{H-1}):
+        # When OOS de-censoring is active with `decensor_targets=True`, training rows (`is_test == 0`)
+        # use de-censored demand targets while test rows (`is_test == 1`) always retain raw observed actuals:
         self.target_cols = []
+        train_target_src = (
+            dec_col
+            if (self.oos_decensoring_active_ and self.decensor_targets and dec_col in feature_df.columns)
+            else (raw_col if raw_col in feature_df.columns else self.var_col)
+        )
+        test_target_src = raw_col if raw_col in feature_df.columns else self.var_col
+        is_test_bool = feature_df["is_test"].to_numpy(dtype=np.int64, copy=False) == 1
         for i in range(0, num_future_targets):
             col_name = f"target_t_plus_{i}"
-            feature_df[col_name] = grouped_df[self.var_col].shift(-i)
+            shifted_train_tgt = grouped_df[train_target_src].shift(-i)
+            if train_target_src == test_target_src:
+                feature_df[col_name] = shifted_train_tgt
+            else:
+                shifted_test_tgt = grouped_df[test_target_src].shift(-i)
+                feature_df[col_name] = np.where(is_test_bool, shifted_test_tgt, shifted_train_tgt)
             # Prevent training rows (is_test == 0) from seeing targets that fall into the test window:
             if self.test_start_period is not None and i > 0:
                 target_in_test = grouped_df["is_test"].shift(-i) == 1
@@ -1241,21 +1500,25 @@ class DiscreteTimeSeries:
             self.df[tmp_col] = np.where(is_train, raw_vals, np.nan)
         return tmp_col
 
-    def _add_overdispersion_flag(self, grouped: DataFrameGroupBy):
+    def _add_overdispersion_flag(self, grouped: DataFrameGroupBy | None = None):
         """
         Computes per-series post-first-sale training dispersion and Syntetos-Boylan-Croston
         (SBC) demand classification indicators via :func:`classify_demand_regimes`.
+        When OOS de-censoring is active, evaluates regimes on the de-censored training series
+        so stockout zeros do not misclassify smooth sellers as intermittent.
         """
         train_slice = (
             self.df[self.df[self.period_col] < self.test_start_period]
             if self.test_start_period is not None
             else self.df
         )
+        dec_col = f"{self.var_col}_decensored"
+        regime_var_col = dec_col if (self.oos_decensoring_active_ and dec_col in train_slice.columns) else self.var_col
         sbc_df = classify_demand_regimes(
             train_slice,
             ts_id_cols=self.ts_id_cols,
             period_col=self.period_col,
-            var_col=self.var_col,
+            var_col=regime_var_col,
             freq=self.freq,
         )
         attach_cols = [
@@ -1286,13 +1549,16 @@ class DiscreteTimeSeries:
 
     def _fit_distributions(
         self,
-        grouped: DataFrameGroupBy,
+        grouped: DataFrameGroupBy | None = None,
         use_best_fit_feature: bool = False,
         one_hot: bool = True,
     ):
         """
         Fits the best-fitting discrete parametric family (`nbinom`, `binom`, `poisson`,
-        `geom`, `uniform`) to each series' training observations via `compute_best_fit_distribution`.
+        `geom`, `uniform`, `hurdle_poisson`, `hurdle_nbinom`) to each series' post-first-sale
+        training observations via the parallel Numba kernel
+        :func:`opti_stock.distributions.probability_utils.fit_best_parametric_batch` (using
+        right-censored Expected-Histogram EM when ``oos_decensoring_active_`` is enabled).
 
         Why it is needed
         ----------------
@@ -1301,33 +1567,87 @@ class DiscreteTimeSeries:
            exceeds the number of explicitly forecasted horizons `H`, DDLT uses this series'
            historical `best_fit` distribution as the stationary fallback distribution for
            horizons `>= H`.
-        2. Optionally exposes `best_fit` as a one-hot or categorical model feature when
+        2. Powers optional right-censored Out-Of-Stock (OOS) demand de-censoring via
+           ``E[D | D >= c]`` when stockout / inventory columns are provided.
+        3. Optionally exposes `best_fit` as a one-hot or categorical model feature when
            `use_best_fit_feature=True`.
         """
         t0 = time.perf_counter()
-        tmp_col = self._create_tmp_col_for_train(self.var_col)
         self.logger.info("Fitting historical parametric distributions across %d series...", self.num_ts)
 
-        def distr_fit(group_df: pd.DataFrame) -> pd.Series:
-            data = group_df[tmp_col].dropna().to_numpy(dtype=int)
-            best_fit, best_fit_params = compute_best_fit_distribution(data)
-            params = list(best_fit_params) + [np.nan] * (3 - len(best_fit_params))
-            return pd.Series({
-                "best_fit": best_fit,
-                "distr_param_0": params[0],
-                "distr_param_1": params[1],
-                "distr_param_2": params[2],
-            })
+        n_rows = len(self.df)
+        is_train = (
+            (self.df[self.period_col] < self.test_start_period).to_numpy()
+            if self.test_start_period is not None
+            else np.ones(n_rows, dtype=bool)
+        )
+        src_col = f"{self.var_col}_raw" if f"{self.var_col}_raw" in self.df.columns else self.var_col
+        raw_vals = self.df[src_col].to_numpy(dtype=np.float64, copy=False)
+        has_cens = self.oos_decensoring_active_ and ("is_censored" in self.df.columns)
+        cens_arr = (
+            self.df["is_censored"].to_numpy(dtype=np.uint8, copy=False)
+            if has_cens
+            else np.zeros(n_rows, dtype=np.uint8)
+        )
 
-        try:
-            distr_df = grouped[[tmp_col]].apply(distr_fit, include_groups=False).reset_index()
-        except TypeError:
-            distr_df = grouped[[tmp_col]].apply(distr_fit).reset_index()
-        self.df = pd.merge(self.df, distr_df, on=self.ts_id_cols, how="left")
-        self.df["best_fit"] = self.df["best_fit"].astype("category")
+        # Series integer group index [0 .. m - 1] preserving self.df appearance order:
+        series_idx = (
+            self.df.groupby(self.ts_id_cols, observed=True, sort=False)
+            .ngroup()
+            .to_numpy(dtype=np.int64)
+        )
+        m_series = int(series_idx.max()) + 1 if n_rows > 0 else 0
 
-        self.df = self.df.drop(columns=[tmp_col])
-        self.logger.info("Historical distribution fitting completed in %.2fs", time.perf_counter() - t0)
+        if m_series == 0:
+            self.df["best_fit"] = pd.Series([], dtype="category")
+            self.df["distr_param_0"] = np.empty(0, dtype=np.float64)
+            self.df["distr_param_1"] = np.empty(0, dtype=np.float64)
+            self.df["distr_param_2"] = np.empty(0, dtype=np.float64)
+        else:
+            # Post-first-sale active training mask (O(N) vectorized without DataFrame group copies):
+            active_train = is_train & ((raw_vals > 0.0) | (cens_arr != 0))
+            group_keys = [self.df[c] for c in self.ts_id_cols]
+            cum_pos = (
+                pd.Series(active_train.astype(np.int64), index=self.df.index)
+                .groupby(group_keys, observed=True)
+                .cumsum()
+                .to_numpy()
+            )
+            series_has_pos = np.bincount(series_idx, weights=active_train.astype(np.int64), minlength=m_series) > 0
+            keep_mask = is_train & ((cum_pos > 0) | (~series_has_pos[series_idx]))
+
+            valid_pos = np.flatnonzero(keep_mask)
+            valid_sidx = series_idx[valid_pos]
+            if len(valid_sidx) > 1 and np.any(valid_sidx[1:] < valid_sidx[:-1]):
+                order = np.argsort(valid_sidx, kind="mergesort")
+                valid_pos = valid_pos[order]
+                valid_sidx = valid_sidx[order]
+
+            counts = np.bincount(valid_sidx, minlength=m_series)
+            offsets = np.empty(m_series + 1, dtype=np.int64)
+            offsets[0] = 0
+            np.cumsum(counts, out=offsets[1:])
+
+            flat_data = np.rint(np.nan_to_num(raw_vals[valid_pos], nan=0.0)).astype(np.int64)
+            flat_cens = cens_arr[valid_pos] if has_cens else None
+
+            names, param_cols = prob.fit_best_parametric_batch(
+                flat_data,
+                offsets,
+                flat_censored=flat_cens,
+                em_iters=self.decensor_em_iters,
+            )
+
+            # Broadcast back onto self.df in O(N) via integer Categorical codes (zero 5.9M-row pd.merge):
+            unique_cats, inv_codes = np.unique(np.asarray(names, dtype=object), return_inverse=True)
+            self.df["best_fit"] = pd.Categorical.from_codes(
+                inv_codes[series_idx], categories=pd.Index(unique_cats)
+            )
+            self.df["distr_param_0"] = param_cols[series_idx, 0]
+            self.df["distr_param_1"] = param_cols[series_idx, 1]
+            self.df["distr_param_2"] = param_cols[series_idx, 2]
+
+        self.logger.info("Historical distribution fitting completed in %.3fs", time.perf_counter() - t0)
 
         if use_best_fit_feature:
             if one_hot:

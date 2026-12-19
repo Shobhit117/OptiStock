@@ -568,7 +568,7 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                     a_y, a_pred, a_w, a_X["horizon"].to_numpy(), a_r, stack_spec.target_offsets, zero_truncated=False
                 )
             else:
-                y_bin_tr = (y_tr > 0).astype(np.int64)
+                y_bin_tr = (y_tr >= 0.5).astype(np.int64)
                 if y_bin_tr.min() == y_bin_tr.max():
                     consts["pi"] = float(y_bin_tr[0]) if len(y_bin_tr) else 0.0
                 else:
@@ -578,14 +578,14 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                         y_bin_tr,
                         w_tr,
                         X_va if has_val else None,
-                        (y_va > 0).astype(np.int64) if has_val else None,
+                        (y_va >= 0.5).astype(np.int64) if has_val else None,
                         w_va,
                         s_num,
                         s_cat,
                         self.catboost_params,
                     )
-                pos_tr = y_tr > 0
-                pos_va = (y_va > 0) if has_val else np.zeros(0, dtype=bool)
+                pos_tr = y_tr >= 1.0 - 1e-6
+                pos_va = (y_va >= 1.0 - 1e-6) if has_val else np.zeros(0, dtype=bool)
                 if int(pos_tr.sum()) < 20:
                     consts["pos_mean"] = float(np.mean(y_tr[pos_tr])) if pos_tr.any() else 1.0
                     m_pos = None

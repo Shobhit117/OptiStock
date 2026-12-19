@@ -1098,10 +1098,15 @@ class XGBoostCountForecaster(ProbabilisticForecaster):
                     a_y, a_pred, a_w, a_X["horizon"].to_numpy(), a_r, stack_spec.target_offsets, zero_truncated=False
                 )
             else:
-                y_bin_tr = (y_tr > 0).astype(np.float32)
+                y_bin_tr = np.where(y_tr >= 1.0, 1.0, np.clip(y_tr, 0.0, 1.0)).astype(np.float32)
                 if len(y_bin_tr) == 0 or float(y_bin_tr.min()) == float(y_bin_tr.max()):
                     consts["pi"] = float(y_bin_tr[0]) if len(y_bin_tr) else 0.0
                 else:
+                    y_bin_va = (
+                        np.where(y_va >= 1.0, 1.0, np.clip(y_va, 0.0, 1.0)).astype(np.float32)
+                        if (has_val and y_va is not None)
+                        else None
+                    )
                     stages["zero"] = _fit_xgboost_stage(
                         stage="zero",
                         objective="binary:logistic",
@@ -1109,7 +1114,7 @@ class XGBoostCountForecaster(ProbabilisticForecaster):
                         y_tr=y_bin_tr,
                         w_tr=w_tr,
                         X_va=X_va if has_val else None,
-                        y_va=(y_va > 0).astype(np.float32) if (has_val and y_va is not None) else None,
+                        y_va=y_bin_va,
                         w_va=w_va if has_val else None,
                         num_cols=s_num,
                         cat_cols=s_cat,
@@ -1118,8 +1123,8 @@ class XGBoostCountForecaster(ProbabilisticForecaster):
                         anchor_is_log1p=anchor_is_log1p,
                     )
 
-                pos_tr = y_tr > 0
-                pos_va = (y_va > 0) if (has_val and y_va is not None) else np.zeros(0, dtype=bool)
+                pos_tr = y_tr >= 1.0 - 1e-6
+                pos_va = (y_va >= 1.0 - 1e-6) if (has_val and y_va is not None) else np.zeros(0, dtype=bool)
                 if int(pos_tr.sum()) < 20:
                     w_pos_tr = w_tr[pos_tr] if (w_tr is not None and pos_tr.any()) else None
                     if pos_tr.any():
