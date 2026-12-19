@@ -34,6 +34,7 @@ Where this module is used
 Called by :func:`opti_stock.inventory.simulation.resolve_target_inventory` when
 ``policy="newsvendor"`` (and by ``scripts/run_m5_pipeline.py``).
 """
+from collections.abc import Sequence
 from dataclasses import dataclass
 import logging
 import math
@@ -44,18 +45,59 @@ import numpy as np
 import pandas as pd
 from numba import njit, prange
 from numba.typed import List as NumbaList
+from scipy import optimize, sparse
+
 from opti_stock.distributions.discrete import DiscreteDistribution, PredictiveDistribution
 from opti_stock.ddlt import (
+    DDLTCalculator,
+    DEFAULT_SUPPORT_TOL,
     _batch_pmf_quantiles_numba,
     _batch_pmf_quantiles_round_numba,
     _pmf_quantile_round_scalar_numba,
     _pmf_quantile_scalar_numba,
+    _quantiles_to_pmf_numba,
 )
 
 logger = logging.getLogger(__name__)
 
 _INV_SQRT2 = 0.70710678118654752440
 _SQRT_2PI = 2.50662827463100050242
+_INV_SQRT_PI = 0.56418958354775628695
+
+
+@njit(cache=True)
+def _std_norm_cdf_numba(z: float) -> float:
+    """Cancellation-free standard normal CDF ``Phi(z)``."""
+    return 0.5 * math.erfc(-z * _INV_SQRT2)
+
+
+@njit(cache=True)
+def _std_norm_pdf_numba(z: float) -> float:
+    """Standard normal density ``phi(z)`` without underflow issues."""
+    if abs(z) > 38.5:
+        return 0.0
+    return math.exp(-0.5 * z * z) / _SQRT_2PI
+
+
+@njit(cache=True)
+def _std_norm_loss_g_numba(z: float) -> float:
+    """
+    Standard normal upper/lower partial expectation ``G(z) = z * Phi(z) + phi(z) = E[(z - Z)^+]``
+    for ``Z ~ N(0, 1)``, using an asymptotic Mills-ratio expansion for ``z < -8`` to avoid
+    catastrophic cancellation in the far left tail.
+    """
+    if z < -38.5:
+        return 0.0
+    if z < -8.0:
+        t = -z
+        inv_t2 = 1.0 / (t * t)
+        poly = inv_t2 * (1.0 - inv_t2 * (3.0 - inv_t2 * (15.0 - 105.0 * inv_t2)))
+        val = _std_norm_pdf_numba(t) * poly
+        return val if val > 0.0 else 0.0
+    if z > 38.5:
+        return z
+    val = z * _std_norm_cdf_numba(z) + _std_norm_pdf_numba(z)
+    return val if val > 0.0 else 0.0
 
 
 @njit(cache=True)
@@ -1023,3 +1065,2941 @@ def _solve_multi_product_newsvendor_kings(
     )
     result_df[out_col_name] = inv
     return result_df
+
+
+# ======================================================================================
+# Generalized Multi-Constraint Newsvendor Solver (A x <= b, x >= x_min, Case Packs,
+# Shelf-Life Perishability, CLT Shelf-Life Demand, Hybrid HiGHS + Numba Lagrangian)
+# ======================================================================================
+
+_SLOT_NONE = 0
+_SLOT_DISCRETE = 1
+_SLOT_GAUSSIAN = 2
+_SLOT_KNOTS = 3
+
+
+class GaussianDemandDistribution(PredictiveDistribution):
+    """
+    Zero-rectified Gaussian predictive distribution ``D_+ = max(0, N(mu, sigma^2))``.
+
+    Why it is needed
+    ----------------
+    1. **Central Limit Theorem (CLT) shelf-life demand**: When an item's shelf life ``L`` is
+       long (``L >= clt_threshold``, e.g. 30–365 periods), convolving ``L`` discrete PMFs is
+       unnecessary; summing the ``L`` period means and variances produces a ``GaussianDemandDistribution``
+       in ``O(1)`` time whose expected spoilage ``E[(x - D_+)^+]`` evaluates analytically in ``O(1)``.
+    2. **Standalone Gaussian newsvendor**: Allows callers of :func:`solve_constrained_newsvendor`
+       to pass normal demand forecasts directly as first-class :class:`PredictiveDistribution` objects.
+    """
+
+    def __init__(self, mu: float, sigma: float):
+        mu_f = float(mu)
+        sig_f = float(sigma)
+        if not math.isfinite(mu_f) or not math.isfinite(sig_f):
+            raise ValueError(f"mu and sigma must be finite, got mu={mu!r}, sigma={sigma!r}.")
+        if sig_f < 0.0:
+            raise ValueError(f"sigma must be non-negative, got {sigma!r}.")
+        self.mu = mu_f
+        self.sigma = sig_f
+        self._g0 = float(_std_norm_loss_g_numba(-mu_f / sig_f)) if sig_f > 1e-12 else 0.0
+
+    def __repr__(self) -> str:
+        return f"GaussianDemandDistribution(mu={self.mu:.4f}, sigma={self.sigma:.4f})"
+
+    def mean(self) -> float:
+        """Analytical expected value ``E[max(0, N(mu, sigma^2))]``."""
+        if self.sigma <= 1e-12:
+            return max(0.0, self.mu)
+        return float(self.mu + self.sigma * self._g0)
+
+    def variance(self) -> float:
+        """Analytical variance ``Var(max(0, N(mu, sigma^2)))``."""
+        if self.sigma <= 1e-12:
+            return 0.0
+        alpha0 = -self.mu / self.sigma
+        p_pos = float(_std_norm_cdf_numba(-alpha0))
+        phi0 = float(_std_norm_pdf_numba(alpha0))
+        e_x2 = (self.mu * self.mu + self.sigma * self.sigma) * p_pos + self.mu * self.sigma * phi0
+        m = self.mean()
+        return float(max(0.0, e_x2 - m * m))
+
+    def quantile(self, q: list | np.ndarray | float) -> np.ndarray:
+        """Evaluate ``F_{D_+}^{-1}(q) = max(0, mu + sigma * Phi^{-1}(q))``."""
+        q_arr = np.atleast_1d(np.asarray(q, dtype=np.float64))
+        if np.any((q_arr < 0.0) | (q_arr > 1.0)):
+            raise ValueError("Quantiles must lie between 0 and 1.")
+        out = np.empty(q_arr.shape, dtype=np.float64)
+        flat_q = q_arr.ravel()
+        flat_out = out.ravel()
+        for idx in range(len(flat_q)):
+            qi = float(flat_q[idx])
+            if qi <= 0.0:
+                flat_out[idx] = 0.0
+            elif self.sigma <= 1e-12:
+                flat_out[idx] = max(0.0, self.mu)
+            elif qi >= 1.0:
+                flat_out[idx] = np.inf
+            else:
+                val = self.mu + self.sigma * float(_ndtri_scalar_numba(qi))
+                flat_out[idx] = val if val > 0.0 else 0.0
+        return out
+
+    def cdf_at(self, x: list | np.ndarray | float) -> np.ndarray:
+        """Evaluate ``P(D_+ <= x)`` at one or more values ``x``."""
+        x_arr = np.atleast_1d(np.asarray(x, dtype=np.float64))
+        out = np.empty(x_arr.shape, dtype=np.float64)
+        flat_x = x_arr.ravel()
+        flat_out = out.ravel()
+        for idx in range(len(flat_x)):
+            xi = float(flat_x[idx])
+            if xi < 0.0:
+                flat_out[idx] = 0.0
+            elif self.sigma <= 1e-12:
+                flat_out[idx] = 1.0 if xi >= max(0.0, self.mu) else 0.0
+            else:
+                flat_out[idx] = float(_std_norm_cdf_numba((xi - self.mu) / self.sigma))
+        return out
+
+    def expected_excess(self, x: float) -> float:
+        """Analytical expected excess ``E[(x - D_+)^+]`` for ``x >= 0``."""
+        xf = float(x)
+        if xf <= 0.0:
+            return 0.0
+        if self.sigma <= 1e-12:
+            return max(0.0, xf - max(0.0, self.mu))
+        gz = float(_std_norm_loss_g_numba((xf - self.mu) / self.sigma))
+        return float(self.sigma * max(0.0, gz - self._g0))
+
+    def crps(self, y: float | list | np.ndarray) -> float | np.ndarray:
+        """Closed-form censored-Gaussian CRPS (Thorarinsdottir & Gneiting, 2010) at threshold 0."""
+        single = np.ndim(y) == 0
+        y_arr = np.atleast_1d(np.asarray(y, dtype=np.float64))
+        out = np.empty(len(y_arr), dtype=np.float64)
+        if self.sigma <= 1e-12:
+            m0 = max(0.0, self.mu)
+            out[:] = np.abs(y_arr - m0)
+            return float(out[0]) if single else out
+
+        c = -self.mu / self.sigma
+        phi_c = float(_std_norm_pdf_numba(c))
+        cdf_c = float(_std_norm_cdf_numba(c))
+        cdf_sqrt2_neg_c = float(_std_norm_cdf_numba(-math.sqrt(2.0) * c))
+        const_tail = _INV_SQRT_PI * cdf_sqrt2_neg_c + c * (cdf_c * cdf_c) + 2.0 * cdf_c * phi_c
+
+        for idx in range(len(y_arr)):
+            yi = float(y_arr[idx])
+            y_pos = yi if yi >= 0.0 else 0.0
+            z = (y_pos - self.mu) / self.sigma
+            cdf_z = float(_std_norm_cdf_numba(z))
+            phi_z = float(_std_norm_pdf_numba(z))
+            score = self.sigma * (z * (2.0 * cdf_z - 1.0) + 2.0 * phi_z - const_tail)
+            if yi < 0.0:
+                score += -yi
+            out[idx] = max(0.0, score)
+        return float(out[0]) if single else out
+
+    def sample(self, size: int = 1, rng: np.random.Generator | int | None = None) -> np.ndarray:
+        """Draw ``size`` samples from ``max(0, N(mu, sigma^2))``."""
+        gen = rng if isinstance(rng, np.random.Generator) else np.random.default_rng(rng)
+        if self.sigma <= 1e-12:
+            return np.full(int(size), max(0.0, self.mu), dtype=np.float64)
+        return np.maximum(0.0, gen.normal(loc=self.mu, scale=self.sigma, size=int(size)))
+
+
+def _convolve_discrete_power(dist: DiscreteDistribution, n_copies: int) -> DiscreteDistribution:
+    """Compute the ``n_copies``-fold convolution of ``dist`` in ``O(log n_copies)`` steps."""
+    if n_copies <= 0:
+        return DiscreteDistribution(np.array([1.0], dtype=np.float64), min_value=0)
+    if n_copies == 1:
+        return dist.copy()
+    result: DiscreteDistribution | None = None
+    base = dist
+    rem = int(n_copies)
+    while rem > 0:
+        if rem & 1:
+            result = base.copy() if result is None else (result + base)
+        rem >>= 1
+        if rem > 0:
+            base = base + base
+    assert result is not None
+    return result
+
+
+def _coerce_to_discrete_for_conv(dist: PredictiveDistribution, tol: float = DEFAULT_SUPPORT_TOL) -> DiscreteDistribution | None:
+    """Convert ``dist`` to :class:`DiscreteDistribution` if exact discrete convolution is supported."""
+    if isinstance(dist, DiscreteDistribution):
+        return dist
+    to_disc = getattr(dist, "to_discrete", None)
+    if callable(to_disc):
+        return to_disc()
+    return None
+
+
+def build_shelf_life_distribution(
+    period_distributions: PredictiveDistribution | Sequence[PredictiveDistribution],
+    shelf_life: int | float | None,
+    *,
+    fallback_distribution: PredictiveDistribution | None = None,
+    clt_threshold: int = 30,
+    tol: float = DEFAULT_SUPPORT_TOL,
+) -> PredictiveDistribution | None:
+    """
+    Construct the **Demand During Shelf Life** distribution ``D^{(L)} = sum_{t=0}^{L-1} D_t``
+    over ``L = shelf_life`` periods.
+
+    Strategy
+    --------
+    - If ``shelf_life`` is ``None``, ``NaN``, ``<= 0``, or ``+inf``, returns ``None`` (non-perishable).
+    - If ``1 <= L < clt_threshold`` and all active period/fallback distributions support discrete
+      convolution (:class:`DiscreteDistribution` or :class:`ContinuousQuantileDistribution`),
+      convolves the first ``min(H, L)`` horizon distributions and, when ``L > H``, adds the
+      ``(L - H)``-fold binary-exponentiated convolution of ``fallback_distribution``.
+    - If ``L >= clt_threshold`` (or any component distribution is continuous without discrete PMF
+      conversion, such as :class:`GaussianDemandDistribution`), returns the ``O(1)`` Central Limit
+      Theorem approximation :class:`GaussianDemandDistribution` matching the exact sum of means
+      and variances across all ``L`` periods.
+    """
+    if shelf_life is None:
+        return None
+    sl_f = float(shelf_life)
+    if math.isnan(sl_f) or math.isinf(sl_f) or sl_f <= 0.0:
+        return None
+    L = int(round(sl_f))
+    if L <= 0:
+        return None
+    if int(clt_threshold) < 1:
+        raise ValueError(f"clt_threshold must be >= 1, got {clt_threshold!r}.")
+
+    if isinstance(period_distributions, PredictiveDistribution):
+        horizons = [period_distributions]
+        fb = period_distributions if fallback_distribution is None else fallback_distribution
+    else:
+        horizons = list(period_distributions)
+        if len(horizons) == 0:
+            raise ValueError("period_distributions must contain at least one distribution.")
+        fb = fallback_distribution
+        if fb is None and len(horizons) == 1:
+            fb = horizons[0]
+
+    H = len(horizons)
+    if L > H and fb is None:
+        raise ValueError(
+            f"shelf_life ({L}) exceeds forecast horizon ({H}), and no 'fallback_distribution' was provided."
+        )
+
+    n_explicit = min(H, L)
+    n_extra = max(0, L - H)
+
+    use_clt = L >= int(clt_threshold)
+    disc_horizons: list[DiscreteDistribution] = []
+    disc_fb: DiscreteDistribution | None = None
+    if not use_clt:
+        for h in range(n_explicit):
+            dh = _coerce_to_discrete_for_conv(horizons[h], tol=tol)
+            if dh is None:
+                use_clt = True
+                break
+            disc_horizons.append(dh)
+        if not use_clt and n_extra > 0:
+            assert fb is not None
+            disc_fb = _coerce_to_discrete_for_conv(fb, tol=tol)
+            if disc_fb is None:
+                use_clt = True
+
+    if use_clt:
+        mu_sum = 0.0
+        var_sum = 0.0
+        for h in range(n_explicit):
+            mu_sum += float(horizons[h].mean())
+            var_sum += max(0.0, float(horizons[h].variance()))
+        if n_extra > 0:
+            assert fb is not None
+            mu_sum += n_extra * float(fb.mean())
+            var_sum += n_extra * max(0.0, float(fb.variance()))
+        return GaussianDemandDistribution(mu=max(0.0, mu_sum), sigma=math.sqrt(max(0.0, var_sum)))
+
+    acc = disc_horizons[0].copy()
+    for h in range(1, n_explicit):
+        acc = acc + disc_horizons[h]
+    if n_extra > 0:
+        assert disc_fb is not None
+        acc = acc + _convolve_discrete_power(disc_fb, n_extra)
+    return acc
+
+
+@njit(cache=True)
+def _hurdle_glm_single_moments_numba(
+    mu: float,
+    alpha: float,
+    use_hurdle: bool,
+    pi: float,
+    lam: float,
+) -> tuple[float, float]:
+    """Exact single-period ``(mean, variance)`` for Poisson/NB2 or Hurdle Poisson/NB2."""
+    if not use_hurdle or math.isnan(pi):
+        m = mu if mu > 0.0 else 0.0
+        if m <= 0.0:
+            return 0.0, 0.0
+        a = alpha if (not math.isnan(alpha) and alpha > 0.0) else 0.0
+        return m, m * (1.0 + a * m)
+
+    if not (pi > 0.0):
+        return 0.0, 0.0
+    p_pos = pi if pi <= 1.0 else 1.0
+    if not (lam > 1e-12):
+        return p_pos, p_pos * (1.0 - p_pos)
+
+    a = alpha if (not math.isnan(alpha) and alpha > 0.0) else 0.0
+    if a > 0.0:
+        n_nb = 1.0 / a
+        p_nb = 1.0 / (1.0 + lam * a)
+        p0 = math.exp(n_nb * math.log(p_nb))
+    else:
+        p0 = math.exp(-lam)
+
+    one_minus_p0 = 1.0 - p0
+    if one_minus_p0 <= 1e-15:
+        return p_pos, p_pos * (1.0 - p_pos)
+
+    scale = p_pos / one_minus_p0
+    mean_y = scale * lam
+    e_base_sq = lam * (1.0 + a * lam) + lam * lam
+    e_y_sq = scale * e_base_sq
+    var_y = e_y_sq - mean_y * mean_y
+    return mean_y, (var_y if var_y > 0.0 else 0.0)
+
+
+@njit(parallel=True, cache=True)
+def _quantiles_to_moments_3d_numba(
+    levels: np.ndarray,
+    q_matrix: np.ndarray,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute exact discrete reconstructed ``(mean, var)`` for ``q_matrix`` of shape ``(R, H, K)``."""
+    n_rows, horizon, _ = q_matrix.shape
+    means = np.empty((n_rows, horizon), dtype=np.float64)
+    variances = np.empty((n_rows, horizon), dtype=np.float64)
+    for r in prange(n_rows):
+        for h in range(horizon):
+            pmf, min_val = _quantiles_to_pmf_numba(levels, q_matrix[r, h], tol, -1)
+            m = 0.0
+            for j in range(len(pmf)):
+                m += (min_val + j) * pmf[j]
+            v = 0.0
+            for j in range(len(pmf)):
+                diff = (min_val + j) - m
+                v += diff * diff * pmf[j]
+            means[r, h] = m
+            variances[r, h] = v
+    return means, variances
+
+
+def _resolve_shelf_life_array(
+    df: pd.DataFrame,
+    shelf_life: int | float | str | Sequence[float | int | None] | np.ndarray | None,
+) -> np.ndarray:
+    """Resolve per-row integer shelf life ``L_i`` (``0`` denotes non-perishable)."""
+    n = len(df)
+    if shelf_life is None:
+        return np.zeros(n, dtype=np.int64)
+    if isinstance(shelf_life, str):
+        if shelf_life not in df.columns:
+            raise ValueError(f"shelf_life column {shelf_life!r} not found in DataFrame.")
+        raw = pd.to_numeric(df[shelf_life], errors="coerce").to_numpy(dtype=np.float64)
+    elif np.ndim(shelf_life) == 0:
+        raw = np.full(n, float(shelf_life), dtype=np.float64)  # type: ignore[arg-type]
+    else:
+        arr = np.asarray(shelf_life, dtype=object)
+        if len(arr) != n:
+            raise ValueError(f"shelf_life length mismatch: expected {n}, got {len(arr)}.")
+        raw = pd.to_numeric(pd.Series(arr), errors="coerce").to_numpy(dtype=np.float64)
+
+    out = np.zeros(n, dtype=np.int64)
+    for i in range(n):
+        v = raw[i]
+        if math.isfinite(v) and v > 0.0:
+            out[i] = int(round(v))
+    return out
+
+
+def _fallback_moments_for_rows(df: pd.DataFrame, tol: float) -> tuple[np.ndarray, np.ndarray]:
+    """Cached exact analytical ``(mean, variance)`` of each row's historical ``best_fit`` fallback."""
+    from opti_stock.distributions.discrete import SUPPORTED_DISTRS
+
+    cols = ["best_fit", "distr_param_0", "distr_param_1", "distr_param_2"]
+    if "best_fit" not in df.columns:
+        raise ValueError(
+            "Shelf life exceeds forecast horizon, and fallback column 'best_fit' is missing from DataFrame."
+        )
+    present = [c for c in cols if c in df.columns]
+    vals = df[present].to_numpy(dtype=object)
+    cache: dict[tuple, tuple[float, float]] = {}
+    mu_fb = np.empty(len(df), dtype=np.float64)
+    var_fb = np.empty(len(df), dtype=np.float64)
+    for i, row in enumerate(vals):
+        key = tuple(None if pd.isna(v) else v for v in row)
+        hit = cache.get(key)
+        if hit is None:
+            if key[0] is None:
+                raise ValueError(
+                    f"Row {i} has shelf life exceeding forecast horizon, but 'best_fit' is missing/NaN."
+                )
+            d_name = str(key[0])
+            params = tuple(float(v) for v in key[1:] if v is not None)
+            if d_name == "hurdle_poisson":
+                loc_v = params[2] if len(params) >= 3 else 0.0
+                m_h, v_h = _hurdle_glm_single_moments_numba(0.0, 0.0, True, params[0], params[1])
+                hit = (max(0.0, float(loc_v + m_h)), max(0.0, float(v_h)))
+            elif d_name == "hurdle_nbinom":
+                loc_v = params[3] if len(params) >= 4 else 0.0
+                m_h, v_h = _hurdle_glm_single_moments_numba(0.0, params[2], True, params[0], params[1])
+                hit = (max(0.0, float(loc_v + m_h)), max(0.0, float(v_h)))
+            elif d_name in SUPPORTED_DISTRS and hasattr(SUPPORTED_DISTRS[d_name], "stats"):
+                m_s, v_s = SUPPORTED_DISTRS[d_name].stats(*params, moments="mv")
+                hit = (max(0.0, float(m_s)), max(0.0, float(v_s)))
+            else:
+                d = DiscreteDistribution.from_parametric(d_name, params, tol=tol)
+                hit = (float(d.mean()), max(0.0, float(d.variance())))
+            cache[key] = hit
+        mu_fb[i] = hit[0]
+        var_fb[i] = hit[1]
+    return mu_fb, var_fb
+
+
+def compute_shelf_life_demand(
+    df: pd.DataFrame,
+    shelf_life: int | float | str | Sequence[float | int | None] | np.ndarray | None,
+    *,
+    forecaster: Any | None = None,
+    target_cols: list[str] | None = None,
+    quantiles: Sequence[float] | np.ndarray | None = None,
+    clt_threshold: int = 30,
+    out_col: str = "shelf_life_distribution",
+    period_dist_col: str | None = None,
+    tol: float = DEFAULT_SUPPORT_TOL,
+) -> pd.DataFrame:
+    """
+    Attach per-row **Demand During Shelf Life** distributions ``D_i^{(L_i)}`` to ``df[out_col]``.
+
+    How it works
+    ------------
+    1. Rows with non-positive / ``None`` / ``NaN`` / ``+inf`` shelf life receive ``None`` (non-perishable).
+    2. Rows with ``1 <= L_i < clt_threshold`` use exact discrete convolution over the forecast
+       horizons ``0 .. min(H, L_i) - 1`` plus ``max(0, L_i - H)`` copies of the SKU's historical
+       ``best_fit`` fallback distribution (via :class:`DDLTCalculator` with ``cycle_time=0`` for
+       multi-horizon GLM/Hurdle/Quantile columns, or :func:`build_shelf_life_distribution`).
+    3. Rows with ``L_i >= clt_threshold`` use the ``O(1)`` Central Limit Theorem approximation
+       (:class:`GaussianDemandDistribution`), summing exact horizon means/variances and
+       ``(L_i - H) * (mu_best_fit, var_best_fit)`` without running ``L_i``-fold convolutions.
+    """
+    if int(clt_threshold) < 1:
+        raise ValueError(f"clt_threshold must be >= 1, got {clt_threshold!r}.")
+
+    result = df.copy()
+    n_rows = len(result)
+    if n_rows == 0:
+        result[out_col] = pd.Series(dtype=object)
+        return result
+
+    sl_arr = _resolve_shelf_life_array(result, shelf_life)
+    out_list: list[PredictiveDistribution | None] = [None] * n_rows
+    if not np.any(sl_arr > 0):
+        result[out_col] = out_list
+        return result
+
+    # 1. Discover forecast schema from `forecaster`, `df.attrs["forecast_schema"]`, or column names:
+    if target_cols is None:
+        if forecaster is not None and hasattr(forecaster, "target_cols") and forecaster.target_cols:
+            target_cols = list(forecaster.target_cols)
+        else:
+            schema = result.attrs.get("forecast_schema")
+            if schema is not None and getattr(schema, "target_cols", None):
+                target_cols = list(schema.target_cols)
+            else:
+                mu_cands = [
+                    c[:-3]
+                    for c in result.columns
+                    if c.startswith("target_t_plus_") and c.endswith("_mu")
+                ]
+                if mu_cands:
+                    mu_cands.sort(key=lambda s: int(s.split("target_t_plus_")[1]))
+                    target_cols = mu_cands
+                else:
+                    q_prefixes: set[str] = set()
+                    for c in result.columns:
+                        if c.startswith("target_t_plus_") and "_q0." in c:
+                            q_prefixes.add(c.split("_q")[0])
+                    if q_prefixes:
+                        target_cols = sorted(
+                            q_prefixes, key=lambda s: int(s.split("target_t_plus_")[1])
+                        )
+
+    if quantiles is None:
+        if forecaster is not None and getattr(forecaster, "quantiles", None) is not None:
+            quantiles = list(forecaster.quantiles)
+        else:
+            schema = result.attrs.get("forecast_schema")
+            if schema is not None and getattr(schema, "quantiles", None):
+                quantiles = list(schema.quantiles)
+            elif target_cols:
+                t0_pref = f"{target_cols[0]}_q"
+                q_found = [
+                    float(c[len(t0_pref) :])
+                    for c in result.columns
+                    if c.startswith(t0_pref)
+                ]
+                if len(q_found) >= 2:
+                    quantiles = sorted(q_found)
+
+    has_glm = bool(
+        target_cols
+        and all(f"{t}_mu" in result.columns and f"{t}_alpha" in result.columns for t in target_cols)
+    )
+    has_quantiles = bool(
+        not has_glm
+        and target_cols
+        and quantiles is not None
+        and len(quantiles) >= 2
+    )
+
+    active_mask = sl_arr > 0
+    conv_mask = active_mask & (sl_arr < int(clt_threshold))
+    clt_mask = active_mask & (sl_arr >= int(clt_threshold))
+
+    if has_glm:
+        assert target_cols is not None
+        H = len(target_cols)
+        mu_cols = [f"{t}_mu" for t in target_cols]
+        alpha_cols = [f"{t}_alpha" for t in target_cols]
+        pi_cols = [f"{t}_pi" for t in target_cols]
+        lam_cols = [f"{t}_lambda" for t in target_cols]
+        use_hurdle = all(c in result.columns for c in pi_cols + lam_cols) and not bool(
+            result[lam_cols].isna().all().all()
+        )
+        dummy_lt = DiscreteDistribution(np.array([1.0], dtype=np.float64), min_value=1)
+        calc = DDLTCalculator(dummy_lt, cycle_time=0, tol=tol)
+        for L_val in np.unique(sl_arr[conv_mask]):
+            pos_idx = np.flatnonzero(sl_arr == L_val)
+            sub = result.iloc[pos_idx].copy()
+            if int(L_val) > H and "best_fit" in sub.columns:
+                for p_col in ("distr_param_0", "distr_param_1", "distr_param_2"):
+                    if p_col not in sub.columns:
+                        sub[p_col] = np.nan
+            lt_det = DiscreteDistribution(np.array([1.0], dtype=np.float64), min_value=int(L_val))
+            conv_df = calc.from_glm_group(
+                sub,
+                lead_time=lt_det,
+                target_cols=target_cols,
+                glm_mu_cols=mu_cols,
+                glm_alpha_cols=alpha_cols,
+                glm_pi_cols=pi_cols if use_hurdle else None,
+                glm_lambda_cols=lam_cols if use_hurdle else None,
+                use_hurdle=use_hurdle,
+                return_distribution=True,
+                pred_first_period=False,
+            )
+            dists = conv_df["demand_distribution"].tolist()
+            for k_pos, d_obj in zip(pos_idx, dists):
+                out_list[int(k_pos)] = d_obj
+
+        if np.any(clt_mask):
+            clt_pos = np.flatnonzero(clt_mask)
+            sub_clt = result.iloc[clt_pos]
+            mu_mat = sub_clt[mu_cols].to_numpy(dtype=np.float64)
+            al_mat = sub_clt[alpha_cols].to_numpy(dtype=np.float64)
+            pi_mat = sub_clt[pi_cols].to_numpy(dtype=np.float64) if use_hurdle else np.empty((0, 0))
+            la_mat = sub_clt[lam_cols].to_numpy(dtype=np.float64) if use_hurdle else np.empty((0, 0))
+            needs_fb = bool(np.max(sl_arr[clt_pos]) > H)
+            if needs_fb:
+                fb_mu, fb_var = _fallback_moments_for_rows(sub_clt, tol=tol)
+            else:
+                fb_mu = np.zeros(len(clt_pos), dtype=np.float64)
+                fb_var = np.zeros(len(clt_pos), dtype=np.float64)
+
+            for r_local, r_global in enumerate(clt_pos):
+                L_i = int(sl_arr[r_global])
+                n_exp = min(H, L_i)
+                m_tot = 0.0
+                v_tot = 0.0
+                for h in range(n_exp):
+                    pi_v = float(pi_mat[r_local, h]) if use_hurdle else np.nan
+                    la_v = float(la_mat[r_local, h]) if use_hurdle else 0.0
+                    mh, vh = _hurdle_glm_single_moments_numba(
+                        float(mu_mat[r_local, h]),
+                        float(al_mat[r_local, h]),
+                        use_hurdle,
+                        pi_v,
+                        la_v,
+                    )
+                    m_tot += mh
+                    v_tot += vh
+                if L_i > H:
+                    extra = L_i - H
+                    m_tot += extra * float(fb_mu[r_local])
+                    v_tot += extra * float(fb_var[r_local])
+                out_list[int(r_global)] = GaussianDemandDistribution(
+                    mu=max(0.0, m_tot), sigma=math.sqrt(max(0.0, v_tot))
+                )
+
+        result[out_col] = out_list
+        return result
+
+    if has_quantiles:
+        from opti_stock.distributions.quantile import validate_quantile_levels
+        from opti_stock.models.contracts import quantile_col_name
+
+        assert target_cols is not None and quantiles is not None
+        levels = validate_quantile_levels(list(quantiles))
+        H = len(target_cols)
+        dummy_lt = DiscreteDistribution(np.array([1.0], dtype=np.float64), min_value=1)
+        calc = DDLTCalculator(dummy_lt, cycle_time=0, tol=tol)
+        for L_val in np.unique(sl_arr[conv_mask]):
+            pos_idx = np.flatnonzero(sl_arr == L_val)
+            sub = result.iloc[pos_idx].copy()
+            if int(L_val) > H and "best_fit" in sub.columns:
+                for p_col in ("distr_param_0", "distr_param_1", "distr_param_2"):
+                    if p_col not in sub.columns:
+                        sub[p_col] = np.nan
+            lt_det = DiscreteDistribution(np.array([1.0], dtype=np.float64), min_value=int(L_val))
+            conv_df = calc.from_quantiles_group(
+                sub,
+                lead_time=lt_det,
+                target_cols=target_cols,
+                quantiles=levels,
+                return_distribution=True,
+                pred_first_period=False,
+            )
+            dists = conv_df["demand_distribution"].tolist()
+            for k_pos, d_obj in zip(pos_idx, dists):
+                out_list[int(k_pos)] = d_obj
+
+        if np.any(clt_mask):
+            clt_pos = np.flatnonzero(clt_mask)
+            sub_clt = result.iloc[clt_pos]
+            q_cols = [quantile_col_name(t, q) for t in target_cols for q in levels]
+            q_mat = np.ascontiguousarray(
+                sub_clt[q_cols].to_numpy(dtype=np.float64).reshape(len(clt_pos), H, len(levels))
+            )
+            h_means, h_vars = _quantiles_to_moments_3d_numba(levels, q_mat, float(tol))
+            needs_fb = bool(np.max(sl_arr[clt_pos]) > H)
+            if needs_fb:
+                fb_mu, fb_var = _fallback_moments_for_rows(sub_clt, tol=tol)
+            else:
+                fb_mu = np.zeros(len(clt_pos), dtype=np.float64)
+                fb_var = np.zeros(len(clt_pos), dtype=np.float64)
+
+            for r_local, r_global in enumerate(clt_pos):
+                L_i = int(sl_arr[r_global])
+                n_exp = min(H, L_i)
+                m_tot = float(np.sum(h_means[r_local, :n_exp]))
+                v_tot = float(np.sum(h_vars[r_local, :n_exp]))
+                if L_i > H:
+                    extra = L_i - H
+                    m_tot += extra * float(fb_mu[r_local])
+                    v_tot += extra * float(fb_var[r_local])
+                out_list[int(r_global)] = GaussianDemandDistribution(
+                    mu=max(0.0, m_tot), sigma=math.sqrt(max(0.0, v_tot))
+                )
+
+        result[out_col] = out_list
+        return result
+
+    # 2. Fallback: explicit per-period distribution column or historical `best_fit` parameters:
+    eff_pcol = period_dist_col
+    if eff_pcol is None and "period_distribution" in result.columns:
+        eff_pcol = "period_distribution"
+
+    if eff_pcol is not None:
+        if eff_pcol not in result.columns:
+            raise ValueError(f"period_dist_col {eff_pcol!r} not found in DataFrame.")
+        p_dists = result[eff_pcol].tolist()
+        for idx in np.flatnonzero(active_mask):
+            i = int(idx)
+            out_list[i] = build_shelf_life_distribution(
+                p_dists[i],
+                int(sl_arr[i]),
+                clt_threshold=clt_threshold,
+                tol=tol,
+            )
+        result[out_col] = out_list
+        return result
+
+    if "best_fit" in result.columns:
+        cols = [c for c in ("best_fit", "distr_param_0", "distr_param_1", "distr_param_2") if c in result.columns]
+        vals = result[cols].to_numpy(dtype=object)
+        base_cache: dict[tuple, DiscreteDistribution] = {}
+        sl_cache: dict[tuple, PredictiveDistribution | None] = {}
+        for idx in np.flatnonzero(active_mask):
+            i = int(idx)
+            L_i = int(sl_arr[i])
+            key = tuple(None if pd.isna(v) else v for v in vals[i])
+            sl_key = (key, L_i)
+            if sl_key not in sl_cache:
+                base_d = base_cache.get(key)
+                if base_d is None:
+                    if key[0] is None:
+                        raise ValueError(f"Row {i} requires shelf-life demand, but 'best_fit' is NaN.")
+                    params = tuple(v for v in key[1:] if v is not None)
+                    base_d = DiscreteDistribution.from_parametric(str(key[0]), params, tol=tol)
+                    base_cache[key] = base_d
+                sl_cache[sl_key] = build_shelf_life_distribution(
+                    base_d, L_i, clt_threshold=clt_threshold, tol=tol
+                )
+            out_list[i] = sl_cache[sl_key]
+        result[out_col] = out_list
+        return result
+
+    raise ValueError(
+        "compute_shelf_life_demand requires multi-horizon GLM columns (<target>_mu/<target>_alpha), "
+        "quantile columns (<target>_q<tau>), 'period_dist_col', or historical 'best_fit' columns."
+    )
+
+
+@dataclass
+class NewsvendorResult:
+    """
+    Structured solution returned by :func:`solve_constrained_newsvendor`.
+
+    Attributes
+    ----------
+    x : np.ndarray
+        Optimal target inventory vector of length ``N`` (`int64` on integer/case-pack grids,
+        `float64` in continuous mode or `NaN` when ``is_feasible=False``).
+    status : {"optimal", "infeasible"}
+        Solver termination status.
+    is_feasible : bool
+        ``True`` if a solution satisfying ``A @ x <= b`` and ``x_min <= x <= x_max`` exists.
+    expected_cost : float
+        Total expected newsvendor underage + holding + overage/spoilage cost ``sum_i f_i(x_i)``
+        evaluated on the exact distributions (`NaN` if infeasible).
+    expected_profit : float
+        Total expected economic profit ``sum_i (p_i - c_i) E[D_i] - expected_cost`` (`NaN` if infeasible).
+    dual_variables : np.ndarray
+        Non-negative shadow-price vector ``lambda`` of length ``M`` associated with ``A @ x <= b``.
+    constraint_lhs : np.ndarray
+        Resource usage vector ``A @ x`` of length ``M`` (evaluated at ``x_lb`` when box-feasible
+        but capacity-infeasible, or ``NaN`` when box-infeasible).
+    constraint_slack : np.ndarray
+        Remaining capacity vector ``b - A @ x`` of length ``M``.
+    max_violation : float
+        ``max(0.0, max_m(A_m x - b_m))`` (strictly ``> 0`` when capacity-infeasible).
+    method_used : str
+        Algorithmic path executed (e.g. ``"unconstrained"``, ``"bisection_1d"``,
+        ``"hybrid_lp_lagrangian"``, ``"lagrangian"``, ``"highs_lp"``, ``"highs_milp"``).
+    message : str
+        Human-readable diagnostic summary.
+    """
+
+    x: np.ndarray
+    status: str
+    is_feasible: bool
+    expected_cost: float
+    dual_variables: np.ndarray
+    constraint_lhs: np.ndarray
+    constraint_slack: np.ndarray
+    max_violation: float
+    method_used: str
+    expected_profit: float = float("nan")
+    message: str = ""
+
+
+def _pack_distribution_slots(
+    dists: Sequence[PredictiveDistribution | tuple[float, float] | None],
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """
+    Pack a heterogeneous sequence of ``N`` :class:`PredictiveDistribution` objects (or ``None``)
+    into flat contiguous arrays for zero-overhead compiled Numba evaluation.
+    """
+    n = len(dists)
+    tags = np.zeros(n, dtype=np.int64)
+    means = np.zeros(n, dtype=np.float64)
+    q9995 = np.zeros(n, dtype=np.float64)
+
+    # Discrete CSR buffers:
+    disc_offsets = np.zeros(n, dtype=np.int64)
+    disc_lengths = np.zeros(n, dtype=np.int64)
+    disc_mins = np.zeros(n, dtype=np.int64)
+    disc_bins = np.ones(n, dtype=np.int64)
+    cdf_chunks: list[np.ndarray] = []
+    kpmf_chunks: list[np.ndarray] = []
+    disc_cursor = 0
+
+    # Gaussian buffers:
+    gauss_mu = np.zeros(n, dtype=np.float64)
+    gauss_sigma = np.zeros(n, dtype=np.float64)
+    gauss_g0 = np.zeros(n, dtype=np.float64)
+
+    # Continuous piecewise-linear CDF knot CSR buffers:
+    knot_offsets = np.zeros(n, dtype=np.int64)
+    knot_lengths = np.zeros(n, dtype=np.int64)
+    kx_chunks: list[np.ndarray] = []
+    kcdf_chunks: list[np.ndarray] = []
+    kint_chunks: list[np.ndarray] = []
+    knot_cursor = 0
+
+    for i, d in enumerate(dists):
+        if d is None:
+            tags[i] = _SLOT_NONE
+            continue
+
+        if isinstance(d, tuple) and len(d) == 2:
+            d = GaussianDemandDistribution(float(d[0]), float(d[1]))
+
+        if isinstance(d, DiscreteDistribution):
+            if d.min < 0:
+                raise ValueError(f"Demand distribution at index {i} has negative minimum support ({d.min}).")
+            tags[i] = _SLOT_DISCRETE
+            pmf = np.asarray(d.pmf, dtype=np.float64)
+            ln = len(pmf)
+            sup = int(d.min) + int(d.bin_size) * np.arange(ln, dtype=np.float64)
+            cdf = np.maximum.accumulate(np.cumsum(pmf))
+            if cdf[-1] > 0.0:
+                cdf = np.clip(cdf / cdf[-1], 0.0, 1.0)
+            kpmf = np.cumsum(sup * pmf)
+            means[i] = float(kpmf[-1])
+            q9995[i] = float(sup[-1])
+            disc_offsets[i] = disc_cursor
+            disc_lengths[i] = ln
+            disc_mins[i] = int(d.min)
+            disc_bins[i] = int(d.bin_size)
+            cdf_chunks.append(np.ascontiguousarray(cdf, dtype=np.float64))
+            kpmf_chunks.append(np.ascontiguousarray(kpmf, dtype=np.float64))
+            disc_cursor += ln
+        elif isinstance(d, GaussianDemandDistribution):
+            tags[i] = _SLOT_GAUSSIAN
+            gauss_mu[i] = float(d.mu)
+            gauss_sigma[i] = float(d.sigma)
+            gauss_g0[i] = float(d._g0)
+            means[i] = float(d.mean())
+            q9995[i] = float(np.atleast_1d(d.quantile(0.9995))[0])
+        elif isinstance(d, PredictiveDistribution):
+            tags[i] = _SLOT_KNOTS
+            knots_tau = getattr(d, "_knots_tau", None)
+            knots_q = getattr(d, "_knots_q", None)
+            theta = getattr(d, "theta", None)
+            tol_d = float(getattr(d, "tol", 1e-4))
+            if knots_tau is not None and knots_q is not None:
+                tau_last = float(knots_tau[-1])
+                if theta is not None and float(theta) > 0.0 and tol_d < 1.0 - tau_last:
+                    tail_taus = 1.0 - np.geomspace(1.0 - tau_last, tol_d, 33)[1:]
+                    u_grid = np.concatenate([knots_tau, tail_taus])
+                else:
+                    u_grid = np.asarray(knots_tau, dtype=np.float64)
+                x_raw = np.maximum(0.0, np.atleast_1d(d.quantile(u_grid)).astype(np.float64))
+                cdf_raw = np.clip(u_grid / max(1e-12, float(u_grid[-1])), 0.0, 1.0)
+            else:
+                u_grid = np.concatenate(
+                    [np.linspace(0.0, 0.95, 96, endpoint=False), np.linspace(0.95, 0.9995, 33)]
+                )
+                x_raw = np.maximum(0.0, np.atleast_1d(d.quantile(u_grid)).astype(np.float64))
+                cdf_raw = np.clip(np.atleast_1d(d.cdf_at(x_raw)).astype(np.float64), 0.0, 1.0)
+                cdf_raw[-1] = 1.0
+
+            # Deduplicate identical x knots keeping highest CDF (right-continuous CDF):
+            if x_raw[0] > 0.0:
+                x_raw = np.concatenate(([0.0], x_raw))
+                cdf_raw = np.concatenate(([0.0], cdf_raw))
+            kx_list = [float(x_raw[0])]
+            kc_list = [float(cdf_raw[0])]
+            for xi, ci in zip(x_raw[1:], cdf_raw[1:]):
+                xf = float(xi)
+                cf = max(kc_list[-1], float(ci))
+                if xf <= kx_list[-1] + 1e-12:
+                    kc_list[-1] = cf
+                else:
+                    kx_list.append(xf)
+                    kc_list.append(cf)
+            kc_list[-1] = 1.0
+            kx_arr = np.asarray(kx_list, dtype=np.float64)
+            kc_arr = np.asarray(kc_list, dtype=np.float64)
+            kint_arr = np.zeros(len(kx_arr), dtype=np.float64)
+            for j in range(len(kx_arr) - 1):
+                dx = kx_arr[j + 1] - kx_arr[j]
+                kint_arr[j + 1] = kint_arr[j] + 0.5 * (kc_arr[j] + kc_arr[j + 1]) * dx
+
+            # Consistent mean E[D] = x_max - int_0^{x_max} F(t) dt:
+            means[i] = max(0.0, float(kx_arr[-1] - kint_arr[-1]))
+            q9995[i] = float(kx_arr[-1])
+            knot_offsets[i] = knot_cursor
+            knot_lengths[i] = len(kx_arr)
+            kx_chunks.append(kx_arr)
+            kcdf_chunks.append(kc_arr)
+            kint_chunks.append(kint_arr)
+            knot_cursor += len(kx_arr)
+        else:
+            raise TypeError(
+                f"Expected PredictiveDistribution (or None) at index {i}, got {type(d).__name__}."
+            )
+
+    cdf_flat = np.concatenate(cdf_chunks) if cdf_chunks else np.empty(0, dtype=np.float64)
+    kpmf_flat = np.concatenate(kpmf_chunks) if kpmf_chunks else np.empty(0, dtype=np.float64)
+    kx_flat = np.concatenate(kx_chunks) if kx_chunks else np.empty(0, dtype=np.float64)
+    kcdf_flat = np.concatenate(kcdf_chunks) if kcdf_chunks else np.empty(0, dtype=np.float64)
+    kint_flat = np.concatenate(kint_chunks) if kint_chunks else np.empty(0, dtype=np.float64)
+
+    return (
+        tags,
+        means,
+        q9995,
+        cdf_flat,
+        kpmf_flat,
+        disc_offsets,
+        disc_lengths,
+        disc_mins,
+        disc_bins,
+        gauss_mu,
+        gauss_sigma,
+        gauss_g0,
+        kx_flat,
+        kcdf_flat,
+        kint_flat,
+        knot_offsets,
+        knot_lengths,
+    )
+
+
+@njit(cache=True)
+def _eval_slot_excess_numba(
+    x: float,
+    tag: int,
+    mean_d: float,
+    cdf_flat: np.ndarray,
+    kpmf_flat: np.ndarray,
+    d_off: int,
+    d_len: int,
+    d_min: int,
+    d_bin: int,
+    g_mu: float,
+    g_sig: float,
+    g_g0: float,
+    kx_flat: np.ndarray,
+    kcdf_flat: np.ndarray,
+    kint_flat: np.ndarray,
+    k_off: int,
+    k_len: int,
+    use_round_adj: bool,
+) -> float:
+    """
+    Evaluate ``E[(x - D)^+]`` for one packed distribution slot in ``O(1)`` (or ``O(log K)`` for knots).
+    """
+    if tag == _SLOT_NONE or x < 0.0:
+        return 0.0
+
+    if tag == _SLOT_DISCRETE:
+        s_min = float(d_min)
+        bs = float(d_bin)
+        if x < s_min:
+            return 0.0
+        if x == s_min:
+            if use_round_adj and d_len > 0:
+                return 0.5 * bs * cdf_flat[d_off]
+            return 0.0
+        s_max = s_min + float(d_len - 1) * bs
+        if x >= s_max:
+            base_ex = x - mean_d
+            if use_round_adj:
+                base_ex += 0.5 * bs
+            return base_ex if base_ex > 0.0 else 0.0
+        idx = int(math.floor((x - s_min) / bs))
+        if idx < 0:
+            idx = 0
+        elif idx >= d_len:
+            idx = d_len - 1
+        c_val = cdf_flat[d_off + idx]
+        kp_val = kpmf_flat[d_off + idx]
+        ex = x * c_val - kp_val
+        if use_round_adj:
+            ex += 0.5 * bs * c_val
+        return ex if ex > 0.0 else 0.0
+
+    if tag == _SLOT_GAUSSIAN:
+        if g_sig <= 1e-12:
+            m0 = g_mu if g_mu > 0.0 else 0.0
+            return (x - m0) if x > m0 else 0.0
+        gz = _std_norm_loss_g_numba((x - g_mu) / g_sig)
+        diff = gz - g_g0
+        return g_sig * diff if diff > 0.0 else 0.0
+
+    # _SLOT_KNOTS:
+    x_first = kx_flat[k_off]
+    if x <= x_first:
+        return 0.0
+    x_last = kx_flat[k_off + k_len - 1]
+    if x >= x_last:
+        ex = kint_flat[k_off + k_len - 1] + (x - x_last)
+        return ex if ex > 0.0 else 0.0
+    lo = 0
+    hi = k_len - 2
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if kx_flat[k_off + mid] <= x:
+            lo = mid
+        else:
+            hi = mid - 1
+    x0 = kx_flat[k_off + lo]
+    x1 = kx_flat[k_off + lo + 1]
+    c0 = kcdf_flat[k_off + lo]
+    c1 = kcdf_flat[k_off + lo + 1]
+    dx = x - x0
+    seg = x1 - x0
+    slope = (c1 - c0) / seg if seg > 1e-15 else 0.0
+    ex = kint_flat[k_off + lo] + dx * (c0 + 0.5 * slope * dx)
+    return ex if ex > 0.0 else 0.0
+
+
+@njit(cache=True)
+def _eval_slot_cdf_numba(
+    x: float,
+    tag: int,
+    cdf_flat: np.ndarray,
+    d_off: int,
+    d_len: int,
+    d_min: int,
+    d_bin: int,
+    g_mu: float,
+    g_sig: float,
+    kx_flat: np.ndarray,
+    kcdf_flat: np.ndarray,
+    k_off: int,
+    k_len: int,
+) -> float:
+    """Evaluate continuous/right-continuous ``F(x) = P(D <= x)`` for one packed distribution slot."""
+    if tag == _SLOT_NONE or x < 0.0:
+        return 0.0
+    if tag == _SLOT_DISCRETE:
+        s_min = float(d_min)
+        if x < s_min:
+            return 0.0
+        bs = float(d_bin)
+        idx = int(math.floor((x - s_min) / bs))
+        if idx >= d_len - 1:
+            return 1.0
+        return cdf_flat[d_off + idx]
+    if tag == _SLOT_GAUSSIAN:
+        if g_sig <= 1e-12:
+            m0 = g_mu if g_mu > 0.0 else 0.0
+            return 1.0 if x >= m0 else 0.0
+        return _std_norm_cdf_numba((x - g_mu) / g_sig)
+    # _SLOT_KNOTS:
+    x_first = kx_flat[k_off]
+    if x < x_first:
+        return 0.0
+    x_last = kx_flat[k_off + k_len - 1]
+    if x >= x_last:
+        return 1.0
+    lo = 0
+    hi = k_len - 2
+    while lo < hi:
+        mid = (lo + hi + 1) >> 1
+        if kx_flat[k_off + mid] <= x:
+            lo = mid
+        else:
+            hi = mid - 1
+    x0 = kx_flat[k_off + lo]
+    x1 = kx_flat[k_off + lo + 1]
+    c0 = kcdf_flat[k_off + lo]
+    c1 = kcdf_flat[k_off + lo + 1]
+    seg = x1 - x0
+    if seg <= 1e-15:
+        return c1
+    return c0 + (c1 - c0) * ((x - x0) / seg)
+
+
+@njit(cache=True)
+def _eval_item_cost_numba(
+    i: int,
+    x: float,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+    use_round_adj: bool,
+) -> float:
+    """
+    Evaluate convex per-item newsvendor cost:
+        f_i(x) = C_{u,i} * (E[D_i] - x) + (C_{u,i} + C_{o,i})_+ * E[(x - D_i)^+]
+                 + C_{exp,i} * E[(x - D_i^{SL})^+]
+    """
+    ex_d = _eval_slot_excess_numba(
+        x,
+        int(p_tags[i]),
+        p_means[i],
+        p_cdf,
+        p_kpmf,
+        int(p_doff[i]),
+        int(p_dlen[i]),
+        int(p_dmin[i]),
+        int(p_dbin[i]),
+        p_gmu[i],
+        p_gsig[i],
+        p_gg0[i],
+        p_kx,
+        p_kcdf,
+        p_kint,
+        int(p_koff[i]),
+        int(p_klen[i]),
+        use_round_adj,
+    )
+    cost = cu_vec[i] * (p_means[i] - x) + cu_plus_co_vec[i] * ex_d
+    if int(s_tags[i]) != _SLOT_NONE and cexp_vec[i] > 0.0:
+        ex_sl = _eval_slot_excess_numba(
+            x,
+            int(s_tags[i]),
+            s_means[i],
+            s_cdf,
+            s_kpmf,
+            int(s_doff[i]),
+            int(s_dlen[i]),
+            int(s_dmin[i]),
+            int(s_dbin[i]),
+            s_gmu[i],
+            s_gsig[i],
+            s_gg0[i],
+            s_kx,
+            s_kcdf,
+            s_kint,
+            int(s_koff[i]),
+            int(s_klen[i]),
+            False,
+        )
+        cost += cexp_vec[i] * ex_sl
+    return cost
+
+
+@njit(cache=True)
+def _eval_item_deriv_numba(
+    i: int,
+    x: float,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_cdf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_cdf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> float:
+    """Evaluate right-hand derivative ``f_i'(x)`` in continuous mode."""
+    cdf_d = _eval_slot_cdf_numba(
+        x,
+        int(p_tags[i]),
+        p_cdf,
+        int(p_doff[i]),
+        int(p_dlen[i]),
+        int(p_dmin[i]),
+        int(p_dbin[i]),
+        p_gmu[i],
+        p_gsig[i],
+        p_kx,
+        p_kcdf,
+        int(p_koff[i]),
+        int(p_klen[i]),
+    )
+    deriv = -cu_vec[i] + cu_plus_co_vec[i] * cdf_d
+    if int(s_tags[i]) != _SLOT_NONE and cexp_vec[i] > 0.0:
+        cdf_sl = _eval_slot_cdf_numba(
+            x,
+            int(s_tags[i]),
+            s_cdf,
+            int(s_doff[i]),
+            int(s_dlen[i]),
+            int(s_dmin[i]),
+            int(s_dbin[i]),
+            s_gmu[i],
+            s_gsig[i],
+            s_kx,
+            s_kcdf,
+            int(s_koff[i]),
+            int(s_klen[i]),
+        )
+        deriv += cexp_vec[i] * cdf_sl
+    return deriv
+
+
+@njit(cache=True)
+def _solve_single_item_penalized_numba(
+    i: int,
+    gamma: float,
+    x_lb: float,
+    x_ub: float,
+    step: float,
+    init_hi: float,
+    search_cap: float,
+    use_round_adj: bool,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> float:
+    """
+    Exact ``O(log M_i)`` minimizer of ``f_i(x_i) + gamma * x_i`` over ``x_i in [x_lb, x_ub]``
+    (restricted to ``x_lb + m * step`` when ``step > 0``).
+    """
+    s_inf = -cu_vec[i] + cu_plus_co_vec[i] + (cexp_vec[i] if int(s_tags[i]) != _SLOT_NONE else 0.0)
+    eff_ub = x_ub if not math.isinf(x_ub) else search_cap
+
+    if step > 0.0:
+        max_m = int(math.floor((eff_ub - x_lb) / step + 1e-9))
+        if max_m <= 0:
+            return x_lb
+        if math.isinf(x_ub) and s_inf + gamma <= 1e-12:
+            return x_lb + float(max_m) * step
+        if use_round_adj and (cu_vec[i] - gamma) <= 0.0:
+            return x_lb
+
+        # Check slope at m = 0:
+        f0 = _eval_item_cost_numba(
+            i, x_lb, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            use_round_adj,
+        )
+        f1 = _eval_item_cost_numba(
+            i, x_lb + step, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            use_round_adj,
+        )
+        slope0 = (f1 - f0) / step + gamma
+        if (slope0 > 1e-14) if use_round_adj else (slope0 >= -1e-14):
+            return x_lb
+
+        hi_m = int(math.ceil((init_hi - x_lb) / step))
+        if hi_m < 1:
+            hi_m = 1
+        if hi_m > max_m:
+            hi_m = max_m
+
+        while hi_m < max_m:
+            xh = x_lb + float(hi_m) * step
+            fh0 = _eval_item_cost_numba(
+                i, xh, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                use_round_adj,
+            )
+            fh1 = _eval_item_cost_numba(
+                i, xh + step, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                use_round_adj,
+            )
+            sh = (fh1 - fh0) / step + gamma
+            if (sh > 1e-14) if use_round_adj else (sh >= -1e-14):
+                break
+            hi_m = hi_m * 2
+            if hi_m > max_m:
+                hi_m = max_m
+
+        lo_m = 0
+        while lo_m < hi_m:
+            mid = (lo_m + hi_m) >> 1
+            xm = x_lb + float(mid) * step
+            fm0 = _eval_item_cost_numba(
+                i, xm, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                use_round_adj,
+            )
+            fm1 = _eval_item_cost_numba(
+                i, xm + step, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                use_round_adj,
+            )
+            sm = (fm1 - fm0) / step + gamma
+            cond = (sm > 1e-14) if use_round_adj else (sm >= -1e-14)
+            if cond:
+                hi_m = mid
+            else:
+                lo_m = mid + 1
+        return x_lb + float(lo_m) * step
+
+    # Continuous mode (step == 0):
+    if eff_ub <= x_lb:
+        return x_lb
+    if math.isinf(x_ub) and s_inf + gamma <= 1e-12:
+        return eff_ub
+
+    d_lo = _eval_item_deriv_numba(
+        i, x_lb, cu_vec, cu_plus_co_vec, cexp_vec,
+        p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+        s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+    ) + gamma
+    if d_lo >= 0.0:
+        return x_lb
+
+    hi_x = init_hi if init_hi > x_lb + 1.0 else (x_lb + 1.0)
+    if hi_x > eff_ub:
+        hi_x = eff_ub
+    while hi_x < eff_ub:
+        d_hi = _eval_item_deriv_numba(
+            i, hi_x, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+            s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+        ) + gamma
+        if d_hi >= 0.0:
+            break
+        hi_x = x_lb + 2.0 * (hi_x - x_lb)
+        if hi_x > eff_ub:
+            hi_x = eff_ub
+
+    d_top = _eval_item_deriv_numba(
+        i, hi_x, cu_vec, cu_plus_co_vec, cexp_vec,
+        p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+        s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+    ) + gamma
+    if d_top <= 0.0:
+        return hi_x
+
+    lo_x = x_lb
+    for _ in range(54):
+        mid_x = 0.5 * (lo_x + hi_x)
+        dm = _eval_item_deriv_numba(
+            i, mid_x, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+            s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+        ) + gamma
+        if dm >= 0.0:
+            hi_x = mid_x
+        else:
+            lo_x = mid_x
+    return 0.5 * (lo_x + hi_x)
+
+
+@njit(cache=True)
+def _solve_all_items_penalized_numba(
+    gamma_vec: np.ndarray,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    init_hi: np.ndarray,
+    search_cap: np.ndarray,
+    use_round_adj: bool,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> np.ndarray:
+    """Batch-solve all ``N`` separable Lagrangian item subproblems."""
+    n = len(gamma_vec)
+    out = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        out[i] = _solve_single_item_penalized_numba(
+            i,
+            gamma_vec[i],
+            x_lb[i],
+            x_ub[i],
+            step_vec[i],
+            init_hi[i],
+            search_cap[i],
+            use_round_adj,
+            cu_vec,
+            cu_plus_co_vec,
+            cexp_vec,
+            p_tags,
+            p_means,
+            p_cdf,
+            p_kpmf,
+            p_doff,
+            p_dlen,
+            p_dmin,
+            p_dbin,
+            p_gmu,
+            p_gsig,
+            p_gg0,
+            p_kx,
+            p_kcdf,
+            p_kint,
+            p_koff,
+            p_klen,
+            s_tags,
+            s_means,
+            s_cdf,
+            s_kpmf,
+            s_doff,
+            s_dlen,
+            s_dmin,
+            s_dbin,
+            s_gmu,
+            s_gsig,
+            s_gg0,
+            s_kx,
+            s_kcdf,
+            s_kint,
+            s_koff,
+            s_klen,
+        )
+    return out
+
+
+@njit(cache=True)
+def _eval_total_cost_numba(
+    x_vec: np.ndarray,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> float:
+    """Evaluate exact total newsvendor objective ``sum_{i=0}^{N-1} f_i(x_i)``."""
+    tot = 0.0
+    for i in range(len(x_vec)):
+        tot += _eval_item_cost_numba(
+            i,
+            x_vec[i],
+            cu_vec,
+            cu_plus_co_vec,
+            cexp_vec,
+            p_tags,
+            p_means,
+            p_cdf,
+            p_kpmf,
+            p_doff,
+            p_dlen,
+            p_dmin,
+            p_dbin,
+            p_gmu,
+            p_gsig,
+            p_gg0,
+            p_kx,
+            p_kcdf,
+            p_kint,
+            p_koff,
+            p_klen,
+            s_tags,
+            s_means,
+            s_cdf,
+            s_kpmf,
+            s_doff,
+            s_dlen,
+            s_dmin,
+            s_dbin,
+            s_gmu,
+            s_gsig,
+            s_gg0,
+            s_kx,
+            s_kcdf,
+            s_kint,
+            s_koff,
+            s_klen,
+            False,
+        )
+    return tot
+
+
+@njit(cache=True)
+def _bisect_1d_constrained_numba(
+    a_row: np.ndarray,
+    b_cap: float,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    x_unc: np.ndarray,
+    search_cap: np.ndarray,
+    use_round_adj: bool,
+    max_iters: int,
+    tol: float,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Fast 1D Numba shadow-price bisection for ``a_row @ x <= b_cap`` with ``a_row >= 0``."""
+    n = len(a_row)
+    lam_ub = 0.0
+    for i in range(n):
+        ai = a_row[i]
+        if ai > 1e-15:
+            if step_vec[i] > 0.0:
+                f0 = _eval_item_cost_numba(
+                    i, x_lb[i], cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                f1 = _eval_item_cost_numba(
+                    i, x_lb[i] + step_vec[i], cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                s0 = (f1 - f0) / step_vec[i]
+            else:
+                s0 = _eval_item_deriv_numba(
+                    i, x_lb[i], cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+                    s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+                )
+            if -s0 > 0.0:
+                cand = (-s0) / ai
+                if cand > lam_ub:
+                    lam_ub = cand
+            if cu_vec[i] > 0.0:
+                cand2 = cu_vec[i] / ai
+                if cand2 > lam_ub:
+                    lam_ub = cand2
+
+    lam_ub = lam_ub * (1.0 + 1e-7) + 1e-9
+    lam_lb = 0.0
+    gamma_vec = np.empty(n, dtype=np.float64)
+
+    for _ in range(max_iters):
+        lam_mid = 0.5 * (lam_lb + lam_ub)
+        for i in range(n):
+            gamma_vec[i] = lam_mid * a_row[i]
+        x_mid = _solve_all_items_penalized_numba(
+            gamma_vec, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj,
+            cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+        )
+        used = 0.0
+        for i in range(n):
+            used += a_row[i] * x_mid[i]
+        if used <= b_cap:
+            lam_ub = lam_mid
+        else:
+            lam_lb = lam_mid
+        if (lam_ub - lam_lb) <= tol * (1.0 if lam_ub < 1.0 else lam_ub):
+            break
+
+    for i in range(n):
+        gamma_vec[i] = lam_ub * a_row[i]
+    x_final = _solve_all_items_penalized_numba(
+        gamma_vec, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj,
+        cu_vec, cu_plus_co_vec, cexp_vec,
+        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+    )
+    return x_final, lam_ub
+
+
+@njit(cache=True)
+def _primal_polish_lattice_numba(
+    x_in: np.ndarray,
+    A: np.ndarray,
+    b: np.ndarray,
+    lam: np.ndarray,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    feas_tol_vec: np.ndarray,
+    do_fill_in: bool,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> np.ndarray:
+    """
+    Compiled Numba discrete primal repair & greedy slack fill-in on the lattice ``x_lb + m * step``:
+    1. If ``A @ x > b`` (due to discrete jump ties at the optimal dual ``lambda``), greedily steps
+       down items ``x_i -> x_i - step_i`` with minimum cost increase per unit of violation removed.
+    2. Once ``A @ x <= b`` and ``do_fill_in=True``, greedily steps up items ``x_i -> x_i + step_i``
+       that strictly reduce expected cost ``f_i`` without violating any constraint ``A @ x <= b``.
+    """
+    m_con, n = A.shape
+    x = x_in.copy()
+    lhs = np.zeros(m_con, dtype=np.float64)
+    for m in range(m_con):
+        s_val = 0.0
+        for i in range(n):
+            s_val += A[m, i] * x[i]
+        lhs[m] = s_val
+
+    cur_f = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        cur_f[i] = _eval_item_cost_numba(
+            i, x[i], cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            False,
+        )
+
+    # Phase 1: Feasibility repair (step down / up toward feasibility):
+    max_repair_steps = max(2000, 20 * n)
+    for _ in range(max_repair_steps):
+        any_viol = False
+        for m in range(m_con):
+            if lhs[m] - b[m] > feas_tol_vec[m]:
+                any_viol = True
+                break
+        if not any_viol:
+            break
+
+        best_i = -1
+        best_dir = 0.0
+        best_ratio = np.inf
+
+        for i in range(n):
+            st = step_vec[i]
+            if st <= 0.0:
+                continue
+            # Candidate step down (-st):
+            if x[i] - st >= x_lb[i] - 1e-12:
+                red = 0.0
+                worsens = False
+                for m in range(m_con):
+                    viol = lhs[m] - b[m]
+                    delta_lhs = -A[m, i] * st
+                    if viol > feas_tol_vec[m]:
+                        if delta_lhs < 0.0:
+                            gain = -delta_lhs if -delta_lhs < viol else viol
+                            red += gain
+                        elif delta_lhs > 1e-15:
+                            worsens = True
+                            break
+                    else:
+                        if lhs[m] + delta_lhs - b[m] > feas_tol_vec[m]:
+                            worsens = True
+                            break
+                if not worsens and red > 1e-15:
+                    f_dn = _eval_item_cost_numba(
+                        i, x[i] - st, cu_vec, cu_plus_co_vec, cexp_vec,
+                        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                        False,
+                    )
+                    df_cost = f_dn - cur_f[i]
+                    ratio = (df_cost if df_cost > 0.0 else 0.0) / red
+                    if ratio < best_ratio:
+                        best_ratio = ratio
+                        best_i = i
+                        best_dir = -st
+
+        if best_i < 0:
+            break
+        x[best_i] += best_dir
+        for m in range(m_con):
+            lhs[m] += A[m, best_i] * best_dir
+        cur_f[best_i] = _eval_item_cost_numba(
+            best_i, x[best_i], cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            False,
+        )
+
+    if not do_fill_in:
+        return x
+
+    # Check feasibility before fill-in:
+    for m in range(m_con):
+        if lhs[m] - b[m] > feas_tol_vec[m]:
+            return x
+
+    # Phase 2: Greedy marginal slack fill-in (cache next-step costs once, update O(M) per step):
+    next_f = np.empty(n, dtype=np.float64)
+    can_up = np.zeros(n, dtype=np.int8)
+    res_weight = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        st = step_vec[i]
+        rw = 0.0
+        for m in range(m_con):
+            if A[m, i] > 0.0:
+                w = lam[m] if lam[m] > 1e-6 else 1.0
+                rw += w * A[m, i] * st
+        res_weight[i] = rw if rw > 1e-12 else 1.0
+        if st > 0.0 and x[i] + st <= x_ub[i] + 1e-12:
+            nf = _eval_item_cost_numba(
+                i, x[i] + st, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                False,
+            )
+            next_f[i] = nf
+            if nf < cur_f[i] - 1e-12:
+                can_up[i] = 1
+
+    max_fill_steps = max(2000, 20 * n)
+    for _ in range(max_fill_steps):
+        best_i = -1
+        best_score = 0.0
+        for i in range(n):
+            if can_up[i] == 0:
+                continue
+            st = step_vec[i]
+            fits = True
+            for m in range(m_con):
+                if lhs[m] + A[m, i] * st - b[m] > feas_tol_vec[m]:
+                    fits = False
+                    break
+            if not fits:
+                can_up[i] = 0
+                continue
+            gain = cur_f[i] - next_f[i]
+            score = gain / res_weight[i]
+            if score > best_score:
+                best_score = score
+                best_i = i
+
+        if best_i < 0:
+            break
+
+        st_b = step_vec[best_i]
+        x[best_i] += st_b
+        cur_f[best_i] = next_f[best_i]
+        for m in range(m_con):
+            lhs[m] += A[m, best_i] * st_b
+
+        if x[best_i] + st_b <= x_ub[best_i] + 1e-12:
+            nf = _eval_item_cost_numba(
+                best_i, x[best_i] + st_b, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                False,
+            )
+            next_f[best_i] = nf
+            can_up[best_i] = 1 if (nf < cur_f[best_i] - 1e-12) else 0
+        else:
+            can_up[best_i] = 0
+
+    return x
+
+
+def _build_incremental_pwl_model(
+    A: np.ndarray,
+    b: np.ndarray,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    x_unc: np.ndarray,
+    q9995_top: np.ndarray,
+    has_neg_A: np.ndarray,
+    is_lattice: bool,
+    max_breakpoints: int,
+    eval_item_cost_fn: Any,
+    asymptotic_slopes: np.ndarray,
+    zoom_centers: np.ndarray | None = None,
+    zoom_radius_steps: int = 12,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    sparse.csc_matrix,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    bool,
+]:
+    """
+    Construct the sparse incremental-delta convex piecewise-linear LP/MILP formulation:
+        x_i = x_lb[i] + scale_i * sum_{k} delta_{i,k}
+    where ``0 <= delta_{i,k} <= ub_{i,k}`` (with ``scale_i = step_vec[i]`` and ``integrality = 1``
+    in lattice mode, or ``scale_i = 1.0`` and ``integrality = 0`` in continuous mode).
+
+    Because ``f_i`` is convex, segment slopes ``c_{i,0} <= c_{i,1} <= ...`` are monotonically
+    non-decreasing, requiring **zero SOS2 or binary variables**!
+    """
+    m_con, n = A.shape
+    b_rhs = b - A @ x_lb
+
+    c_list: list[float] = []
+    ub_list: list[float] = []
+    var_item_idx: list[int] = []
+    var_scales: list[float] = []
+    any_coarse_lattice = False
+
+    for i in range(n):
+        lb_i = float(x_lb[i])
+        ub_i = float(x_ub[i])
+        if has_neg_A[i]:
+            if math.isfinite(ub_i):
+                top_i = ub_i
+            else:
+                base_top = max(float(x_unc[i]), float(q9995_top[i]), lb_i + (20.0 * step_vec[i] if is_lattice else 20.0))
+                top_i = base_top
+        else:
+            top_i = min(ub_i, max(lb_i, float(x_unc[i])))
+
+        if is_lattice:
+            st = float(step_vec[i])
+            total_steps = max(0, int(round((top_i - lb_i) / st)))
+            if total_steps > 0:
+                if zoom_centers is not None:
+                    c_m = int(round((float(zoom_centers[i]) - lb_i) / st))
+                    c_m = max(0, min(total_steps, c_m))
+                    lo_z = max(0, c_m - zoom_radius_steps)
+                    hi_z = min(total_steps, c_m + zoom_radius_steps)
+                    fine = np.arange(lo_z, hi_z + 1, dtype=np.int64)
+                    left_coarse = (
+                        np.unique(np.rint(np.linspace(0, lo_z, min(lo_z + 1, 10))).astype(np.int64))
+                        if lo_z > 0
+                        else np.empty(0, dtype=np.int64)
+                    )
+                    right_coarse = (
+                        np.unique(
+                            np.rint(np.linspace(hi_z, total_steps, min(total_steps - hi_z + 1, 10))).astype(np.int64)
+                        )
+                        if hi_z < total_steps
+                        else np.empty(0, dtype=np.int64)
+                    )
+                    m_knots = np.unique(np.concatenate([left_coarse, fine, right_coarse]))
+                elif total_steps <= max_breakpoints:
+                    m_knots = np.arange(0, total_steps + 1, dtype=np.int64)
+                else:
+                    any_coarse_lattice = True
+                    # Concentrate half the knots near x_unc[i] and spread the rest across [0, total_steps]:
+                    unc_m = max(0, min(total_steps, int(round((float(x_unc[i]) - lb_i) / st))))
+                    n_global = max(4, max_breakpoints // 2)
+                    g_knots = np.rint(np.linspace(0, total_steps, n_global + 1)).astype(np.int64)
+                    rad = max(4, max_breakpoints // 4)
+                    l_lo = max(0, unc_m - rad)
+                    l_hi = min(total_steps, unc_m + rad)
+                    l_knots = np.arange(l_lo, l_hi + 1, max(1, (l_hi - l_lo) // max(1, max_breakpoints // 2)), dtype=np.int64)
+                    m_knots = np.unique(np.concatenate([g_knots, l_knots, np.array([0, unc_m, total_steps], dtype=np.int64)]))
+
+                f_vals = np.array([eval_item_cost_fn(i, lb_i + float(m) * st) for m in m_knots], dtype=np.float64)
+                prev_slope = -np.inf
+                for k in range(len(m_knots) - 1):
+                    dm = int(m_knots[k + 1] - m_knots[k])
+                    if dm <= 0:
+                        continue
+                    slope_pack = (f_vals[k + 1] - f_vals[k]) / float(dm)
+                    if slope_pack < prev_slope:
+                        slope_pack = prev_slope
+                    prev_slope = slope_pack
+                    c_list.append(float(slope_pack))
+                    ub_list.append(float(dm))
+                    var_item_idx.append(i)
+                    var_scales.append(st)
+
+            if has_neg_A[i] and math.isinf(ub_i):
+                ray_slope = max(
+                    c_list[-1] if (var_item_idx and var_item_idx[-1] == i) else -np.inf,
+                    float(asymptotic_slopes[i]) * st,
+                )
+                c_list.append(float(ray_slope))
+                ub_list.append(np.inf)
+                var_item_idx.append(i)
+                var_scales.append(st)
+        else:
+            span = top_i - lb_i
+            if span > 1e-12:
+                if zoom_centers is not None:
+                    zc = max(lb_i, min(top_i, float(zoom_centers[i])))
+                    rad_x = max(1e-3, 0.08 * span)
+                    zlo = max(lb_i, zc - rad_x)
+                    zhi = min(top_i, zc + rad_x)
+                    t_knots = np.unique(
+                        np.concatenate(
+                            [
+                                np.linspace(lb_i, zlo, 8),
+                                np.linspace(zlo, zhi, max_breakpoints),
+                                np.linspace(zhi, top_i, 8),
+                            ]
+                        )
+                    )
+                else:
+                    t_knots = np.linspace(lb_i, top_i, max_breakpoints + 1)
+
+                f_vals = np.array([eval_item_cost_fn(i, float(t)) for t in t_knots], dtype=np.float64)
+                prev_slope = -np.inf
+                for k in range(len(t_knots) - 1):
+                    dt = float(t_knots[k + 1] - t_knots[k])
+                    if dt <= 1e-14:
+                        continue
+                    slope_u = (f_vals[k + 1] - f_vals[k]) / dt
+                    if slope_u < prev_slope:
+                        slope_u = prev_slope
+                    prev_slope = slope_u
+                    c_list.append(float(slope_u))
+                    ub_list.append(dt)
+                    var_item_idx.append(i)
+                    var_scales.append(1.0)
+
+            if has_neg_A[i] and math.isinf(ub_i):
+                ray_slope = max(
+                    c_list[-1] if (var_item_idx and var_item_idx[-1] == i) else -np.inf,
+                    float(asymptotic_slopes[i]),
+                )
+                c_list.append(float(ray_slope))
+                ub_list.append(np.inf)
+                var_item_idx.append(i)
+                var_scales.append(1.0)
+
+    n_vars = len(c_list)
+    c_vec = np.asarray(c_list, dtype=np.float64)
+    ub_vec = np.asarray(ub_list, dtype=np.float64)
+    item_idx_arr = np.asarray(var_item_idx, dtype=np.int64)
+    scale_arr = np.asarray(var_scales, dtype=np.float64)
+    integrality = np.ones(n_vars, dtype=np.int8) if is_lattice else np.zeros(n_vars, dtype=np.int8)
+
+    if n_vars == 0 or m_con == 0:
+        A_csc = sparse.csc_matrix((m_con, n_vars), dtype=np.float64)
+    else:
+        # Build sparse matrix A_delta[:, v] = A[:, item_idx_arr[v]] * scale_arr[v]:
+        A_dense_cols = A[:, item_idx_arr] * scale_arr[None, :]
+        A_csc = sparse.csc_matrix(A_dense_cols)
+
+    return c_vec, ub_vec, integrality, A_csc, b_rhs, item_idx_arr, scale_arr, any_coarse_lattice
+
+
+def _reconstruct_x_from_deltas(
+    deltas: np.ndarray,
+    x_lb: np.ndarray,
+    item_idx_arr: np.ndarray,
+    scale_arr: np.ndarray,
+) -> np.ndarray:
+    x = x_lb.astype(np.float64).copy()
+    if len(deltas) > 0:
+        np.add.at(x, item_idx_arr, deltas * scale_arr)
+    return x
+
+
+def _broadcast_1d_param(
+    val: Any,
+    n: int,
+    name: str,
+    default_val: float,
+    allow_inf: bool = False,
+) -> np.ndarray:
+    if val is None:
+        return np.full(n, default_val, dtype=np.float64)
+    if np.ndim(val) == 0:
+        arr = np.full(n, float(val), dtype=np.float64)
+    else:
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.shape != (n,):
+            raise ValueError(f"{name} length mismatch: expected ({n},), got {arr.shape}.")
+    if np.any(np.isnan(arr)):
+        raise ValueError(f"{name} must not contain NaN values.")
+    if not allow_inf and np.any(np.isinf(arr)):
+        raise ValueError(f"{name} must be finite.")
+    return arr
+
+
+def solve_constrained_newsvendor(
+    demand_distributions: Sequence[PredictiveDistribution] | pd.Series,
+    selling_price: Sequence[float] | np.ndarray | float,
+    purchase_cost: Sequence[float] | np.ndarray | float,
+    shortage_penalty: Sequence[float] | np.ndarray | float,
+    salvage_value: Sequence[float] | np.ndarray | float | None = None,
+    *,
+    A: np.ndarray | Sequence[Sequence[float]] | Sequence[float] | None = None,
+    b: np.ndarray | Sequence[float] | float | None = None,
+    available_budget: float | None = None,
+    x_min: np.ndarray | Sequence[float] | float | int | None = None,
+    x_max: np.ndarray | Sequence[float] | float | int | None = None,
+    case_pack: np.ndarray | Sequence[float] | float | int | None = None,
+    shelf_life_distributions: Sequence[PredictiveDistribution | tuple[float, float] | None] | pd.Series | None = None,
+    holding_cost: Sequence[float] | np.ndarray | float | None = None,
+    quantile_rounding: str = "ceil",
+    method: str = "auto",
+    max_breakpoints: int = 48,
+    max_iters: int = 200,
+    tol: float = 1e-5,
+    polish_discrete: bool = True,
+    raise_on_infeasible: bool = False,
+) -> NewsvendorResult:
+    """
+    Standalone & integrated multi-constraint multi-product newsvendor solver:
+
+        minimize_{x}   sum_{i=1}^N f_i(x_i)
+        subject to     A @ x <= b
+                       x_min <= x <= x_max
+                       x_i in {ceil(x_min_i / p_i) * p_i + m * p_i : m in Z_{>= 0}}  (discrete / case-pack mode)
+
+    Per-item objective
+    ------------------
+    With underage cost ``C_{u,i} = p_i - c_i + b_i`` and salvage write-off ``c_i - v_i > 0``:
+    - **Non-perishable** (``shelf_life_distributions[i] is None``):
+          f_i(x_i) = C_{u,i} E[(D_i - x_i)^+] + (c_i - v_i + h_i) E[(x_i - D_i)^+]
+    - **Perishable** (``shelf_life_distributions[i]`` gives demand ``D_i^{SL}`` over shelf life):
+          f_i(x_i) = C_{u,i} E[(D_i - x_i)^+] + h_i E[(x_i - D_i)^+] + (c_i - v_i) E[(x_i - D_i^{SL})^+]
+
+    Solver methods
+    --------------
+    - ``"auto"`` (default): Upfront ``O(M*N)`` feasibility & unconstrained checks -> 1D Numba
+      bisection when ``M == 1, A >= 0`` -> convex incremental-delta HiGHS LP feasibility check &
+      optimal dual warm-start ``lambda^(0)`` -> exact Numba Lagrangian dual refinement + compiled
+      Numba discrete primal polish (with automatic HiGHS MILP fallback on mixed-sign discrete constraints).
+    - ``"lagrangian"``: Pure Numba Lagrangian dual optimization (1D bisection or multi-constraint
+      L-BFGS-B dual maximization) + discrete primal polish without invoking HiGHS.
+    - ``"highs"``: Convex incremental-delta LP/MILP solved directly via HiGHS (with automatic
+      2-pass coarse-to-unit-step local refinement so discrete solutions are exact on the true PMFs).
+    """
+    m_norm = str(method).strip().lower()
+    if m_norm not in ("auto", "lagrangian", "highs"):
+        raise ValueError(f"method must be 'auto', 'lagrangian', or 'highs', got {method!r}.")
+
+    r_norm = str(quantile_rounding).strip().lower()
+    if r_norm in ("exact", "continuous"):
+        r_norm = "none"
+    if r_norm not in ("ceil", "round", "none"):
+        raise ValueError(
+            f"quantile_rounding must be 'ceil', 'round', or 'none', got {quantile_rounding!r}."
+        )
+    if int(max_breakpoints) < 4:
+        raise ValueError(f"max_breakpoints must be >= 4, got {max_breakpoints!r}.")
+
+    demand_list = list(demand_distributions)
+    n = len(demand_list)
+
+    sp = _broadcast_1d_param(selling_price, n, "selling_price", 1.0)
+    pc = _broadcast_1d_param(purchase_cost, n, "purchase_cost", 1.0)
+    sh = _broadcast_1d_param(shortage_penalty, n, "shortage_penalty", 0.0)
+    sv = _broadcast_1d_param(salvage_value, n, "salvage_value", 0.0)
+    hc = _broadcast_1d_param(holding_cost, n, "holding_cost", 0.0)
+
+    if n > 0:
+        if np.any(sp <= 0.0):
+            raise ValueError("selling_price must be strictly positive.")
+        if np.any(pc <= 0.0):
+            raise ValueError("purchase_cost must be strictly positive.")
+        if np.any(sh < 0.0):
+            raise ValueError("shortage_penalty must be non-negative.")
+        if np.any(hc < 0.0):
+            raise ValueError("holding_cost must be non-negative.")
+        if np.any(sv >= pc):
+            raise ValueError("salvage_value must be strictly less than purchase_cost.")
+
+    # Normalize linear constraints A @ x <= b:
+    A_rows: list[np.ndarray] = []
+    b_vals: list[float] = []
+    if available_budget is not None:
+        bud_f = float(available_budget)
+        if math.isnan(bud_f):
+            raise ValueError("available_budget must not be NaN.")
+        if bud_f < 0.0:
+            raise ValueError("available_budget must be non-negative.")
+        if not math.isinf(bud_f):
+            A_rows.append(pc.copy())
+            b_vals.append(bud_f)
+
+    if A is not None or b is not None:
+        if A is None or b is None:
+            raise ValueError("Both 'A' and 'b' must be provided together when specifying linear constraints.")
+        A_arr = np.asarray(A, dtype=np.float64)
+        if A_arr.ndim == 1:
+            A_arr = A_arr[None, :]
+        if A_arr.ndim != 2 or A_arr.shape[1] != n:
+            raise ValueError(f"Expected constraint matrix A of shape (M, {n}), got {A_arr.shape}.")
+        b_arr = np.atleast_1d(np.asarray(b, dtype=np.float64))
+        if b_arr.ndim != 1 or len(b_arr) != A_arr.shape[0]:
+            raise ValueError(
+                f"Constraint RHS b length mismatch: expected ({A_arr.shape[0]},), got {b_arr.shape}."
+            )
+        if np.any(np.isnan(A_arr)) or np.any(np.isnan(b_arr)):
+            raise ValueError("Constraint matrix A and RHS b must not contain NaN values.")
+        if np.any(np.isinf(A_arr)):
+            raise ValueError("Constraint matrix A must be finite.")
+        for r_idx in range(A_arr.shape[0]):
+            A_rows.append(A_arr[r_idx].copy())
+            b_vals.append(float(b_arr[r_idx]))
+
+    # Keep all original constraint indices (including +inf rows) for dual/slack reporting, while
+    # filtering +inf rows only internally if needed; keeping finite rows directly:
+    m_raw = len(b_vals)
+    if m_raw == 0:
+        A_mat = np.zeros((0, n), dtype=np.float64)
+        b_vec = np.zeros(0, dtype=np.float64)
+    else:
+        A_mat = np.ascontiguousarray(np.vstack(A_rows), dtype=np.float64)
+        b_vec = np.ascontiguousarray(np.asarray(b_vals, dtype=np.float64))
+
+    # Box & lattice bounds:
+    xmin_raw = _broadcast_1d_param(x_min, n, "x_min", 0.0)
+    xmax_raw = _broadcast_1d_param(x_max, n, "x_max", np.inf, allow_inf=True)
+    if np.any(xmin_raw < 0.0):
+        raise ValueError("x_min must be non-negative.")
+    if np.any(xmax_raw < 0.0):
+        raise ValueError("x_max must be non-negative.")
+
+    all_primary_discrete = all(isinstance(d, DiscreteDistribution) for d in demand_list)
+    has_case_pack = case_pack is not None
+    if has_case_pack:
+        cp_arr = _broadcast_1d_param(case_pack, n, "case_pack", 1.0)
+        if np.any(cp_arr <= 0.0):
+            raise ValueError("case_pack values must be strictly positive.")
+    else:
+        cp_arr = np.ones(n, dtype=np.float64)
+
+    is_lattice = has_case_pack or ((r_norm != "none") and all_primary_discrete)
+    return_int_dtype = is_lattice and (r_norm != "none") and all_primary_discrete and bool(
+        np.all(np.abs(cp_arr - np.rint(cp_arr)) <= 1e-9)
+    )
+    if return_int_dtype:
+        cp_arr = np.rint(cp_arr).astype(np.float64)
+
+    if is_lattice:
+        step_vec = np.ascontiguousarray(cp_arr, dtype=np.float64)
+        x_lb = np.ceil((xmin_raw - 1e-12) / step_vec) * step_vec
+        x_lb = np.maximum(0.0, x_lb)
+        x_ub = np.where(
+            np.isfinite(xmax_raw),
+            np.floor((xmax_raw + 1e-12) / step_vec) * step_vec,
+            np.inf,
+        )
+    else:
+        step_vec = np.zeros(n, dtype=np.float64)
+        x_lb = xmin_raw.copy()
+        x_ub = xmax_raw.copy()
+
+    def _finish_infeasible(
+        msg: str,
+        lhs_diag: np.ndarray | None = None,
+        method_tag: str = "feasibility_check",
+    ) -> NewsvendorResult:
+        if raise_on_infeasible:
+            raise ValueError(msg)
+        if lhs_diag is None:
+            lhs_out = np.full(m_raw, np.nan, dtype=np.float64)
+            slack_out = np.full(m_raw, np.nan, dtype=np.float64)
+            max_v = float("nan")
+        else:
+            lhs_out = lhs_diag.astype(np.float64)
+            slack_out = b_vec - lhs_out
+            max_v = float(np.max(np.maximum(0.0, lhs_out - b_vec))) if m_raw > 0 else 0.0
+        return NewsvendorResult(
+            x=np.full(n, np.nan, dtype=np.float64),
+            status="infeasible",
+            is_feasible=False,
+            expected_cost=float("nan"),
+            expected_profit=float("nan"),
+            dual_variables=np.zeros(m_raw, dtype=np.float64),
+            constraint_lhs=lhs_out,
+            constraint_slack=slack_out,
+            max_violation=max_v,
+            method_used=method_tag,
+            message=msg,
+        )
+
+    # Check 0: Empty portfolio (N == 0):
+    if n == 0:
+        if m_raw > 0 and np.any(b_vec < -1e-9):
+            bad_m = int(np.argmin(b_vec))
+            return _finish_infeasible(
+                f"Infeasible empty problem: constraint {bad_m} has negative RHS b={b_vec[bad_m]:.4f} < 0.",
+                lhs_diag=np.zeros(m_raw, dtype=np.float64),
+            )
+        return NewsvendorResult(
+            x=np.empty(0, dtype=np.int64 if return_int_dtype else np.float64),
+            status="optimal",
+            is_feasible=True,
+            expected_cost=0.0,
+            expected_profit=0.0,
+            dual_variables=np.zeros(m_raw, dtype=np.float64),
+            constraint_lhs=np.zeros(m_raw, dtype=np.float64),
+            constraint_slack=b_vec.copy(),
+            max_violation=0.0,
+            method_used="unconstrained",
+            message="Optimal (empty product portfolio).",
+        )
+
+    # Check 1: Box / case-pack lattice bounds x_lb <= x_ub:
+    bad_box = np.flatnonzero(x_lb > x_ub + 1e-12)
+    if len(bad_box) > 0:
+        idx0 = int(bad_box[0])
+        return _finish_infeasible(
+            f"Infeasible bounds for item {idx0}: effective lower bound {x_lb[idx0]:.4g} "
+            f"(from x_min={xmin_raw[idx0]:.4g}, case_pack={cp_arr[idx0]:.4g}) exceeds "
+            f"effective upper bound {x_ub[idx0]:.4g} (from x_max={xmax_raw[idx0]:.4g})."
+        )
+
+    # Check 2: Upfront O(M*N) row-wise lower-bound capacity check:
+    feas_tol_vec = np.where(np.isfinite(b_vec), float(tol) * np.maximum(1.0, np.abs(b_vec)) * 1e-3, 0.0)
+    feas_tol_vec = np.maximum(feas_tol_vec, 1e-9)
+    if m_raw > 0:
+        if np.any(b_vec == -np.inf):
+            bad_m = int(np.flatnonzero(b_vec == -np.inf)[0])
+            return _finish_infeasible(f"Infeasible: constraint {bad_m} has b = -inf.")
+        A_pos = np.maximum(A_mat, 0.0)
+        A_neg = np.minimum(A_mat, 0.0)
+        with np.errstate(invalid="ignore", over="ignore"):
+            neg_contrib = np.where(A_neg < 0.0, A_neg * x_ub[None, :], 0.0)
+        min_row_lhs = A_pos @ x_lb + np.sum(neg_contrib, axis=1)
+        viol_rows = np.flatnonzero(np.isfinite(b_vec) & (min_row_lhs > b_vec + feas_tol_vec))
+        if len(viol_rows) > 0:
+            m0 = int(viol_rows[0])
+            lhs_at_lb = A_mat @ x_lb
+            return _finish_infeasible(
+                f"Infeasible: minimum feasible resource usage on constraint {m0} is "
+                f"{min_row_lhs[m0]:.4f} > capacity b[{m0}]={b_vec[m0]:.4f} "
+                f"(violation={min_row_lhs[m0] - b_vec[m0]:.4f}).",
+                lhs_diag=lhs_at_lb,
+            )
+
+    # Filter out trivial +inf constraint rows for active optimization, then map duals back:
+    active_con_idx = np.flatnonzero(np.isfinite(b_vec)) if m_raw > 0 else np.empty(0, dtype=np.int64)
+    A_act = np.ascontiguousarray(A_mat[active_con_idx], dtype=np.float64)
+    b_act = np.ascontiguousarray(b_vec[active_con_idx], dtype=np.float64)
+    tol_act = np.ascontiguousarray(feas_tol_vec[active_con_idx], dtype=np.float64)
+    m_act = len(active_con_idx)
+
+    # Prepare shelf-life distributions & economic coefficients:
+    if shelf_life_distributions is None:
+        sl_list: list[PredictiveDistribution | tuple[float, float] | None] = [None] * n
+    else:
+        sl_list = list(shelf_life_distributions)
+        if len(sl_list) != n:
+            raise ValueError(
+                f"shelf_life_distributions length mismatch: expected {n}, got {len(sl_list)}."
+            )
+
+    has_sl = np.array([d is not None for d in sl_list], dtype=bool)
+    cu_vec = np.ascontiguousarray(sp - pc + sh, dtype=np.float64)
+    co_vec = np.ascontiguousarray(np.where(has_sl, hc, (pc - sv) + hc), dtype=np.float64)
+    cu_plus_co_vec = np.ascontiguousarray(np.maximum(0.0, cu_vec + co_vec), dtype=np.float64)
+    cexp_vec = np.ascontiguousarray(np.where(has_sl, pc - sv, 0.0), dtype=np.float64)
+    asymptotic_slopes = -cu_vec + cu_plus_co_vec + cexp_vec
+
+    (
+        p_tags, p_means, p_q9995, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin,
+        p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+    ) = _pack_distribution_slots(demand_list)
+    (
+        s_tags, s_means, s_q9995, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin,
+        s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+    ) = _pack_distribution_slots(sl_list)
+
+    use_round_adj = bool(is_lattice and (r_norm == "round") and np.all(step_vec == 1.0))
+    q9995_top = np.maximum(p_q9995, s_q9995)
+    search_cap = np.maximum(x_lb + np.maximum(100.0, 20.0 * step_vec), 4.0 * q9995_top + 100.0)
+    search_cap = np.where(np.isfinite(x_ub), x_ub, search_cap)
+    init_hi = np.minimum(search_cap, np.maximum(x_lb + np.maximum(1.0, step_vec), q9995_top))
+
+    packed_args = (
+        cu_vec, cu_plus_co_vec, cexp_vec,
+        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+    )
+
+    def _finalize_optimal(
+        x_sol_float: np.ndarray,
+        duals_act: np.ndarray,
+        method_tag: str,
+        msg: str = "Optimal solution found.",
+    ) -> NewsvendorResult:
+        if is_lattice:
+            x_clean = x_lb + np.rint((x_sol_float - x_lb) / step_vec) * step_vec
+            x_clean = np.clip(x_clean, x_lb, x_ub)
+        else:
+            x_clean = np.clip(x_sol_float, x_lb, x_ub)
+
+        total_cost = float(_eval_total_cost_numba(x_clean, *packed_args))
+        base_margin = float(np.dot(sp - pc, p_means))
+        total_profit = base_margin - total_cost
+
+        full_duals = np.zeros(m_raw, dtype=np.float64)
+        if m_act > 0:
+            full_duals[active_con_idx] = np.maximum(0.0, duals_act)
+
+        lhs_full = (A_mat @ x_clean) if m_raw > 0 else np.zeros(0, dtype=np.float64)
+        slack_full = b_vec - lhs_full
+        max_v = float(np.max(np.maximum(0.0, lhs_full[active_con_idx] - b_act))) if m_act > 0 else 0.0
+        if max_v <= float(np.max(tol_act)) if m_act > 0 else True:
+            if max_v < 1e-12:
+                max_v = 0.0
+
+        x_out = np.rint(x_clean).astype(np.int64) if return_int_dtype else x_clean.astype(np.float64)
+        return NewsvendorResult(
+            x=x_out,
+            status="optimal",
+            is_feasible=True,
+            expected_cost=total_cost,
+            expected_profit=total_profit,
+            dual_variables=full_duals,
+            constraint_lhs=lhs_full,
+            constraint_slack=slack_full,
+            max_violation=max_v,
+            method_used=method_tag,
+            message=msg,
+        )
+
+    # Evaluate unconstrained (box/lattice-constrained, lambda=0) minimizer x_unc:
+    zero_gamma = np.zeros(n, dtype=np.float64)
+    x_unc = _solve_all_items_penalized_numba(
+        zero_gamma, x_lb, x_ub, step_vec, init_hi, search_cap, use_round_adj, *packed_args
+    )
+
+    if m_act == 0:
+        return _finalize_optimal(x_unc, np.zeros(0, dtype=np.float64), "unconstrained")
+
+    lhs_unc = A_act @ x_unc
+    if np.all(lhs_unc <= b_act + tol_act):
+        return _finalize_optimal(
+            x_unc,
+            np.zeros(m_act, dtype=np.float64),
+            "unconstrained",
+            msg="Unconstrained newsvendor solution satisfies all capacity constraints.",
+        )
+
+    all_nonneg_A = bool(np.all(A_act >= 0.0))
+    has_neg_A_per_item = np.any(A_act < 0.0, axis=0)
+
+    # Fast Path: 1D non-negative constraint (M == 1, A >= 0) in "auto" or "lagrangian" mode
+    # (except continuous mode over DiscreteDistribution atoms where LP gives exact fractional split):
+    use_1d_bisect = (
+        m_act == 1
+        and all_nonneg_A
+        and m_norm in ("auto", "lagrangian")
+        and (is_lattice or not all_primary_discrete)
+    )
+    if use_1d_bisect:
+        x_1d, lam_1d = _bisect_1d_constrained_numba(
+            A_act[0],
+            float(b_act[0]),
+            x_lb,
+            x_ub,
+            step_vec,
+            x_unc,
+            search_cap,
+            use_round_adj,
+            int(max_iters),
+            float(tol),
+            *packed_args,
+        )
+        lam_arr = np.array([lam_1d], dtype=np.float64)
+        if is_lattice and polish_discrete:
+            x_1d = _primal_polish_lattice_numba(
+                x_1d, A_act, b_act, lam_arr, x_lb, x_ub, step_vec, tol_act, True, *packed_args
+            )
+        return _finalize_optimal(x_1d, lam_arr, "bisection_1d")
+
+    def _eval_item_cost_py(idx_i: int, x_val: float) -> float:
+        return float(_eval_item_cost_numba(idx_i, x_val, *packed_args, use_round_adj))
+
+    # Helper to run HiGHS LP and/or 2-pass MILP:
+    def _run_highs_solver(solve_milp: bool) -> tuple[bool, np.ndarray, np.ndarray, str, str]:
+        c_vec, ub_vec, integ, A_csc, b_rhs, item_idx_arr, scale_arr, any_coarse = _build_incremental_pwl_model(
+            A=A_act,
+            b=b_act,
+            x_lb=x_lb,
+            x_ub=x_ub,
+            step_vec=step_vec,
+            x_unc=x_unc,
+            q9995_top=q9995_top,
+            has_neg_A=has_neg_A_per_item,
+            is_lattice=is_lattice,
+            max_breakpoints=int(max_breakpoints),
+            eval_item_cost_fn=_eval_item_cost_py,
+            asymptotic_slopes=asymptotic_slopes,
+        )
+        if len(c_vec) == 0:
+            if np.all(b_rhs >= -tol_act):
+                return True, x_lb.copy(), np.zeros(m_act, dtype=np.float64), "highs_lp", "Optimal (fixed bounds)."
+            return False, x_lb.copy(), np.zeros(m_act, dtype=np.float64), "highs_lp", "Infeasible fixed bounds."
+
+        bounds_lp = list(zip(np.zeros(len(c_vec), dtype=np.float64), ub_vec))
+        lp_res = optimize.linprog(
+            c=c_vec,
+            A_ub=A_csc,
+            b_ub=b_rhs,
+            bounds=bounds_lp,
+            method="highs",
+        )
+        if not lp_res.success:
+            return (
+                False,
+                x_lb.copy(),
+                np.zeros(m_act, dtype=np.float64),
+                "highs_lp",
+                f"Infeasible linear constraints certified by HiGHS LP ({lp_res.message}).",
+            )
+
+        marg = getattr(lp_res.ineqlin, "marginals", None)
+        duals = np.maximum(0.0, -np.asarray(marg, dtype=np.float64)) if marg is not None else np.zeros(m_act)
+        x_lp = _reconstruct_x_from_deltas(np.asarray(lp_res.x, dtype=np.float64), x_lb, item_idx_arr, scale_arr)
+
+        if not solve_milp:
+            # In continuous mode, run 1 zoomed local LP pass if non-discrete distributions are present:
+            if not is_lattice and not all_primary_discrete:
+                c2, ub2, _, A2, b2, idx2, sc2, _ = _build_incremental_pwl_model(
+                    A=A_act,
+                    b=b_act,
+                    x_lb=x_lb,
+                    x_ub=x_ub,
+                    step_vec=step_vec,
+                    x_unc=x_unc,
+                    q9995_top=q9995_top,
+                    has_neg_A=has_neg_A_per_item,
+                    is_lattice=False,
+                    max_breakpoints=int(max_breakpoints),
+                    eval_item_cost_fn=_eval_item_cost_py,
+                    asymptotic_slopes=asymptotic_slopes,
+                    zoom_centers=x_lp,
+                )
+                lp2 = optimize.linprog(
+                    c=c2,
+                    A_ub=A2,
+                    b_ub=b2,
+                    bounds=list(zip(np.zeros(len(c2)), ub2)),
+                    method="highs",
+                )
+                if lp2.success:
+                    x_lp = _reconstruct_x_from_deltas(np.asarray(lp2.x, dtype=np.float64), x_lb, idx2, sc2)
+                    m2 = getattr(lp2.ineqlin, "marginals", None)
+                    if m2 is not None:
+                        duals = np.maximum(0.0, -np.asarray(m2, dtype=np.float64))
+            return True, x_lp, duals, "highs_lp", "Optimal LP solution."
+
+        # MILP solve for discrete / case-pack lattice:
+        milp_con = optimize.LinearConstraint(A_csc, -np.inf, b_rhs)
+        milp_bounds = optimize.Bounds(np.zeros(len(c_vec), dtype=np.float64), ub_vec)
+        milp_res = optimize.milp(
+            c=c_vec,
+            integrality=integ,
+            bounds=milp_bounds,
+            constraints=milp_con,
+        )
+        if not milp_res.success or milp_res.x is None:
+            return (
+                False,
+                x_lb.copy(),
+                duals,
+                "highs_milp",
+                f"Infeasible integer/case-pack constraints certified by HiGHS MILP ({milp_res.message}).",
+            )
+        x_milp = _reconstruct_x_from_deltas(np.asarray(milp_res.x, dtype=np.float64), x_lb, item_idx_arr, scale_arr)
+
+        # Pass 2 local unit-pack refinement if any SKU had coarse breakpoints (total_steps > max_breakpoints):
+        if any_coarse:
+            c2, ub2, integ2, A2, b2, idx2, sc2, _ = _build_incremental_pwl_model(
+                A=A_act,
+                b=b_act,
+                x_lb=x_lb,
+                x_ub=x_ub,
+                step_vec=step_vec,
+                x_unc=x_unc,
+                q9995_top=q9995_top,
+                has_neg_A=has_neg_A_per_item,
+                is_lattice=True,
+                max_breakpoints=int(max_breakpoints),
+                eval_item_cost_fn=_eval_item_cost_py,
+                asymptotic_slopes=asymptotic_slopes,
+                zoom_centers=x_milp,
+                zoom_radius_steps=16,
+            )
+            milp2 = optimize.milp(
+                c=c2,
+                integrality=integ2,
+                bounds=optimize.Bounds(np.zeros(len(c2), dtype=np.float64), ub2),
+                constraints=optimize.LinearConstraint(A2, -np.inf, b2),
+            )
+            if milp2.success and milp2.x is not None:
+                x_milp = _reconstruct_x_from_deltas(np.asarray(milp2.x, dtype=np.float64), x_lb, idx2, sc2)
+
+        return True, x_milp, duals, "highs_milp", "Optimal MILP solution."
+
+    # Direct HiGHS mode (or continuous mode on piecewise-linear DiscreteDistribution atoms):
+    if m_norm == "highs" or (not is_lattice and all_primary_discrete):
+        ok, x_h, duals_h, tag_h, msg_h = _run_highs_solver(solve_milp=is_lattice)
+        if not ok:
+            return _finish_infeasible(msg_h, lhs_diag=A_mat @ x_lb, method_tag=tag_h)
+        return _finalize_optimal(x_h, duals_h, tag_h, msg=msg_h)
+
+    # Hybrid ("auto") or Pure ("lagrangian") multi-constraint Lagrangian solver:
+    if m_norm == "auto":
+        ok_lp, x_lp_init, lam_init, tag_lp, msg_lp = _run_highs_solver(solve_milp=False)
+        if not ok_lp:
+            return _finish_infeasible(msg_lp, lhs_diag=A_mat @ x_lb, method_tag=tag_lp)
+    else:
+        lam_init = np.zeros(m_act, dtype=np.float64)
+
+    # Maximize the Lagrangian dual D(lambda) <=> minimize Phi(lambda) = -D(lambda) for lambda >= 0:
+    # In continuous mode, evaluate smooth exact primal x*(lambda); in lattice mode, refine duals on
+    # the smooth continuous relaxation (step=0) first if continuous distributions exist, or via
+    # regularized subgradient / L-BFGS-B around lam_init:
+    zero_steps = np.zeros(n, dtype=np.float64)
+
+    def _dual_neg_obj_and_grad(lam_vec: np.ndarray) -> tuple[float, np.ndarray]:
+        lam_c = np.maximum(0.0, np.asarray(lam_vec, dtype=np.float64))
+        gamma = A_act.T @ lam_c
+        st_eval = step_vec if (is_lattice and m_norm == "lagrangian") else zero_steps
+        x_star = _solve_all_items_penalized_numba(
+            gamma,
+            x_lb,
+            x_ub,
+            st_eval,
+            x_unc,
+            search_cap,
+            use_round_adj and (is_lattice and m_norm == "lagrangian"),
+            *packed_args,
+        )
+        f_tot = _eval_total_cost_numba(x_star, *packed_args)
+        # Phi(lambda) = lambda^T b - [f(x*) + (lambda^T A) x*] = lambda^T (b - A x*) - f(x*)
+        residual = b_act - (A_act @ x_star)
+        phi = float(np.dot(lam_c, residual) - f_tot)
+        return phi, residual
+
+    dual_bounds = [(0.0, None)] * m_act
+    opt_res = optimize.minimize(
+        _dual_neg_obj_and_grad,
+        x0=lam_init,
+        jac=True,
+        method="L-BFGS-B",
+        bounds=dual_bounds,
+        options={"maxiter": int(max_iters), "ftol": float(tol) * 1e-4, "gtol": float(tol)},
+    )
+    lam_opt = np.maximum(0.0, np.asarray(opt_res.x, dtype=np.float64))
+
+    # For pure "lagrangian" on discrete lattices where L-BFGS-B line search can stop early on step
+    # discontinuities, run projected Polyak/diminishing subgradient + coordinate bisection polish:
+    if m_norm == "lagrangian":
+        best_phi, _ = _dual_neg_obj_and_grad(lam_opt)
+        best_lam = lam_opt.copy()
+        lam_curr = lam_opt.copy()
+        row_norm_sq = np.maximum(1e-12, np.sum(A_act * A_act, axis=1))
+        for it in range(int(max_iters)):
+            gamma = A_act.T @ lam_curr
+            x_sub = _solve_all_items_penalized_numba(
+                gamma, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj, *packed_args
+            )
+            viol_vec = (A_act @ x_sub) - b_act
+            f_sub = _eval_total_cost_numba(x_sub, *packed_args)
+            phi_sub = float(-np.dot(lam_curr, viol_vec) - f_sub)
+            if phi_sub < best_phi:
+                best_phi = phi_sub
+                best_lam = lam_curr.copy()
+            if np.max(np.abs(np.where(lam_curr > 0.0, viol_vec, np.maximum(0.0, viol_vec)))) <= float(tol):
+                break
+            alpha_step = 1.0 / math.sqrt(float(it) + 4.0)
+            lam_curr = np.maximum(0.0, lam_curr + alpha_step * (viol_vec / row_norm_sq))
+        lam_opt = best_lam
+
+    gamma_opt = A_act.T @ lam_opt
+    x_cand = _solve_all_items_penalized_numba(
+        gamma_opt, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj, *packed_args
+    )
+
+    if is_lattice:
+        x_cand = _primal_polish_lattice_numba(
+            x_cand,
+            A_act,
+            b_act,
+            lam_opt,
+            x_lb,
+            x_ub,
+            step_vec,
+            tol_act,
+            bool(polish_discrete),
+            *packed_args,
+        )
+        max_viol = float(np.max((A_act @ x_cand) - b_act - tol_act))
+        if max_viol > 0.0:
+            if m_norm == "auto":
+                ok_m, x_m, duals_m, tag_m, msg_m = _run_highs_solver(solve_milp=True)
+                if not ok_m:
+                    return _finish_infeasible(msg_m, lhs_diag=A_mat @ x_lb, method_tag=tag_m)
+                return _finalize_optimal(x_m, duals_m, tag_m, msg=msg_m)
+            return _finish_infeasible(
+                f"Lagrangian solver did not find a feasible lattice vector (max violation={max_viol:.4f}); "
+                "use method='auto' or method='highs' for mixed-sign integer constraints.",
+                lhs_diag=A_mat @ x_cand,
+                method_tag="lagrangian",
+            )
+        return _finalize_optimal(
+            x_cand,
+            lam_opt,
+            "hybrid_lp_lagrangian" if m_norm == "auto" else "lagrangian",
+        )
+
+    # Continuous mode feasibility verification:
+    max_viol_c = float(np.max((A_act @ x_cand) - b_act - np.maximum(tol_act, float(tol) * np.maximum(1.0, np.abs(b_act)))))
+    if max_viol_c > 0.0:
+        if m_norm == "auto":
+            return _finalize_optimal(x_lp_init, lam_init, "highs_lp")
+        return _finish_infeasible(
+            f"Lagrangian dual did not converge to a feasible primal solution (max violation={max_viol_c:.4f}); "
+            "use method='auto' or method='highs'.",
+            lhs_diag=A_mat @ x_cand,
+            method_tag="lagrangian",
+        )
+    return _finalize_optimal(
+        x_cand,
+        lam_opt,
+        "hybrid_lp_lagrangian" if m_norm == "auto" else "lagrangian",
+    )
+
+
+def _resolve_df_vector_or_scalar(
+    sub_df: pd.DataFrame,
+    spec: Any,
+    full_len: int,
+    pos_idx: np.ndarray | None,
+    name: str,
+) -> Any:
+    """Resolve scalar, column-name ``str``, or 1D array specification on ``sub_df``."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        if spec not in sub_df.columns:
+            raise ValueError(f"{name} column {spec!r} not found in DataFrame.")
+        return sub_df[spec].to_numpy(dtype=np.float64)
+    if np.ndim(spec) == 0:
+        return float(spec)
+    arr = np.asarray(spec, dtype=np.float64)
+    if len(arr) == len(sub_df):
+        return arr
+    if pos_idx is not None and len(arr) == full_len:
+        return arr[pos_idx]
+    raise ValueError(
+        f"{name} length mismatch: got {len(arr)}, expected {len(sub_df)} (group size) or {full_len} (DataFrame size)."
+    )
+
+
+def _solve_constrained_newsvendor_df(
+    df: pd.DataFrame,
+    *,
+    total_budget: float | dict[object, float] | None = float("inf"),
+    constraints: dict[str, float | dict[object, float]] | None = None,
+    A: np.ndarray | Sequence[Sequence[float]] | None = None,
+    b: np.ndarray | Sequence[float] | float | None = None,
+    x_min: float | int | str | Sequence[float] | np.ndarray | None = None,
+    x_max: float | int | str | Sequence[float] | np.ndarray | None = None,
+    case_pack: float | int | str | Sequence[float] | np.ndarray | None = None,
+    shelf_life: int | float | str | Sequence[float | int | None] | np.ndarray | None = None,
+    shelf_life_dist_col: str = "shelf_life_distribution",
+    clt_threshold: int = 30,
+    holding_cost: float | str | Sequence[float] | np.ndarray | None = None,
+    out_col_name: str = "target_inventory",
+    group_cols: list[str] | None = None,
+    quantile_rounding: str = "ceil",
+    method: str = "auto",
+    polish_discrete: bool = True,
+    raise_on_infeasible: bool = True,
+) -> pd.DataFrame:
+    """
+    DataFrame wrapper around :func:`solve_constrained_newsvendor`, supporting store/period
+    grouping, column-mapped multi-resource ``constraints={"volume": 100.0, ...}``, Type-1 MOQ
+    floor ``x_min``, ``case_pack``, and ``shelf_life`` perishability.
+    """
+    work_df = df
+    if shelf_life_dist_col not in work_df.columns and shelf_life is not None:
+        work_df = compute_shelf_life_demand(
+            work_df,
+            shelf_life=shelf_life,
+            clt_threshold=clt_threshold,
+            out_col=shelf_life_dist_col,
+        )
+
+    has_salvage = "salvage_value" in work_df.columns
+    has_sl_col = shelf_life_dist_col in work_df.columns
+    full_len = len(work_df)
+
+    drop_cols = [c for c in ("demand_distribution", shelf_life_dist_col) if c in work_df.columns]
+    result_df = work_df.drop(columns=drop_cols).copy()
+
+    def _solve_group(sub: pd.DataFrame, group_key: object, pos_idx: np.ndarray | None) -> NewsvendorResult:
+        grp_budget = (
+            None
+            if total_budget is None
+            else _resolve_group_budget(total_budget, group_key, sub)
+        )
+        A_rows_g: list[np.ndarray] = []
+        b_vals_g: list[float] = []
+        if constraints:
+            for col_name, cap_spec in constraints.items():
+                if col_name not in sub.columns:
+                    raise ValueError(f"Constraint resource column {col_name!r} not found in DataFrame.")
+                cap_val = _resolve_group_budget(cap_spec, group_key, sub)
+                A_rows_g.append(sub[col_name].to_numpy(dtype=np.float64))
+                b_vals_g.append(float(cap_val))
+        if A is not None or b is not None:
+            if A is None or b is None:
+                raise ValueError("Both 'A' and 'b' must be supplied together.")
+            A_raw = np.asarray(A, dtype=np.float64)
+            if A_raw.ndim == 1:
+                A_raw = A_raw[None, :]
+            if A_raw.shape[1] == len(sub):
+                A_sub = A_raw
+            elif pos_idx is not None and A_raw.shape[1] == full_len:
+                A_sub = A_raw[:, pos_idx]
+            else:
+                raise ValueError(
+                    f"Matrix A has {A_raw.shape[1]} columns, expected group size {len(sub)}."
+                )
+            b_raw = np.atleast_1d(np.asarray(b, dtype=np.float64))
+            for r_i in range(A_sub.shape[0]):
+                A_rows_g.append(A_sub[r_i])
+                b_vals_g.append(float(b_raw[r_i]))
+
+        A_g = np.vstack(A_rows_g) if A_rows_g else None
+        b_g = np.asarray(b_vals_g, dtype=np.float64) if b_vals_g else None
+
+        xmin_g = _resolve_df_vector_or_scalar(sub, x_min, full_len, pos_idx, "x_min")
+        xmax_g = _resolve_df_vector_or_scalar(sub, x_max, full_len, pos_idx, "x_max")
+        cp_g = _resolve_df_vector_or_scalar(sub, case_pack, full_len, pos_idx, "case_pack")
+        hc_g = _resolve_df_vector_or_scalar(sub, holding_cost, full_len, pos_idx, "holding_cost")
+        if hc_g is None and "unit_holding_cost" in sub.columns:
+            hc_g = sub["unit_holding_cost"].to_numpy(dtype=np.float64)
+
+        res = solve_constrained_newsvendor(
+            demand_distributions=sub["demand_distribution"],
+            selling_price=sub["sell_price"].to_numpy(dtype=np.float64),
+            purchase_cost=sub["purchase_cost"].to_numpy(dtype=np.float64),
+            shortage_penalty=sub["shortage_penalty"].to_numpy(dtype=np.float64),
+            salvage_value=sub["salvage_value"].to_numpy(dtype=np.float64) if has_salvage else None,
+            A=A_g,
+            b=b_g,
+            available_budget=grp_budget,
+            x_min=xmin_g,
+            x_max=xmax_g,
+            case_pack=cp_g,
+            shelf_life_distributions=sub[shelf_life_dist_col] if has_sl_col else None,
+            holding_cost=hc_g,
+            quantile_rounding=quantile_rounding,
+            method=method,
+            polish_discrete=polish_discrete,
+            raise_on_infeasible=False,
+        )
+        if not res.is_feasible and raise_on_infeasible:
+            prefix = f"Group {group_key!r}: " if group_key is not None else ""
+            raise ValueError(f"{prefix}{res.message}")
+        return res
+
+    has_dict_cap = isinstance(total_budget, dict) or any(
+        isinstance(v, dict) for v in (constraints or {}).values()
+    )
+    if group_cols is not None:
+        valid_group_cols = [c for c in group_cols if c in work_df.columns]
+        if valid_group_cols and (
+            work_df[valid_group_cols].drop_duplicates().shape[0] > 1 or has_dict_cap
+        ):
+            pos_df = work_df[valid_group_cols].reset_index(drop=True)
+            groups = list(pos_df.groupby(valid_group_cols, observed=True).indices.items())
+            group_results: dict[object, NewsvendorResult] = {}
+            out_chunks: list[tuple[np.ndarray, np.ndarray]] = []
+            any_float = False
+            for group_key, pos_idx in groups:
+                sub = work_df.iloc[pos_idx]
+                res_g = _solve_group(sub, group_key, pos_idx)
+                group_results[group_key] = res_g
+                if res_g.x.dtype.kind == "f":
+                    any_float = True
+                out_chunks.append((pos_idx, res_g.x))
+
+            out_arr = np.empty(full_len, dtype=np.float64 if any_float else np.int64)
+            for pos_idx, x_g in out_chunks:
+                out_arr[pos_idx] = x_g
+            result_df[out_col_name] = out_arr
+            result_df.attrs["newsvendor_results"] = group_results
+            return result_df
+
+    res_single = _solve_group(work_df, None, None)
+    result_df[out_col_name] = res_single.x
+    result_df.attrs["newsvendor_result"] = res_single
+    return result_df
+

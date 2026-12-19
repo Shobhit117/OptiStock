@@ -26,6 +26,7 @@ work seamlessly via :func:`coerce_policy`.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Callable
 
@@ -250,19 +251,51 @@ class ForecastKingsPolicy(ReplenishmentPolicy):
 @dataclass(frozen=True)
 class NewsvendorPolicy(ReplenishmentPolicy):
     """
-    Budget-constrained multi-product newsvendor policy via Lagrangian shadow-price bisection.
+    Multi-constraint multi-product newsvendor policy (``A @ x <= b``, ``x >= x_min``, case packs,
+    and shelf-life perishability).
 
     Parameters
     ----------
     budget : float | dict[Any, float], default float("inf")
-        Available procurement budget per group (`float("inf")` solves unconstrained critical fractiles).
+        Available procurement budget per group (`float("inf")` solves without a budget row).
     solver : {"exact", "kings", "forecast_kings"}, default "exact"
-        - `"exact"`: Solves over `df[dist_col]` (`DiscreteDistribution` or `ContinuousQuantileDistribution`).
+        - `"exact"`: Solves over `df[dist_col]` (`DiscreteDistribution`, `ContinuousQuantileDistribution`,
+          or `GaussianDemandDistribution`).
         - `"kings"`: Solves over trailing/seasonal Gaussian King's DDLT quantiles.
         - `"forecast_kings"`: Solves over multi-horizon forecast cycle stock + King's Gaussian sigma.
     rounding : str, default "auto"
         `"ceil"`, `"round"`, `"none"` (continuous `float64`), or `"auto"` (`"ceil"` for `"exact"`
         in int mode, `"round"` for King's in int mode, `"none"` in float mode).
+    constraints : dict[str, float | dict[Any, float]] | None, default None
+        Additional linear capacity constraints mapping DataFrame per-unit resource columns
+        (e.g. `"unit_volume"`, `"cold_weight"`) to scalar or per-group capacities.
+    A : np.ndarray | Sequence[Sequence[float]] | None, default None
+        Optional explicit ``(M, N)`` linear constraint matrix ``A @ x <= b``.
+    b : np.ndarray | Sequence[float] | float | None, default None
+        Optional explicit ``(M,)`` capacity vector corresponding to ``A``.
+    x_min : float | int | str | Sequence[float] | np.ndarray | None, default None
+        Type-1 MOQ hard floor ``x >= x_min`` on target inventory (scalar, DataFrame column name, or 1D array).
+    x_max : float | int | str | Sequence[float] | np.ndarray | None, default None
+        Optional upper bound ``x <= x_max`` on target inventory.
+    case_pack : float | int | str | Sequence[float] | np.ndarray | None, default None
+        Optional target-inventory case-pack lattice step ``p_i > 0``.
+    shelf_life : int | float | str | Sequence[float | int | None] | np.ndarray | None, default None
+        Optional shelf life in periods (scalar, column name, or array). Automatically computes
+        demand-during-shelf-life distributions (with CLT approximation for ``L >= clt_threshold``)
+        when ``shelf_life_dist_col`` is not already attached to `df`.
+    shelf_life_dist_col : str, default "shelf_life_distribution"
+        Column name holding precomputed or auto-computed demand-during-shelf-life distributions.
+    clt_threshold : int, default 30
+        Shelf-life threshold ``L >= clt_threshold`` at which CLT :class:`GaussianDemandDistribution`
+        is used instead of ``L``-fold discrete convolution.
+    holding_cost : float | str | Sequence[float] | np.ndarray | None, default None
+        Optional per-unit carry-over holding cost ``h_i >= 0``.
+    opt_method : {"auto", "lagrangian", "highs"}, default "auto"
+        Optimization backend for `solver="exact"`.
+    polish_discrete : bool, default True
+        Whether to greedily pack remaining discrete capacity slack when generalized constraints are used.
+    raise_on_infeasible : bool, default True
+        Whether to raise ``ValueError`` if ``A @ x <= b`` and ``x_min <= x <= x_max`` is infeasible.
     """
 
     budget: float | dict[Any, float] = float("inf")
@@ -274,11 +307,27 @@ class NewsvendorPolicy(ReplenishmentPolicy):
     forecast_prefix: str = "target_t_plus_"
     forecast_suffix: str = "_mu"
     seasonal_period: int | None = None
+    constraints: dict[str, float | dict[Any, float]] | None = None
+    A: np.ndarray | Sequence[Sequence[float]] | None = None
+    b: np.ndarray | Sequence[float] | float | None = None
+    x_min: float | int | str | Sequence[float] | np.ndarray | None = None
+    x_max: float | int | str | Sequence[float] | np.ndarray | None = None
+    case_pack: float | int | str | Sequence[float] | np.ndarray | None = None
+    shelf_life: int | float | str | Sequence[float | int | None] | np.ndarray | None = None
+    shelf_life_dist_col: str = "shelf_life_distribution"
+    clt_threshold: int = 30
+    holding_cost: float | str | Sequence[float] | np.ndarray | None = None
+    opt_method: str = "auto"
+    polish_discrete: bool = True
+    raise_on_infeasible: bool = True
     policy_name: str = "newsvendor"
 
     def __post_init__(self) -> None:
-        if self.budget is None:
-            raise ValueError("'budget' must be provided for NewsvendorPolicy (use float('inf') if unconstrained).")
+        if self.budget is None and self.constraints is None and self.A is None:
+            raise ValueError(
+                "'budget' (or 'constraints' / 'A') must be provided for NewsvendorPolicy "
+                "(use float('inf') if unconstrained)."
+            )
         s_norm = self.solver.strip().lower()
         if s_norm not in ("exact", "kings", "forecast_kings"):
             raise ValueError(
@@ -295,6 +344,15 @@ class NewsvendorPolicy(ReplenishmentPolicy):
             raise ValueError(
                 f"Unsupported NewsvendorPolicy rounding {self.rounding!r}. Choose from 'auto', 'ceil', 'round', 'none'."
             )
+        om = self.opt_method.strip().lower()
+        if om not in ("auto", "lagrangian", "highs"):
+            raise ValueError(
+                f"Unsupported NewsvendorPolicy opt_method {self.opt_method!r}. Choose from 'auto', 'lagrangian', 'highs'."
+            )
+        if (self.A is None) != (self.b is None):
+            raise ValueError("Both 'A' and 'b' must be provided together on NewsvendorPolicy.")
+        if int(self.clt_threshold) < 1:
+            raise ValueError("'clt_threshold' must be >= 1.")
 
     def resolve(self, df: pd.DataFrame, context: PolicyContext) -> pd.DataFrame:
         from opti_stock.inventory.simulation import (
@@ -308,18 +366,35 @@ class NewsvendorPolicy(ReplenishmentPolicy):
         default_int = "ceil" if s_norm == "exact" else "round"
         eff_round = str(_effective_rounding(self.rounding, context.quantity_dtype, default_int_mode=default_int))
         if s_norm == "exact":
+            eff_opt_method = self.opt_method.strip().lower()
+            m_low = self.method.strip().lower()
+            if eff_opt_method == "auto" and m_low in ("auto", "lagrangian", "highs"):
+                eff_opt_method = m_low
             return _resolve_newsvendor_exact(
                 out,
-                budget=self.budget,
+                budget=float("inf") if self.budget is None else self.budget,
                 quantile_rounding=eff_round,
                 target_col=context.target_col,
                 dist_col=context.dist_col,
                 group_cols=context.group_cols,
+                constraints=self.constraints,
+                A=self.A,
+                b=self.b,
+                x_min=self.x_min,
+                x_max=self.x_max,
+                case_pack=self.case_pack,
+                shelf_life=self.shelf_life,
+                shelf_life_dist_col=self.shelf_life_dist_col,
+                clt_threshold=int(self.clt_threshold),
+                holding_cost=self.holding_cost,
+                opt_method=eff_opt_method,
+                polish_discrete=self.polish_discrete,
+                raise_on_infeasible=self.raise_on_infeasible,
             )
         return _resolve_newsvendor_kings(
             out,
             use_forecast=(s_norm == "forecast_kings"),
-            budget=self.budget,
+            budget=float("inf") if self.budget is None else self.budget,
             kings_rounding=eff_round,
             kings_window=self.window,
             kings_method=self.method,

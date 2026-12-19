@@ -116,19 +116,20 @@ def test_moq_modes_and_case_packs_constrain_orders_not_targets():
         simulate_inventory(df_pack, ts_id_cols=["item_id"], policy="precomputed", case_pack=6, order_multiple=12)
 
 
-def test_pipeline_budget_enforced_on_on_hand_plus_in_transit_with_moq_and_case_packs():
-    # Two stores (CA_1, TX_1), 3 SKUs per store across 8 days, lead_time = 2 (so in_transit is active!).
-    # Targets + MOQ=6 + case_pack=6 would easily exceed budget if pipeline (on_hand + in_transit)
-    # were not enforced dynamically on every period.
+def test_simulation_unconstrained_by_budget_while_newsvendor_sets_targets_and_tracks_pipeline_value():
+    # Two stores (CA_1, TX_1), 3 SKUs per store across 8 days, lead_time = 2.
+    # Budget constraint is solved strictly in NewsvendorPolicy on target_inventory, while the
+    # simulation loop runs unconstrained by budget (avoiding conflicts with supplier MOQ / case_pack)
+    # and reports diagnostic `pipeline_value`.
     rows = []
     d_low = DiscreteDistribution.from_parametric("poisson", (3.0, 0))
     d_high = DiscreteDistribution.from_parametric("poisson", (6.0, 0))
-    for st, b_cap in [("CA_1", 130.0), ("TX_1", 95.0)]:
+    for st in ("CA_1", "TX_1"):
         for sku_i, (distr, sp, pc, sh) in enumerate(
             [
-                (d_high, 18.0, 5.0, 4.0),  # high margin-to-cost ratio
-                (d_low, 9.0, 5.0, 1.0),    # medium margin
-                (d_low, 6.0, 5.0, 0.2),    # low margin
+                (d_high, 18.0, 5.0, 4.0),
+                (d_low, 9.0, 5.0, 1.0),
+                (d_low, 6.0, 5.0, 0.2),
             ]
         ):
             for day in range(1, 9):
@@ -148,7 +149,6 @@ def test_pipeline_budget_enforced_on_on_hand_plus_in_transit_with_moq_and_case_p
     panel = pd.DataFrame(rows)
     budgets = {"CA_1": 130.0, "TX_1": 95.0}
 
-    # Test with NewsvendorPolicy AND strict MOQ=6 + case_pack=6 + initial_inventory=0 + lead_time=2:
     res = simulate_inventory(
         panel,
         ts_id_cols=["store_id", "item_id"],
@@ -157,15 +157,19 @@ def test_pipeline_budget_enforced_on_on_hand_plus_in_transit_with_moq_and_case_p
         cycle_time=1,
         policy=NewsvendorPolicy(budget=budgets),
         initial_inventory="zero",
-        min_order_qty=6,
-        case_pack=6,
+        min_order_qty=10,
+        case_pack=10,
         n_mc_simulations=10,
     )
     traj = res.trajectory_df
     assert "pipeline_value" in traj.columns
 
     for (st, _day), g in traj.groupby(["store_id", "day"], observed=True):
-        # Total pipeline inventory after ordering = on_hand_before_demand + in_transit_end:
+        # 1. Newsvendor target_inventory strictly respects the store's budget:
+        target_spend = float(np.sum(g["target_inventory"].to_numpy() * g["purchase_cost"].to_numpy()))
+        assert target_spend <= budgets[st] + 1e-6
+
+        # 2. Diagnostic pipeline_value equals (on_hand_before_demand + in_transit_end) * purchase_cost:
         pipe_val = float(
             np.sum(
                 (g["on_hand_before_demand"].to_numpy() + g["in_transit_end"].to_numpy())
@@ -173,41 +177,35 @@ def test_pipeline_budget_enforced_on_on_hand_plus_in_transit_with_moq_and_case_p
             )
         )
         assert np.isclose(pipe_val, float(g["pipeline_value"].sum()), atol=1e-3)
-        assert pipe_val <= budgets[st] + 1e-6, f"Pipeline value {pipe_val} exceeded budget {budgets[st]} on {st}"
 
-        # Every individual order still obeys MOQ=6 and case_pack=6!
+        # 3. Every order_placed freely obeys supplier MOQ=10 and case_pack=10 without mid-sim budget clipping:
         for q in g["order_placed"].to_numpy():
-            assert q == 0 or (q >= 6 and q % 6 == 0)
+            assert q == 0 or (q >= 10 and q % 10 == 0)
 
-    # Also verify over-stocked carry-over item blocks new orders when pipeline already consumes budget:
-    df_carry = pd.DataFrame(
+    # Verify supplier MOQ=30 ($300 per order) still executes cleanly in simulation even when budget=120:
+    df_moq_sim = pd.DataFrame(
         {
-            "item_id": ["overstocked", "overstocked", "starved", "starved"],
-            "day": [1, 2, 1, 2],
-            "target_t_plus_0": [0, 0, 5, 5],
-            "target_inventory": [4, 4, 10, 10],
-            "purchase_cost": [10.0, 10.0, 10.0, 10.0],
-            "sell_price": [15.0, 15.0, 20.0, 20.0],
-            "shortage_penalty": [1.0, 1.0, 2.0, 2.0],
+            "item_id": ["sku_a", "sku_a"],
+            "day": [1, 2],
+            "target_t_plus_0": [2, 2],
+            "target_inventory": [10, 10],
+            "purchase_cost": [10.0, 10.0],
+            "sell_price": [20.0, 20.0],
+            "shortage_penalty": [2.0, 2.0],
         }
     )
-    # Sorted item order is ["overstocked", "starved"]. Initial inventory = [10, 0] -> $100 already tied up!
-    # With pipeline budget = $120, only $20 (2 units) Open-To-Buy remains on Day 1 for "starved" (not 10 units!):
-    res_carry = simulate_inventory(
-        df_carry,
+    res_moq = simulate_inventory(
+        df_moq_sim,
         ts_id_cols=["item_id"],
         period_col="day",
-        lead_time=2,
+        lead_time=1,
         policy="precomputed",
         budget=120.0,
-        initial_inventory=np.array([10, 0]),
+        initial_inventory=0,
+        min_order_qty=30,
     )
-    tr_c = res_carry.trajectory_df
-    day1_orders = dict(zip(tr_c[tr_c["day"] == 1]["item_id"], tr_c[tr_c["day"] == 1]["order_placed"]))
-    assert day1_orders["overstocked"] == 0
-    assert day1_orders["starved"] == 2
-    for _day, g in tr_c.groupby("day"):
-        assert float(g["pipeline_value"].sum()) <= 120.0 + 1e-6
+    assert res_moq.trajectory_df["order_placed"].tolist() == [30, 0]
+    assert np.isclose(float(res_moq.trajectory_df["pipeline_value"].iloc[0]), 300.0)
 
 
 def test_shelf_life_fifo_exact_expiration_mass_balance_and_pnl():

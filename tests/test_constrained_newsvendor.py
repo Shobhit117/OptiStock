@@ -1,0 +1,385 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from opti_stock import (
+    ContinuousQuantileDistribution,
+    DiscreteDistribution,
+    GaussianDemandDistribution,
+    NewsvendorPolicy,
+    NewsvendorResult,
+    build_shelf_life_distribution,
+    compute_shelf_life_demand,
+    resolve_target_inventory,
+    simulate_inventory,
+    solve_constrained_newsvendor,
+    solve_multi_product_newsvendor,
+)
+
+
+def _sample_portfolio():
+    dists = [
+        DiscreteDistribution.from_parametric("poisson", (12.0, 0)),
+        DiscreteDistribution.from_parametric("nbinom", (4.0, 0.35, 0)),
+        DiscreteDistribution.from_parametric("hurdle_poisson", (0.7, 8.0, 0)),
+        DiscreteDistribution.from_parametric("poisson", (5.0, 0)),
+        DiscreteDistribution.from_parametric("nbinom", (6.0, 0.4, 0)),
+    ]
+    sell_price = np.array([25.0, 18.0, 30.0, 12.0, 22.0])
+    purchase_cost = np.array([10.0, 8.0, 12.0, 7.0, 9.0])
+    shortage_penalty = np.array([4.0, 2.0, 6.0, 1.0, 3.0])
+    salvage_value = np.array([2.0, 1.0, 3.0, 0.5, 1.5])
+    return dists, sell_price, purchase_cost, shortage_penalty, salvage_value
+
+
+def test_single_budget_equivalence_with_legacy_solver():
+    dists, sp, pc, sh, sv = _sample_portfolio()
+
+    for budget in [np.inf, 500.0, 260.0, 110.0]:
+        for rounding in ("ceil", "round"):
+            x_legacy = solve_multi_product_newsvendor(
+                dists, sp, pc, sh, available_budget=budget, salvage_value=sv, quantile_rounding=rounding
+            )
+            res_unpolished = solve_constrained_newsvendor(
+                dists,
+                sp,
+                pc,
+                sh,
+                salvage_value=sv,
+                available_budget=budget,
+                quantile_rounding=rounding,
+                polish_discrete=False,
+            )
+            assert isinstance(res_unpolished, NewsvendorResult)
+            assert res_unpolished.is_feasible
+            assert res_unpolished.status == "optimal"
+            assert res_unpolished.x.dtype == np.int64
+            np.testing.assert_array_equal(res_unpolished.x, x_legacy)
+
+            res_polished = solve_constrained_newsvendor(
+                dists,
+                sp,
+                pc,
+                sh,
+                salvage_value=sv,
+                available_budget=budget,
+                quantile_rounding=rounding,
+                polish_discrete=True,
+            )
+            assert res_polished.is_feasible
+            if np.isfinite(budget):
+                assert float(pc @ res_polished.x) <= budget + 1e-9
+            assert res_polished.expected_cost <= res_unpolished.expected_cost + 1e-9
+
+
+def test_standalone_multi_constraint_with_xmin_auto_lagrangian_and_highs_agree():
+    dists, sp, pc, sh, sv = _sample_portfolio()
+    # 3 linear constraints:
+    # Row 0: purchasing budget (sum c_i x_i <= 340)
+    # Row 1: shelf volume m^3 (sum vol_i x_i <= 55)
+    # Row 2: cold-storage weight kg (sum wt_i x_i <= 95)
+    vol = np.array([1.2, 2.0, 1.5, 0.8, 1.8])
+    wt = np.array([2.5, 3.0, 2.0, 1.5, 3.5])
+    A = np.vstack([pc, vol, wt])
+    b = np.array([340.0, 55.0, 95.0])
+    x_min = np.array([5, 3, 4, 2, 3])
+
+    res_auto = solve_constrained_newsvendor(
+        dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, method="auto"
+    )
+    res_highs = solve_constrained_newsvendor(
+        dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, method="highs"
+    )
+    res_lag = solve_constrained_newsvendor(
+        dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, method="lagrangian"
+    )
+
+    for res in (res_auto, res_highs, res_lag):
+        assert res.is_feasible
+        assert res.status == "optimal"
+        assert res.x.dtype == np.int64
+        assert np.all(res.x >= x_min)
+        assert np.all(A @ res.x <= b + 1e-7)
+        assert np.all(res.dual_variables >= -1e-12)
+        assert res.max_violation <= 1e-7
+
+    # Hybrid auto and exact HiGHS MILP should match expected cost within < 0.5%:
+    rel_gap_auto = abs(res_auto.expected_cost - res_highs.expected_cost) / max(1.0, abs(res_highs.expected_cost))
+    rel_gap_lag = abs(res_lag.expected_cost - res_highs.expected_cost) / max(1.0, abs(res_highs.expected_cost))
+    assert rel_gap_auto < 0.005
+    assert rel_gap_lag < 0.015
+
+
+def test_infeasibility_detection_across_box_nonneg_and_mixed_sign_constraints():
+    dists, sp, pc, sh, sv = _sample_portfolio()
+
+    # 1. Non-negative A where A @ x_min > b:
+    x_min_heavy = np.array([15, 10, 10, 10, 10])  # min spend = 150 + 80 + 120 + 70 + 90 = 510 > 300
+    res_inf1 = solve_constrained_newsvendor(
+        dists, sp, pc, sh, sv, A=pc[None, :], b=np.array([300.0]), x_min=x_min_heavy
+    )
+    assert not res_inf1.is_feasible
+    assert res_inf1.status == "infeasible"
+    assert np.all(np.isnan(res_inf1.x))
+    assert np.isclose(res_inf1.max_violation, 210.0)
+
+    with pytest.raises(ValueError, match="Infeasible"):
+        solve_constrained_newsvendor(
+            dists,
+            sp,
+            pc,
+            sh,
+            sv,
+            A=pc[None, :],
+            b=np.array([300.0]),
+            x_min=x_min_heavy,
+            raise_on_infeasible=True,
+        )
+
+    # 2. Case-pack lattice rounding makes x_lb > x_ub (x_min=7, x_max=10, case_pack=6 -> x_lb=12 > x_ub=6):
+    res_inf2 = solve_constrained_newsvendor(
+        dists[:2], sp[:2], pc[:2], sh[:2], sv[:2], x_min=[7, 0], x_max=[10, 20], case_pack=[6, 6]
+    )
+    assert not res_inf2.is_feasible
+    assert res_inf2.status == "infeasible"
+
+    # 3. Mixed-sign contradictory linear constraints: x_0 + x_1 <= 10 and -x_0 - x_1 <= -15 (x_0 + x_1 >= 15):
+    A_contradict = np.array([[1.0, 1.0], [-1.0, -1.0]])
+    b_contradict = np.array([10.0, -15.0])
+    res_inf3 = solve_constrained_newsvendor(
+        dists[:2], sp[:2], pc[:2], sh[:2], sv[:2], A=A_contradict, b=b_contradict, method="auto"
+    )
+    assert not res_inf3.is_feasible
+    assert res_inf3.status == "infeasible"
+
+    # 4. LP-feasible fractional region (2 <= x_0 <= 4) that is infeasible on case_pack=6 lattice {0, 6, 12, ...}:
+    A_lat_gap = np.array([[1.0, 0.0], [-1.0, 0.0]])
+    b_lat_gap = np.array([4.0, -2.0])  # requires 2 <= x_0 <= 4, impossible when x_0 in {0, 6, ...}!
+    res_inf4 = solve_constrained_newsvendor(
+        dists[:2],
+        sp[:2],
+        pc[:2],
+        sh[:2],
+        sv[:2],
+        A=A_lat_gap,
+        b=b_lat_gap,
+        case_pack=[6, 6],
+        method="auto",
+    )
+    assert not res_inf4.is_feasible
+    assert res_inf4.status == "infeasible"
+    assert res_inf4.method_used == "highs_milp"
+
+
+def test_case_packs_with_xmin_and_continuous_distributions():
+    dists, sp, pc, sh, sv = _sample_portfolio()
+    packs = np.array([6, 12, 4, 5, 3])
+    x_min = np.array([7, 1, 5, 0, 4])  # effective lattice floors: [12, 12, 8, 0, 6]
+    A = np.vstack([pc, np.ones(5)])
+    b = np.array([420.0, 46.0])
+
+    for m in ("auto", "highs"):
+        res = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, case_pack=packs, method=m
+        )
+        assert res.is_feasible
+        assert np.all(res.x >= np.array([12, 12, 8, 0, 6]))
+        assert np.all(res.x % packs == 0)
+        assert np.all(A @ res.x <= b + 1e-7)
+
+    # Continuous mode with ContinuousQuantileDistribution + GaussianDemandDistribution:
+    levels = np.array([0.1, 0.25, 0.5, 0.75, 0.9, 0.98])
+    cont_dists = [
+        ContinuousQuantileDistribution(levels, [3.0, 6.0, 10.0, 15.0, 21.0, 30.0]),
+        GaussianDemandDistribution(mu=14.0, sigma=4.5),
+        ContinuousQuantileDistribution(levels, [1.0, 3.0, 6.0, 10.0, 15.0, 22.0]),
+    ]
+    A_c = np.array([[10.0, 8.0, 12.0], [1.5, 2.0, 1.0]])
+    b_c = np.array([220.0, 42.0])
+    res_c_auto = solve_constrained_newsvendor(
+        cont_dists,
+        selling_price=[24.0, 19.0, 28.0],
+        purchase_cost=[10.0, 8.0, 12.0],
+        shortage_penalty=[3.0, 2.0, 5.0],
+        A=A_c,
+        b=b_c,
+        x_min=[4.0, 3.0, 2.0],
+        quantile_rounding="none",
+        method="auto",
+    )
+    res_c_highs = solve_constrained_newsvendor(
+        cont_dists,
+        selling_price=[24.0, 19.0, 28.0],
+        purchase_cost=[10.0, 8.0, 12.0],
+        shortage_penalty=[3.0, 2.0, 5.0],
+        A=A_c,
+        b=b_c,
+        x_min=[4.0, 3.0, 2.0],
+        quantile_rounding="none",
+        method="highs",
+    )
+    assert res_c_auto.is_feasible and res_c_highs.is_feasible
+    assert res_c_auto.x.dtype == np.float64
+    assert np.all(A_c @ res_c_auto.x <= b_c + 1e-4)
+    np.testing.assert_allclose(res_c_auto.expected_cost, res_c_highs.expected_cost, rtol=2e-3)
+
+
+def test_shelf_life_perishability_fallback_convolution_and_clt_approximation():
+    # 1. Shorter shelf life reduces optimal target inventory monotonically:
+    d_period = DiscreteDistribution.from_parametric("poisson", (6.0, 0))
+    d_ddlt = d_period + d_period  # 2-day protection window, mean = 12
+
+    sl_2 = build_shelf_life_distribution(d_period, shelf_life=2, clt_threshold=30)
+    sl_4 = build_shelf_life_distribution(d_period, shelf_life=4, clt_threshold=30)
+    sl_40 = build_shelf_life_distribution(d_period, shelf_life=40, clt_threshold=30)
+    assert isinstance(sl_2, DiscreteDistribution)
+    assert isinstance(sl_4, DiscreteDistribution)
+    assert isinstance(sl_40, GaussianDemandDistribution)
+    assert np.isclose(sl_40.mu, 40.0 * d_period.mean())
+    assert np.isclose(sl_40.sigma, np.sqrt(40.0 * d_period.variance()))
+
+    r_sl2 = solve_constrained_newsvendor([d_ddlt], [15.0], [10.0], [1.0], [0.0], shelf_life_distributions=[sl_2], holding_cost=[0.2])
+    r_sl4 = solve_constrained_newsvendor([d_ddlt], [15.0], [10.0], [1.0], [0.0], shelf_life_distributions=[sl_4], holding_cost=[0.2])
+    r_sl40 = solve_constrained_newsvendor([d_ddlt], [15.0], [10.0], [1.0], [0.0], shelf_life_distributions=[sl_40], holding_cost=[0.2])
+    r_inf = solve_constrained_newsvendor([d_ddlt], [15.0], [10.0], [1.0], [0.0], shelf_life_distributions=[None], holding_cost=[0.2])
+
+    assert r_sl2.x[0] <= r_sl4.x[0] <= r_sl40.x[0]
+    # Long shelf life (40 days, mean 240 >> DDLT mean 12) has ~0 expiration risk, so carrying only holding_cost=0.2
+    # allows higher stock than single-period salvage write-off (10.0):
+    assert r_sl2.x[0] <= r_inf.x[0] < r_sl40.x[0]
+
+    # 2. Boundary agreement between exact L-fold discrete convolution and CLT Gaussian at L = 25:
+    sl_25_exact = build_shelf_life_distribution(d_period, shelf_life=25, clt_threshold=30)
+    sl_25_clt = build_shelf_life_distribution(d_period, shelf_life=25, clt_threshold=20)
+    assert isinstance(sl_25_exact, DiscreteDistribution)
+    assert isinstance(sl_25_clt, GaussianDemandDistribution)
+    assert np.isclose(sl_25_exact.mean(), sl_25_clt.mean(), rtol=1e-3)
+    assert np.isclose(sl_25_exact.variance(), sl_25_clt.variance(), rtol=1e-2)
+    assert abs(float(sl_25_exact.quantile(0.90)[0]) - float(sl_25_clt.quantile(0.90)[0])) <= 1.5
+
+    # 3. compute_shelf_life_demand on GLM DataFrame with shelf_life > horizon (best_fit fallback + CLT):
+    # Horizon H = 3 (target_t_plus_0..2), row 0: L = 5 (< 10 -> exact convolution with 2 fallback days),
+    # row 1: L = 15 (>= 10 -> CLT Gaussian summing 3 forecast days + 12 fallback days),
+    # row 2: L = 0 (non-perishable -> None).
+    glm_df = pd.DataFrame(
+        {
+            "item_id": ["fresh_berry", "yogurt", "canned_beans"],
+            "shelf_life_days": [5, 15, 0],
+            "target_t_plus_0_mu": [4.0, 5.0, 3.0],
+            "target_t_plus_1_mu": [4.5, 5.5, 3.0],
+            "target_t_plus_2_mu": [5.0, 6.0, 3.0],
+            "target_t_plus_0_alpha": [0.0, 0.2, 0.0],
+            "target_t_plus_1_alpha": [0.0, 0.2, 0.0],
+            "target_t_plus_2_alpha": [0.0, 0.2, 0.0],
+            "best_fit": ["poisson", "poisson", "poisson"],
+            "distr_param_0": [3.5, 4.0, 3.0],
+            "distr_param_1": [0.0, 0.0, 0.0],
+        }
+    )
+    sl_df = compute_shelf_life_demand(glm_df, shelf_life="shelf_life_days", clt_threshold=10)
+    d0, d1, d2 = sl_df["shelf_life_distribution"].tolist()
+    assert isinstance(d0, DiscreteDistribution)
+    assert isinstance(d1, GaussianDemandDistribution)
+    assert d2 is None
+    # Row 0 expected mean = (4.0 + 4.5 + 5.0) + 2 * 3.5 = 20.5:
+    assert np.isclose(d0.mean(), 20.5, atol=1e-2)
+    # Row 1 expected mean = (5.0 + 5.5 + 6.0) + 12 * 4.0 = 64.5:
+    # Row 1 expected var = sum_{m in [5, 5.5, 6]} m*(1 + 0.2*m) + 12 * 4.0 = (5*2.0 + 5.5*2.1 + 6*2.2) + 48 = 34.75 + 48 = 82.75
+    assert np.isclose(d1.mu, 64.5, atol=1e-6)
+    assert np.isclose(d1.sigma, np.sqrt(82.75), atol=1e-4)
+
+    # 4. compute_shelf_life_demand on Multi-Quantile DataFrame (both convolution and CLT):
+    q_df = pd.DataFrame(
+        {
+            "item_id": ["q_short", "q_long"],
+            "shelf_life_days": [3, 12],
+            "target_t_plus_0_q0.1": [1.0, 2.0],
+            "target_t_plus_0_q0.5": [4.0, 5.0],
+            "target_t_plus_0_q0.9": [8.0, 9.0],
+            "target_t_plus_1_q0.1": [1.0, 2.0],
+            "target_t_plus_1_q0.5": [4.0, 5.0],
+            "target_t_plus_1_q0.9": [8.0, 9.0],
+            "best_fit": ["poisson", "poisson"],
+            "distr_param_0": [4.0, 5.0],
+            "distr_param_1": [0.0, 0.0],
+        }
+    )
+    sl_q_df = compute_shelf_life_demand(q_df, shelf_life="shelf_life_days", clt_threshold=10)
+    qd0, qd1 = sl_q_df["shelf_life_distribution"].tolist()
+    assert isinstance(qd0, DiscreteDistribution)
+    assert isinstance(qd1, GaussianDemandDistribution)
+    assert qd0.mean() > 10.0
+    assert qd1.mu > 50.0
+
+
+def test_newsvendor_policy_and_simulation_end_to_end_integration():
+    d_fast = DiscreteDistribution.from_parametric("poisson", (8.0, 0))
+    d_slow = DiscreteDistribution.from_parametric("poisson", (3.0, 0))
+
+    rows = []
+    for day in range(1, 7):
+        for sku_id, d_ddlt, sp, pc, sh, vol, sl_days, xmin_i in [
+            ("fresh_1", d_fast, 20.0, 8.0, 3.0, 2.0, 3, 4),
+            ("fresh_2", d_slow, 15.0, 6.0, 2.0, 1.5, 5, 2),
+            ("dry_3", d_fast, 16.0, 7.0, 2.0, 2.5, 0, 6),
+        ]:
+            rows.append(
+                {
+                    "store_id": "CA_1",
+                    "item_id": sku_id,
+                    "day": day,
+                    "target_t_plus_0": 4 if "1" in sku_id or "3" in sku_id else 2,
+                    "demand_distribution": d_ddlt,
+                    "sell_price": sp,
+                    "purchase_cost": pc,
+                    "shortage_penalty": sh,
+                    "salvage_value": 1.0,
+                    "unit_volume": vol,
+                    "shelf_life_days": sl_days,
+                    "min_target": xmin_i,
+                    "best_fit": "poisson",
+                    "distr_param_0": 4.0 if "1" in sku_id or "3" in sku_id else 1.5,
+                    "distr_param_1": 0.0,
+                }
+            )
+    df = pd.DataFrame(rows)
+
+    policy = NewsvendorPolicy(
+        budget=180.0,
+        constraints={"unit_volume": 48.0},
+        x_min="min_target",
+        case_pack=2,
+        shelf_life="shelf_life_days",
+        holding_cost=0.15,
+        opt_method="auto",
+    )
+
+    resolved = resolve_target_inventory(df, policy=policy, group_cols=["store_id", "day"])
+    for (_st, _d), g in resolved.groupby(["store_id", "day"]):
+        t_inv = g["target_inventory"].to_numpy()
+        assert np.all(t_inv >= g["min_target"].to_numpy())
+        assert np.all(t_inv % 2 == 0)
+        assert float(np.sum(t_inv * g["purchase_cost"].to_numpy())) <= 180.0 + 1e-6
+        assert float(np.sum(t_inv * g["unit_volume"].to_numpy())) <= 48.0 + 1e-6
+
+    # Run full simulation with order-level min_order_qty=6, case_pack=6, and FIFO shelf_life:
+    sim_res = simulate_inventory(
+        df,
+        ts_id_cols=["store_id", "item_id"],
+        period_col="day",
+        lead_time=1,
+        cycle_time=1,
+        policy=policy,
+        min_order_qty=6,
+        case_pack=6,
+        shelf_life="shelf_life_days",
+        initial_inventory="target_period_0",
+    )
+    traj = sim_res.trajectory_df
+    assert len(traj) == len(df)
+    assert "expired" in traj.columns
+    assert "pipeline_value" in traj.columns
+    for q in traj["order_placed"].to_numpy():
+        assert q == 0 or (q >= 6 and q % 6 == 0)
