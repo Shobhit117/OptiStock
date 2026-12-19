@@ -34,7 +34,7 @@ from dataclasses import dataclass
 import logging
 import math
 import time
-from typing import Any
+from typing import Any, Callable
 import warnings
 
 import numpy as np
@@ -51,13 +51,18 @@ from opti_stock.ddlt import (
 )
 from opti_stock.distributions.discrete import DiscreteDistribution
 from opti_stock.inventory.newsvendor import (
+    _resolve_group_budget,
     _solve_multi_product_newsvendor,
     _solve_multi_product_newsvendor_kings,
 )
 from opti_stock.inventory.policies import (
+    FIFODepletionPolicy,
+    NewsvendorPolicy,
     PolicyContext,
     ReplenishmentPolicy,
+    ShelfLifeDepletionPolicy,
     coerce_policy,
+    coerce_shelf_life_policy,
 )
 from opti_stock.time_granularity import parse_time_granularity
 
@@ -106,7 +111,581 @@ def _sample_lead_times_numba(
     return out
 
 
+# Integer mode codes for Numba replenishment & shelf-life kernels:
+MOQ_MODE_TOP_UP = 0     # semi-continuous ("top_up"): q = 0 if raw <= 0 else max(raw, moq)
+MOQ_MODE_SKIP = 1       # semi-continuous ("skip"):   q = 0 if raw < moq else raw
+MOQ_MODE_ALWAYS = 2     # hard floor ("always"):      q = max(raw, moq) on review periods
+
+PACK_ROUND_CEIL = 0     # round positive order up to next case-pack multiple
+PACK_ROUND_NEAREST = 1  # round positive order to nearest case-pack multiple (respecting MOQ if > 0)
+PACK_ROUND_FLOOR = 2    # round positive order down to case-pack multiple
+
+
+def _parse_moq_mode(moq_mode: str) -> int:
+    m = str(moq_mode).strip().lower()
+    if m in ("top_up", "round_up", "semi_continuous", "bump"):
+        return MOQ_MODE_TOP_UP
+    if m in ("skip", "wait", "threshold"):
+        return MOQ_MODE_SKIP
+    if m in ("always", "hard", "min_order"):
+        return MOQ_MODE_ALWAYS
+    raise ValueError(
+        f"Unsupported moq_mode={moq_mode!r}. Choose from 'top_up' (0 or >= MOQ by topping up), "
+        "'skip' (0 or >= MOQ by waiting until deficit >= MOQ), or 'always' (always order >= MOQ on review periods)."
+    )
+
+
+def _parse_case_pack_rounding(case_pack_rounding: str) -> int:
+    r = str(case_pack_rounding).strip().lower()
+    if r == "ceil":
+        return PACK_ROUND_CEIL
+    if r in ("round", "nearest"):
+        return PACK_ROUND_NEAREST
+    if r == "floor":
+        return PACK_ROUND_FLOOR
+    raise ValueError(
+        f"Unsupported case_pack_rounding={case_pack_rounding!r}. Choose from 'ceil', 'nearest' ('round'), or 'floor'."
+    )
+
+
+@njit(cache=True)
+def _compute_desired_order_float_numba(
+    target_val: float,
+    inv_pos_val: float,
+    moq_f: float,
+    mult_f: float,
+    rop_f: float,
+    has_reorder_point: bool,
+    moq_mode_code: int,
+    pack_round_code: int,
+    is_float: bool,
+    stockout_eps: float,
+) -> float:
+    """
+    Compute desired order quantity ``q >= 0`` for a single item on a review period, enforcing
+    reorder point, MOQ (on order quantity), and case-pack lot multiples (on order quantity).
+    """
+    if has_reorder_point and inv_pos_val > rop_f:
+        return 0.0
+    raw_q = target_val - inv_pos_val
+    eps_q = stockout_eps if is_float else 0.0
+
+    if moq_mode_code == MOQ_MODE_ALWAYS:
+        q_f = raw_q if raw_q > moq_f else moq_f
+        if q_f <= eps_q:
+            return 0.0
+    elif moq_mode_code == MOQ_MODE_SKIP:
+        if raw_q <= eps_q:
+            return 0.0
+        if moq_f > 0.0 and raw_q < moq_f - 1e-12:
+            return 0.0
+        q_f = raw_q
+    else:  # MOQ_MODE_TOP_UP
+        if raw_q <= eps_q:
+            return 0.0
+        q_f = moq_f if (moq_f > 0.0 and raw_q < moq_f) else raw_q
+
+    if mult_f > 0.0:
+        ratio = q_f / mult_f
+        if pack_round_code == PACK_ROUND_FLOOR:
+            units = math.floor(ratio + 1e-12)
+        elif pack_round_code == PACK_ROUND_NEAREST:
+            units = math.floor(ratio + 0.5)
+        else:
+            units = math.ceil(ratio - 1e-12)
+        q_f = units * mult_f
+        if moq_f > 0.0:
+            min_units = math.ceil(moq_f / mult_f - 1e-12)
+            min_valid = min_units * mult_f
+            if q_f < min_valid - 1e-12:
+                if moq_mode_code == MOQ_MODE_SKIP and pack_round_code == PACK_ROUND_FLOOR:
+                    return 0.0
+                q_f = min_valid
+        elif q_f <= eps_q:
+            return 0.0
+    return q_f
+
+
+@njit(cache=True)
+def _deplete_fifo_numba(
+    cohort_row: np.ndarray,
+    shelf_life_i: int,
+    needed,
+    zero,
+    is_float: bool,
+):
+    """Deplete up to ``needed`` units from ``cohort_row[0 .. shelf_life_i - 1]`` oldest-first (FIFO)."""
+    rem = needed
+    sold_val = zero
+    for a in range(shelf_life_i):
+        avail_a = cohort_row[a]
+        if avail_a <= zero:
+            continue
+        if avail_a >= rem:
+            cohort_row[a] = avail_a - rem
+            if is_float and cohort_row[a] < 1e-12:
+                cohort_row[a] = zero
+            sold_val = sold_val + rem
+            rem = zero
+            break
+        else:
+            sold_val = sold_val + avail_a
+            rem = rem - avail_a
+            cohort_row[a] = zero
+    return sold_val
+
+
+@njit(cache=True)
+def _enforce_group_pipeline_budget_numba(
+    group_items: np.ndarray,
+    g_start: int,
+    g_end: int,
+    t: int,
+    budget_limit: float,
+    on_hand_vec: np.ndarray,
+    in_transit_vec: np.ndarray,
+    inv_pos_f: np.ndarray,
+    target_mat: np.ndarray,
+    moq_vec: np.ndarray,
+    mult_vec: np.ndarray,
+    cost_mat: np.ndarray,
+    priority_mat: np.ndarray,
+    q_desired_f: np.ndarray,
+    is_float: bool,
+) -> None:
+    """
+    Enforce the total pipeline inventory budget constraint across items ``group_items[g_start:g_end]``:
+
+        sum_{i in g} cost[i, t] * (on_hand[i] + in_transit[i] + q[i]) <= budget_limit
+
+    while preserving each item's MOQ (``q[i] == 0`` or ``q[i] >= moq[i]``) and case-pack multiple
+    (``q[i] in mult[i] * Z_{>= 0}``).
+    """
+    if math.isinf(budget_limit):
+        return
+
+    pipe_before = 0.0
+    desired_spend = 0.0
+    for p in range(g_start, g_end):
+        i = group_items[p]
+        c_i = cost_mat[i, t]
+        if c_i > 0.0:
+            pipe_before += c_i * (float(on_hand_vec[i]) + float(in_transit_vec[i]))
+            desired_spend += c_i * q_desired_f[i]
+
+    if pipe_before + desired_spend <= budget_limit + 1e-9:
+        return
+
+    rem_budget = budget_limit - pipe_before
+    if rem_budget <= 1e-12:
+        for p in range(g_start, g_end):
+            i = group_items[p]
+            if cost_mat[i, t] > 0.0:
+                q_desired_f[i] = 0.0
+        return
+
+    g_len = g_end - g_start
+    q0_buf = np.empty(g_len, dtype=np.float64)
+    step_buf = np.empty(g_len, dtype=np.float64)
+    min_pos_buf = np.empty(g_len, dtype=np.float64)
+
+    for k in range(g_len):
+        i = group_items[g_start + k]
+        q0_buf[k] = q_desired_f[i]
+        mult_f = float(mult_vec[i])
+        moq_f = float(moq_vec[i])
+        step_f = mult_f if mult_f > 0.0 else (0.0 if is_float else 1.0)
+        step_buf[k] = step_f
+        if step_f > 0.0:
+            min_pos_buf[k] = (math.ceil(moq_f / step_f - 1e-12) * step_f) if moq_f > 0.0 else step_f
+        else:
+            min_pos_buf[k] = moq_f
+
+    # Stage 1: 36-step bisection on uniform scale theta in [0, 1] snapped down to legal MOQ/case-pack grid:
+    theta_lb = 0.0
+    theta_ub = 1.0
+    for _ in range(36):
+        theta = 0.5 * (theta_lb + theta_ub)
+        spend = 0.0
+        for k in range(g_len):
+            q0 = q0_buf[k]
+            i = group_items[g_start + k]
+            c_i = cost_mat[i, t]
+            if q0 <= 0.0 or c_i <= 0.0:
+                continue
+            tq = theta * q0
+            min_p = min_pos_buf[k]
+            step_f = step_buf[k]
+            if tq < min_p - 1e-12:
+                sq = 0.0
+            elif step_f > 0.0:
+                sq = math.floor(tq / step_f + 1e-12) * step_f
+                if sq < min_p - 1e-12:
+                    sq = 0.0
+            else:
+                sq = tq
+            spend += c_i * sq
+        if spend <= rem_budget + 1e-9:
+            theta_lb = theta
+        else:
+            theta_ub = theta
+
+    spend_lb = 0.0
+    for k in range(g_len):
+        q0 = q0_buf[k]
+        i = group_items[g_start + k]
+        c_i = cost_mat[i, t]
+        if q0 <= 0.0 or c_i <= 0.0:
+            continue
+        tq = theta_lb * q0
+        min_p = min_pos_buf[k]
+        step_f = step_buf[k]
+        if tq < min_p - 1e-12:
+            sq = 0.0
+        elif step_f > 0.0:
+            sq = math.floor(tq / step_f + 1e-12) * step_f
+            if sq < min_p - 1e-12:
+                sq = 0.0
+        else:
+            sq = tq
+        q_desired_f[i] = sq
+        spend_lb += c_i * sq
+
+    rem_left = rem_budget - spend_lb
+    if rem_left <= 1e-9:
+        return
+
+    # Stage 2: Greedy marginal priority fill-in for any leftover discrete MOQ / case-pack slack:
+    prio = np.empty(g_len, dtype=np.float64)
+    for k in range(g_len):
+        i = group_items[g_start + k]
+        q0 = q0_buf[k]
+        qh = q_desired_f[i]
+        c_i = cost_mat[i, t]
+        if q0 <= qh + 1e-12 or c_i <= 0.0:
+            prio[k] = -1.0
+        else:
+            t_val = float(target_mat[i, t])
+            denom_cov = t_val if t_val > q0 else q0
+            if denom_cov < 1e-9:
+                denom_cov = 1e-9
+            unfilled_frac = (q0 - qh) / (q0 if q0 > 1e-9 else 1e-9)
+            cov_def = (t_val - (inv_pos_f[i] + qh)) / denom_cov
+            if cov_def < 0.0:
+                cov_def = 0.0
+            prio[k] = priority_mat[i, t] * (1.0 + cov_def + unfilled_frac)
+
+    order = np.argsort(-prio)
+    while rem_left > 1e-9:
+        progressed = False
+        for idx_o in range(g_len):
+            k = order[idx_o]
+            if prio[k] < 0.0:
+                break
+            i = group_items[g_start + k]
+            q0 = q0_buf[k]
+            qh = q_desired_f[i]
+            if qh >= q0 - 1e-12:
+                continue
+            c_i = cost_mat[i, t]
+            step_f = step_buf[k]
+            min_p = min_pos_buf[k]
+            if step_f > 0.0:
+                inc = min_p if qh <= 1e-12 else step_f
+                if qh + inc <= q0 + 1e-12 and c_i * inc <= rem_left + 1e-9:
+                    q_desired_f[i] = qh + inc
+                    rem_left -= c_i * inc
+                    progressed = True
+            else:
+                if qh <= 1e-12 and min_p > 0.0:
+                    if min_p <= q0 + 1e-12 and c_i * min_p <= rem_left + 1e-9:
+                        add_all = q0 if (c_i * q0 <= rem_left + 1e-9) else (rem_left / c_i)
+                        q_desired_f[i] = add_all
+                        rem_left -= c_i * add_all
+                        progressed = True
+                else:
+                    max_add = rem_left / c_i
+                    rem_q = q0 - qh
+                    add_q = rem_q if rem_q < max_add else max_add
+                    if add_q > 1e-12:
+                        q_desired_f[i] = qh + add_q
+                        rem_left -= c_i * add_q
+                        progressed = True
+        if not progressed:
+            break
+
+
 @njit(parallel=True, cache=True)
+def _simulate_inventory_trajectory_ext_numba(
+    demand_mat: np.ndarray,
+    target_mat: np.ndarray,
+    lead_times_mat: np.ndarray,
+    initial_on_hand: np.ndarray,
+    cycle_time: int,
+    allow_backlog: bool,
+    min_order_qty_vec: np.ndarray,
+    order_multiple_vec: np.ndarray,
+    reorder_point_vec: np.ndarray,
+    has_reorder_point: bool,
+    moq_mode_code: int,
+    pack_round_code: int,
+    shelf_life_vec: np.ndarray,
+    max_shelf_life: int,
+    has_pipeline_budget: bool,
+    group_items: np.ndarray,
+    group_offsets: np.ndarray,
+    group_budgets: np.ndarray,
+    cost_mat: np.ndarray,
+    priority_mat: np.ndarray,
+    stockout_eps: float,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """
+    Dtype-polymorphic (`int64` or `float64`) parallel Numba kernel simulating multi-period
+    order-up-to replenishment with:
+    - Order-quantity MOQ (`top_up`, `skip`, or `always`) and case-pack lot multiples (`ceil`, `nearest`, `floor`),
+    - Optional finite FIFO shelf-life age-cohort tracking and expiration (`expired_out`),
+    - Optional cross-item total pipeline budget enforcement (`on_hand + in_transit + order <= budget`).
+
+    When ``has_pipeline_budget=False``, ``group_offsets`` partitions each item into its own group
+    (``n_groups == n_items``), parallelizing across all items via ``prange(n_groups)``.
+    When ``has_pipeline_budget=True``, ``group_offsets`` partitions items by budget pool (e.g. per store),
+    parallelizing across budget pools while stepping synchronously through ``t = 0 .. n_periods - 1``.
+    """
+    n_items, n_periods = demand_mat.shape
+    qty_dtype = demand_mat.dtype
+    zero = demand_mat.dtype.type(0)
+    is_float = stockout_eps > 0.0
+
+    max_lt = 0
+    for i in range(n_items):
+        for t in range(n_periods):
+            if lead_times_mat[i, t] > max_lt:
+                max_lt = int(lead_times_mat[i, t])
+
+    opening_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
+    arrivals_out = np.empty((n_items, n_periods), dtype=qty_dtype)
+    on_hand_before_demand = np.empty((n_items, n_periods), dtype=qty_dtype)
+    in_transit_before_order = np.empty((n_items, n_periods), dtype=qty_dtype)
+    inv_pos_out = np.empty((n_items, n_periods), dtype=qty_dtype)
+    order_placed = np.empty((n_items, n_periods), dtype=qty_dtype)
+    sold = np.empty((n_items, n_periods), dtype=qty_dtype)
+    lost_sales = np.empty((n_items, n_periods), dtype=qty_dtype)
+    expired_out = np.zeros((n_items, n_periods), dtype=qty_dtype)
+    closing_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
+    in_transit_end = np.empty((n_items, n_periods), dtype=qty_dtype)
+
+    buf_len = n_periods + max_lt + 2
+    n_groups = len(group_offsets) - 1
+
+    # Shared per-item working state (disjoint across groups g in prange(n_groups)!):
+    arrivals_mat = np.zeros((n_items, buf_len), dtype=qty_dtype)
+    on_hand_vec = np.empty(n_items, dtype=qty_dtype)
+    in_transit_vec = np.zeros(n_items, dtype=qty_dtype)
+    backlog_vec = np.zeros(n_items, dtype=qty_dtype)
+    inv_pos_f = np.zeros(n_items, dtype=np.float64)
+    q_desired_f = np.zeros(n_items, dtype=np.float64)
+    cohorts_mat = (
+        np.zeros((n_items, max_shelf_life), dtype=qty_dtype)
+        if max_shelf_life > 0
+        else np.zeros((0, 0), dtype=qty_dtype)
+    )
+
+    for g in prange(n_groups):
+        g_start = group_offsets[g]
+        g_end = group_offsets[g + 1]
+        if g_end <= g_start:
+            continue
+
+        # Initialize group items:
+        for p in range(g_start, g_end):
+            i = group_items[p]
+            oh0 = initial_on_hand[i]
+            if oh0 < zero:
+                oh0 = zero
+            on_hand_vec[i] = oh0
+            in_transit_vec[i] = zero
+            backlog_vec[i] = zero
+            if max_shelf_life > 0:
+                sl_i = int(shelf_life_vec[i])
+                if sl_i > 0:
+                    cohorts_mat[i, sl_i - 1] = oh0
+
+        for t in range(n_periods):
+            is_review = (cycle_time <= 1) or (t % cycle_time == 0)
+
+            # Step 1: Receive arrivals & compute desired raw/MOQ/case-pack order per item:
+            for p in range(g_start, g_end):
+                i = group_items[p]
+                oh = on_hand_vec[i]
+                it = in_transit_vec[i]
+                bl = backlog_vec[i]
+                opening_inv[i, t] = oh
+
+                arr = arrivals_mat[i, t]
+                arrivals_out[i, t] = arr
+                if arr > zero:
+                    oh = oh + arr
+                    it = it - arr
+                    if is_float and it < 1e-12:
+                        it = zero
+                    if max_shelf_life > 0:
+                        sl_i = int(shelf_life_vec[i])
+                        if sl_i > 0:
+                            cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + arr
+
+                on_hand_vec[i] = oh
+                in_transit_vec[i] = it
+                on_hand_before_demand[i, t] = oh
+                in_transit_before_order[i, t] = it
+
+                inv_pos = oh + it - bl
+                inv_pos_out[i, t] = inv_pos
+                inv_pos_f[i] = float(inv_pos)
+
+                if is_review:
+                    q_desired_f[i] = _compute_desired_order_float_numba(
+                        float(target_mat[i, t]),
+                        float(inv_pos),
+                        float(min_order_qty_vec[i]),
+                        float(order_multiple_vec[i]),
+                        float(reorder_point_vec[i]),
+                        has_reorder_point,
+                        moq_mode_code,
+                        pack_round_code,
+                        is_float,
+                        stockout_eps,
+                    )
+                else:
+                    q_desired_f[i] = 0.0
+
+            # Step 2: Optionally enforce group pipeline budget (on_hand + in_transit + q) * cost <= B_g:
+            if has_pipeline_budget and is_review:
+                _enforce_group_pipeline_budget_numba(
+                    group_items,
+                    g_start,
+                    g_end,
+                    t,
+                    group_budgets[g, t],
+                    on_hand_vec,
+                    in_transit_vec,
+                    inv_pos_f,
+                    target_mat,
+                    min_order_qty_vec,
+                    order_multiple_vec,
+                    cost_mat,
+                    priority_mat,
+                    q_desired_f,
+                    is_float,
+                )
+
+            # Step 3: Place finalized orders, fulfill demand (FIFO if perishable), and expire end-of-life stock:
+            for p in range(g_start, g_end):
+                i = group_items[p]
+                qf = q_desired_f[i]
+                if qf <= (stockout_eps if is_float else 0.0):
+                    q = zero
+                elif is_float:
+                    q = demand_mat.dtype.type(qf)
+                else:
+                    q = demand_mat.dtype.type(int(math.floor(qf + 0.5)))
+
+                order_placed[i, t] = q
+                oh = on_hand_vec[i]
+                it = in_transit_vec[i]
+                bl = backlog_vec[i]
+                sl_i = int(shelf_life_vec[i]) if max_shelf_life > 0 else 0
+
+                if q > zero:
+                    lt = int(lead_times_mat[i, t])
+                    if lt <= 0:
+                        oh = oh + q
+                        arrivals_out[i, t] = arrivals_out[i, t] + q
+                        on_hand_before_demand[i, t] = oh
+                        if sl_i > 0:
+                            cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + q
+                    else:
+                        arrivals_mat[i, t + lt] = arrivals_mat[i, t + lt] + q
+                        it = it + q
+
+                d = demand_mat[i, t]
+                if d < zero:
+                    d = zero
+                needed = d + bl
+
+                if sl_i > 0:
+                    if oh <= zero or needed <= zero:
+                        s = zero
+                    else:
+                        s = _deplete_fifo_numba(cohorts_mat[i], sl_i, needed, zero, is_float)
+                    unfulfilled = needed - s
+                    if is_float and unfulfilled <= stockout_eps:
+                        unfulfilled = zero
+                    bl = unfulfilled if (allow_backlog and unfulfilled > zero) else zero
+
+                    # Expire oldest cohort (index 0) and age surviving cohorts by 1 period:
+                    exp_u = cohorts_mat[i, 0]
+                    if is_float and exp_u < 1e-12:
+                        exp_u = zero
+                    expired_out[i, t] = exp_u
+                    new_oh = zero
+                    for a in range(sl_i - 1):
+                        v_next = cohorts_mat[i, a + 1]
+                        cohorts_mat[i, a] = v_next
+                        new_oh = new_oh + v_next
+                    cohorts_mat[i, sl_i - 1] = zero
+                    oh = new_oh
+                else:
+                    if oh >= needed:
+                        s = needed
+                        oh = oh - needed
+                        if is_float and oh < 1e-12:
+                            oh = zero
+                        unfulfilled = zero
+                        bl = zero
+                    else:
+                        s = oh
+                        unfulfilled = needed - oh
+                        if is_float and unfulfilled <= stockout_eps:
+                            unfulfilled = zero
+                        oh = zero
+                        bl = unfulfilled if allow_backlog else zero
+
+                on_hand_vec[i] = oh
+                in_transit_vec[i] = it
+                backlog_vec[i] = bl
+                sold[i, t] = s
+                lost_sales[i, t] = unfulfilled
+                closing_inv[i, t] = oh
+                in_transit_end[i, t] = it
+
+    return (
+        opening_inv,
+        arrivals_out,
+        on_hand_before_demand,
+        in_transit_before_order,
+        inv_pos_out,
+        order_placed,
+        sold,
+        lost_sales,
+        expired_out,
+        closing_inv,
+        in_transit_end,
+    )
+
+
+@njit(cache=True)
 def _simulate_inventory_trajectory_core_numba(
     demand_mat: np.ndarray,
     target_mat: np.ndarray,
@@ -131,115 +710,47 @@ def _simulate_inventory_trajectory_core_numba(
     np.ndarray,
     np.ndarray,
 ]:
-    """
-    Dtype-polymorphic (`int64` or `float64`) parallel Numba kernel simulating multi-period
-    order-up-to (`(R, S)` or `(R, s, S)`) replenishment with optional minimum order quantities
-    and lot-size multiples across `n_items` and `n_periods`.
-    """
+    """Backward-compatible 10-output trajectory wrapper around :func:`_simulate_inventory_trajectory_ext_numba`."""
     n_items, n_periods = demand_mat.shape
-    qty_dtype = demand_mat.dtype
-    zero = demand_mat.dtype.type(0)
-    is_float = stockout_eps > 0.0
-
-    max_lt = 0
-    for i in range(n_items):
-        for t in range(n_periods):
-            if lead_times_mat[i, t] > max_lt:
-                max_lt = int(lead_times_mat[i, t])
-
-    opening_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
-    arrivals_out = np.empty((n_items, n_periods), dtype=qty_dtype)
-    on_hand_before_demand = np.empty((n_items, n_periods), dtype=qty_dtype)
-    in_transit_before_order = np.empty((n_items, n_periods), dtype=qty_dtype)
-    inv_pos_out = np.empty((n_items, n_periods), dtype=qty_dtype)
-    order_placed = np.empty((n_items, n_periods), dtype=qty_dtype)
-    sold = np.empty((n_items, n_periods), dtype=qty_dtype)
-    lost_sales = np.empty((n_items, n_periods), dtype=qty_dtype)
-    closing_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
-    in_transit_end = np.empty((n_items, n_periods), dtype=qty_dtype)
-
-    buf_len = n_periods + max_lt + 2
-
-    for i in prange(n_items):
-        arrivals_buf = np.zeros(buf_len, dtype=qty_dtype)
-        on_hand = initial_on_hand[i]
-        if on_hand < zero:
-            on_hand = zero
-        in_transit = zero
-        backlog = zero
-        moq = min_order_qty_vec[i]
-        mult = order_multiple_vec[i]
-        rop = reorder_point_vec[i]
-
-        for t in range(n_periods):
-            opening_inv[i, t] = on_hand
-
-            # 1. Receive arriving shipments at start of period t:
-            arr = arrivals_buf[t]
-            arrivals_out[i, t] = arr
-            on_hand += arr
-            in_transit -= arr
-            if is_float and in_transit < 1e-12:
-                in_transit = zero
-            on_hand_before_demand[i, t] = on_hand
-            in_transit_before_order[i, t] = in_transit
-
-            # 2. Compute inventory position & place replenishment order:
-            inv_pos = on_hand + in_transit - backlog
-            inv_pos_out[i, t] = inv_pos
-            if cycle_time <= 1 or (t % cycle_time == 0):
-                if has_reorder_point and inv_pos > rop:
-                    q = zero
-                else:
-                    q = target_mat[i, t] - inv_pos
-                    if q <= (stockout_eps if is_float else zero):
-                        q = zero
-                    else:
-                        if moq > zero and q < moq:
-                            q = moq
-                        if mult > zero:
-                            units = math.ceil(float(q) / float(mult) - 1e-12)
-                            q = demand_mat.dtype.type(units * float(mult))
-            else:
-                q = zero
-            order_placed[i, t] = q
-
-            if q > zero:
-                lt = int(lead_times_mat[i, t])
-                if lt <= 0:
-                    on_hand += q
-                    arrivals_out[i, t] += q
-                    on_hand_before_demand[i, t] = on_hand
-                else:
-                    arrivals_buf[t + lt] += q
-                    in_transit += q
-
-            # 3. Fulfill demand:
-            d = demand_mat[i, t]
-            if d < zero:
-                d = zero
-            needed = d + backlog
-            if on_hand >= needed:
-                s = needed
-                on_hand -= needed
-                if is_float and on_hand < 1e-12:
-                    on_hand = zero
-                unfulfilled = zero
-                backlog = zero
-            else:
-                s = on_hand
-                unfulfilled = needed - on_hand
-                if is_float and unfulfilled <= stockout_eps:
-                    unfulfilled = zero
-                on_hand = zero
-                if allow_backlog:
-                    backlog = unfulfilled
-
-            sold[i, t] = s
-            lost_sales[i, t] = unfulfilled
-            closing_inv[i, t] = on_hand
-            in_transit_end[i, t] = in_transit
-
+    sl_zeros = np.zeros(n_items, dtype=np.int64)
+    g_items = np.arange(n_items, dtype=np.int64)
+    g_offs = np.arange(n_items + 1, dtype=np.int64)
+    empty_f2d = np.empty((0, 0), dtype=np.float64)
+    (
+        opening_inv,
+        arrivals_out,
+        on_hand_before_demand,
+        in_transit_before_order,
+        inv_pos_out,
+        order_placed,
+        sold,
+        lost_sales,
+        _expired_out,
+        closing_inv,
+        in_transit_end,
+    ) = _simulate_inventory_trajectory_ext_numba(
+        demand_mat,
+        target_mat,
+        lead_times_mat,
+        initial_on_hand,
+        cycle_time,
+        allow_backlog,
+        min_order_qty_vec,
+        order_multiple_vec,
+        reorder_point_vec,
+        has_reorder_point,
+        MOQ_MODE_TOP_UP,
+        PACK_ROUND_CEIL,
+        sl_zeros,
+        0,
+        False,
+        g_items,
+        g_offs,
+        empty_f2d,
+        empty_f2d,
+        empty_f2d,
+        stockout_eps,
+    )
     return (
         opening_inv,
         arrivals_out,
@@ -297,6 +808,236 @@ def _simulate_inventory_trajectory_numba(
 
 
 @njit(parallel=True, cache=True)
+def _simulate_inventory_mc_ext_numba(
+    demand_mat: np.ndarray,
+    target_mat: np.ndarray,
+    pmfs: NumbaList,
+    mins: np.ndarray,
+    bin_sizes: np.ndarray,
+    item_lt_idx: np.ndarray,
+    initial_on_hand: np.ndarray,
+    u_cube: np.ndarray,
+    cycle_time: int,
+    allow_backlog: bool,
+    warmup_periods: int,
+    min_order_qty_vec: np.ndarray,
+    order_multiple_vec: np.ndarray,
+    reorder_point_vec: np.ndarray,
+    has_reorder_point: bool,
+    moq_mode_code: int,
+    pack_round_code: int,
+    shelf_life_vec: np.ndarray,
+    max_shelf_life: int,
+    has_pipeline_budget: bool,
+    group_items: np.ndarray,
+    group_offsets: np.ndarray,
+    group_budgets: np.ndarray,
+    cost_mat: np.ndarray,
+    priority_mat: np.ndarray,
+    stockout_eps: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Dtype-polymorphic (`int64` or `float64`) parallel Monte Carlo kernel simulating ``n_sims``
+    independent stochastic lead-time replications with order MOQ, case-pack multiples, optional
+    FIFO shelf-life expiration, and optional total pipeline budget enforcement.
+    """
+    n_sims, n_items, n_periods = u_cube.shape
+    qty_dtype = demand_mat.dtype
+    zero = demand_mat.dtype.type(0)
+    is_float = stockout_eps > 0.0
+
+    max_lt = 0
+    for k in range(len(pmfs)):
+        hi = int(mins[k]) + int(bin_sizes[k]) * (len(pmfs[k]) - 1)
+        if hi > max_lt:
+            max_lt = hi
+    buf_len = n_periods + max_lt + 2
+    n_groups = len(group_offsets) - 1
+
+    tot_sold = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    tot_lost = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    tot_ordered = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    tot_expired = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    sum_closing_inv = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    stockout_periods = np.zeros((n_sims, n_items), dtype=np.int64)
+
+    for sim in prange(n_sims):
+        arrivals_mat = np.zeros((n_items, buf_len), dtype=qty_dtype)
+        on_hand_vec = np.empty(n_items, dtype=qty_dtype)
+        in_transit_vec = np.zeros(n_items, dtype=qty_dtype)
+        backlog_vec = np.zeros(n_items, dtype=qty_dtype)
+        inv_pos_f = np.zeros(n_items, dtype=np.float64)
+        q_desired_f = np.zeros(n_items, dtype=np.float64)
+        cohorts_mat = (
+            np.zeros((n_items, max_shelf_life), dtype=qty_dtype)
+            if max_shelf_life > 0
+            else np.zeros((0, 0), dtype=qty_dtype)
+        )
+
+        for g in range(n_groups):
+            g_start = group_offsets[g]
+            g_end = group_offsets[g + 1]
+            if g_end <= g_start:
+                continue
+
+            for p in range(g_start, g_end):
+                i = group_items[p]
+                oh0 = initial_on_hand[i]
+                if oh0 < zero:
+                    oh0 = zero
+                on_hand_vec[i] = oh0
+                in_transit_vec[i] = zero
+                backlog_vec[i] = zero
+                if max_shelf_life > 0:
+                    sl_i = int(shelf_life_vec[i])
+                    if sl_i > 0:
+                        cohorts_mat[i, sl_i - 1] = oh0
+
+            for t in range(n_periods):
+                is_review = (cycle_time <= 1) or (t % cycle_time == 0)
+
+                for p in range(g_start, g_end):
+                    i = group_items[p]
+                    oh = on_hand_vec[i]
+                    it = in_transit_vec[i]
+                    bl = backlog_vec[i]
+                    arr = arrivals_mat[i, t]
+                    if arr > zero:
+                        oh = oh + arr
+                        it = it - arr
+                        if is_float and it < 1e-12:
+                            it = zero
+                        if max_shelf_life > 0:
+                            sl_i = int(shelf_life_vec[i])
+                            if sl_i > 0:
+                                cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + arr
+                    on_hand_vec[i] = oh
+                    in_transit_vec[i] = it
+                    inv_pos = oh + it - bl
+                    inv_pos_f[i] = float(inv_pos)
+
+                    if is_review:
+                        q_desired_f[i] = _compute_desired_order_float_numba(
+                            float(target_mat[i, t]),
+                            float(inv_pos),
+                            float(min_order_qty_vec[i]),
+                            float(order_multiple_vec[i]),
+                            float(reorder_point_vec[i]),
+                            has_reorder_point,
+                            moq_mode_code,
+                            pack_round_code,
+                            is_float,
+                            stockout_eps,
+                        )
+                    else:
+                        q_desired_f[i] = 0.0
+
+                if has_pipeline_budget and is_review:
+                    _enforce_group_pipeline_budget_numba(
+                        group_items,
+                        g_start,
+                        g_end,
+                        t,
+                        group_budgets[g, t],
+                        on_hand_vec,
+                        in_transit_vec,
+                        inv_pos_f,
+                        target_mat,
+                        min_order_qty_vec,
+                        order_multiple_vec,
+                        cost_mat,
+                        priority_mat,
+                        q_desired_f,
+                        is_float,
+                    )
+
+                for p in range(g_start, g_end):
+                    i = group_items[p]
+                    qf = q_desired_f[i]
+                    if qf <= (stockout_eps if is_float else 0.0):
+                        q = zero
+                    elif is_float:
+                        q = demand_mat.dtype.type(qf)
+                    else:
+                        q = demand_mat.dtype.type(int(math.floor(qf + 0.5)))
+
+                    if t >= warmup_periods:
+                        tot_ordered[sim, i] = tot_ordered[sim, i] + q
+
+                    oh = on_hand_vec[i]
+                    it = in_transit_vec[i]
+                    bl = backlog_vec[i]
+                    sl_i = int(shelf_life_vec[i]) if max_shelf_life > 0 else 0
+
+                    if q > zero:
+                        k_lt = item_lt_idx[i]
+                        lt = _pmf_quantile_scalar_numba(
+                            pmfs[k_lt], int(mins[k_lt]), int(bin_sizes[k_lt]), float(u_cube[sim, i, t])
+                        )
+                        if lt <= 0:
+                            oh = oh + q
+                            if sl_i > 0:
+                                cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + q
+                        else:
+                            arrivals_mat[i, t + lt] = arrivals_mat[i, t + lt] + q
+                            it = it + q
+
+                    d = demand_mat[i, t]
+                    if d < zero:
+                        d = zero
+                    needed = d + bl
+                    exp_u = zero
+
+                    if sl_i > 0:
+                        if oh <= zero or needed <= zero:
+                            s = zero
+                        else:
+                            s = _deplete_fifo_numba(cohorts_mat[i], sl_i, needed, zero, is_float)
+                        unfulfilled = needed - s
+                        if is_float and unfulfilled <= stockout_eps:
+                            unfulfilled = zero
+                        bl = unfulfilled if (allow_backlog and unfulfilled > zero) else zero
+                        exp_u = cohorts_mat[i, 0]
+                        if is_float and exp_u < 1e-12:
+                            exp_u = zero
+                        new_oh = zero
+                        for a in range(sl_i - 1):
+                            v_next = cohorts_mat[i, a + 1]
+                            cohorts_mat[i, a] = v_next
+                            new_oh = new_oh + v_next
+                        cohorts_mat[i, sl_i - 1] = zero
+                        oh = new_oh
+                    else:
+                        if oh >= needed:
+                            s = needed
+                            oh = oh - needed
+                            if is_float and oh < 1e-12:
+                                oh = zero
+                            unfulfilled = zero
+                            bl = zero
+                        else:
+                            s = oh
+                            unfulfilled = needed - oh
+                            if is_float and unfulfilled <= stockout_eps:
+                                unfulfilled = zero
+                            oh = zero
+                            bl = unfulfilled if allow_backlog else zero
+
+                    on_hand_vec[i] = oh
+                    in_transit_vec[i] = it
+                    backlog_vec[i] = bl
+
+                    if t >= warmup_periods:
+                        tot_sold[sim, i] = tot_sold[sim, i] + s
+                        tot_lost[sim, i] = tot_lost[sim, i] + unfulfilled
+                        tot_expired[sim, i] = tot_expired[sim, i] + exp_u
+                        sum_closing_inv[sim, i] = sum_closing_inv[sim, i] + oh
+                        if unfulfilled > (stockout_eps if is_float else zero):
+                            stockout_periods[sim, i] += 1
+
+    return tot_sold, tot_lost, tot_ordered, tot_expired, sum_closing_inv, stockout_periods
+
+
 def _simulate_inventory_mc_numba(
     demand_mat: np.ndarray,
     target_mat: np.ndarray,
@@ -315,119 +1056,271 @@ def _simulate_inventory_mc_numba(
     has_reorder_point: bool = False,
     stockout_eps: float = 0.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Backward-compatible 5-output Monte Carlo wrapper around :func:`_simulate_inventory_mc_ext_numba`."""
+    n_items = demand_mat.shape[0]
+    zeros_q = np.zeros(n_items, dtype=demand_mat.dtype)
+    moq_v = zeros_q if min_order_qty_vec is None else min_order_qty_vec
+    mult_v = zeros_q if order_multiple_vec is None else order_multiple_vec
+    rop_v = zeros_q if reorder_point_vec is None else reorder_point_vec
+    sl_zeros = np.zeros(n_items, dtype=np.int64)
+    g_items = np.arange(n_items, dtype=np.int64)
+    g_offs = np.arange(n_items + 1, dtype=np.int64)
+    empty_f2d = np.empty((0, 0), dtype=np.float64)
+    tot_s, tot_l, tot_o, _tot_exp, sum_c, so_p = _simulate_inventory_mc_ext_numba(
+        demand_mat,
+        target_mat,
+        pmfs,
+        mins,
+        bin_sizes,
+        item_lt_idx,
+        initial_on_hand,
+        u_cube,
+        cycle_time,
+        allow_backlog,
+        warmup_periods,
+        moq_v,
+        mult_v,
+        rop_v,
+        has_reorder_point,
+        MOQ_MODE_TOP_UP,
+        PACK_ROUND_CEIL,
+        sl_zeros,
+        0,
+        False,
+        g_items,
+        g_offs,
+        empty_f2d,
+        empty_f2d,
+        empty_f2d,
+        stockout_eps,
+    )
+    return tot_s, tot_l, tot_o, sum_c, so_p
+
+
+def _simulate_trajectory_custom_shelf_policy(
+    demand_mat: np.ndarray,
+    target_mat: np.ndarray,
+    lead_times_mat: np.ndarray,
+    initial_on_hand: np.ndarray,
+    cycle_time: int,
+    allow_backlog: bool,
+    min_order_qty_vec: np.ndarray,
+    order_multiple_vec: np.ndarray,
+    reorder_point_vec: np.ndarray,
+    has_reorder_point: bool,
+    moq_mode_code: int,
+    pack_round_code: int,
+    shelf_life_vec: np.ndarray,
+    max_shelf_life: int,
+    has_pipeline_budget: bool,
+    group_items: np.ndarray,
+    group_offsets: np.ndarray,
+    group_budgets: np.ndarray,
+    cost_mat: np.ndarray,
+    priority_mat: np.ndarray,
+    stockout_eps: float,
+    depletion_policy: ShelfLifeDepletionPolicy,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
     """
-    Dtype-polymorphic (`int64` or `float64`) parallel Monte Carlo kernel simulating `n_sims`
-    independent stochastic lead-time trajectories per item.
+    Flexible trajectory execution path used when a caller supplies a custom Python
+    :class:`ShelfLifeDepletionPolicy` (or callable) instead of the built-in Numba `'fifo'` kernel.
+    Reuses the compiled Numba helpers for order sizing and pipeline budget enforcement.
     """
-    n_sims, n_items, n_periods = u_cube.shape
+    n_items, n_periods = demand_mat.shape
     qty_dtype = demand_mat.dtype
-    zero = demand_mat.dtype.type(0)
+    zero = qty_dtype.type(0)
     is_float = stockout_eps > 0.0
+    max_lt = int(np.max(lead_times_mat)) if lead_times_mat.size > 0 else 0
+    buf_len = n_periods + max(0, max_lt) + 2
+    n_groups = len(group_offsets) - 1
 
-    max_lt = 0
-    for k in range(len(pmfs)):
-        hi = int(mins[k]) + int(bin_sizes[k]) * (len(pmfs[k]) - 1)
-        if hi > max_lt:
-            max_lt = hi
-    buf_len = n_periods + max_lt + 2
+    opening_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
+    arrivals_out = np.empty((n_items, n_periods), dtype=qty_dtype)
+    on_hand_before_demand = np.empty((n_items, n_periods), dtype=qty_dtype)
+    in_transit_before_order = np.empty((n_items, n_periods), dtype=qty_dtype)
+    inv_pos_out = np.empty((n_items, n_periods), dtype=qty_dtype)
+    order_placed = np.empty((n_items, n_periods), dtype=qty_dtype)
+    sold = np.empty((n_items, n_periods), dtype=qty_dtype)
+    lost_sales = np.empty((n_items, n_periods), dtype=qty_dtype)
+    expired_out = np.zeros((n_items, n_periods), dtype=qty_dtype)
+    closing_inv = np.empty((n_items, n_periods), dtype=qty_dtype)
+    in_transit_end = np.empty((n_items, n_periods), dtype=qty_dtype)
 
-    tot_sold = np.empty((n_sims, n_items), dtype=qty_dtype)
-    tot_lost = np.empty((n_sims, n_items), dtype=qty_dtype)
-    tot_ordered = np.empty((n_sims, n_items), dtype=qty_dtype)
-    sum_closing_inv = np.empty((n_sims, n_items), dtype=qty_dtype)
-    stockout_periods = np.empty((n_sims, n_items), dtype=np.int64)
+    arrivals_mat = np.zeros((n_items, buf_len), dtype=qty_dtype)
+    on_hand_vec = np.maximum(initial_on_hand, zero).astype(qty_dtype, copy=True)
+    in_transit_vec = np.zeros(n_items, dtype=qty_dtype)
+    backlog_vec = np.zeros(n_items, dtype=qty_dtype)
+    inv_pos_f = np.zeros(n_items, dtype=np.float64)
+    q_desired_f = np.zeros(n_items, dtype=np.float64)
+    cohorts_mat = np.zeros((n_items, max(1, max_shelf_life)), dtype=qty_dtype)
+    for i in range(n_items):
+        sl_i = int(shelf_life_vec[i])
+        if sl_i > 0:
+            cohorts_mat[i, sl_i - 1] = on_hand_vec[i]
 
-    for sim in prange(n_sims):
-        for i in range(n_items):
-            arrivals_buf = np.zeros(buf_len, dtype=qty_dtype)
-            on_hand = initial_on_hand[i]
-            if on_hand < zero:
-                on_hand = zero
-            in_transit = zero
-            backlog = zero
-            moq = zero if min_order_qty_vec is None else min_order_qty_vec[i]
-            mult = zero if order_multiple_vec is None else order_multiple_vec[i]
-            rop = zero if reorder_point_vec is None else reorder_point_vec[i]
-
-            k_lt = item_lt_idx[i]
-            pmf = pmfs[k_lt]
-            mn = int(mins[k_lt])
-            bs = int(bin_sizes[k_lt])
-
-            s_acc = zero
-            l_acc = zero
-            o_acc = zero
-            c_acc = zero
-            so_acc = 0
-
-            for t in range(n_periods):
-                arr = arrivals_buf[t]
-                on_hand += arr
-                in_transit -= arr
-                if is_float and in_transit < 1e-12:
-                    in_transit = zero
-
-                inv_pos = on_hand + in_transit - backlog
-                if cycle_time <= 1 or (t % cycle_time == 0):
-                    if has_reorder_point and inv_pos > rop:
-                        q = zero
-                    else:
-                        q = target_mat[i, t] - inv_pos
-                        if q <= (stockout_eps if is_float else zero):
-                            q = zero
-                        else:
-                            if moq > zero and q < moq:
-                                q = moq
-                            if mult > zero:
-                                units = math.ceil(float(q) / float(mult) - 1e-12)
-                                q = demand_mat.dtype.type(units * float(mult))
+    for g in range(n_groups):
+        g_start = int(group_offsets[g])
+        g_end = int(group_offsets[g + 1])
+        if g_end <= g_start:
+            continue
+        for t in range(n_periods):
+            is_review = (cycle_time <= 1) or (t % cycle_time == 0)
+            for p in range(g_start, g_end):
+                i = int(group_items[p])
+                oh = on_hand_vec[i]
+                it = in_transit_vec[i]
+                bl = backlog_vec[i]
+                opening_inv[i, t] = oh
+                arr = arrivals_mat[i, t]
+                arrivals_out[i, t] = arr
+                if arr > zero:
+                    oh = oh + arr
+                    it = it - arr
+                    if is_float and it < 1e-12:
+                        it = zero
+                    sl_i = int(shelf_life_vec[i])
+                    if sl_i > 0:
+                        cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + arr
+                on_hand_vec[i] = oh
+                in_transit_vec[i] = it
+                on_hand_before_demand[i, t] = oh
+                in_transit_before_order[i, t] = it
+                inv_pos = oh + it - bl
+                inv_pos_out[i, t] = inv_pos
+                inv_pos_f[i] = float(inv_pos)
+                if is_review:
+                    q_desired_f[i] = _compute_desired_order_float_numba(
+                        float(target_mat[i, t]),
+                        float(inv_pos),
+                        float(min_order_qty_vec[i]),
+                        float(order_multiple_vec[i]),
+                        float(reorder_point_vec[i]),
+                        has_reorder_point,
+                        moq_mode_code,
+                        pack_round_code,
+                        is_float,
+                        stockout_eps,
+                    )
                 else:
+                    q_desired_f[i] = 0.0
+
+            if has_pipeline_budget and is_review:
+                _enforce_group_pipeline_budget_numba(
+                    group_items,
+                    g_start,
+                    g_end,
+                    t,
+                    float(group_budgets[g, t]),
+                    on_hand_vec,
+                    in_transit_vec,
+                    inv_pos_f,
+                    target_mat,
+                    min_order_qty_vec,
+                    order_multiple_vec,
+                    cost_mat,
+                    priority_mat,
+                    q_desired_f,
+                    is_float,
+                )
+
+            for p in range(g_start, g_end):
+                i = int(group_items[p])
+                qf = q_desired_f[i]
+                if qf <= (stockout_eps if is_float else 0.0):
                     q = zero
-                if t >= warmup_periods:
-                    o_acc += q
+                elif is_float:
+                    q = qty_dtype.type(qf)
+                else:
+                    q = qty_dtype.type(int(math.floor(qf + 0.5)))
+
+                order_placed[i, t] = q
+                oh = on_hand_vec[i]
+                it = in_transit_vec[i]
+                bl = backlog_vec[i]
+                sl_i = int(shelf_life_vec[i])
 
                 if q > zero:
-                    lt = _pmf_quantile_scalar_numba(pmf, mn, bs, float(u_cube[sim, i, t]))
+                    lt = int(lead_times_mat[i, t])
                     if lt <= 0:
-                        on_hand += q
+                        oh = oh + q
+                        arrivals_out[i, t] = arrivals_out[i, t] + q
+                        on_hand_before_demand[i, t] = oh
+                        if sl_i > 0:
+                            cohorts_mat[i, sl_i - 1] = cohorts_mat[i, sl_i - 1] + q
                     else:
-                        arrivals_buf[t + lt] += q
-                        in_transit += q
+                        arrivals_mat[i, t + lt] = arrivals_mat[i, t + lt] + q
+                        it = it + q
 
-                d = demand_mat[i, t]
-                if d < zero:
-                    d = zero
-                needed = d + backlog
-                if on_hand >= needed:
-                    s = needed
-                    on_hand -= needed
-                    if is_float and on_hand < 1e-12:
-                        on_hand = zero
-                    unfulfilled = zero
-                    backlog = zero
-                else:
-                    s = on_hand
-                    unfulfilled = needed - on_hand
+                d = demand_mat[i, t] if demand_mat[i, t] >= zero else zero
+                needed = d + bl
+                if sl_i > 0:
+                    c_view = cohorts_mat[i, :sl_i]
+                    if oh <= zero or needed <= zero:
+                        s = zero
+                    else:
+                        s_raw = depletion_policy.deplete(c_view, float(needed) if is_float else int(needed))
+                        s = qty_dtype.type(float(s_raw) if is_float else int(round(float(s_raw))))
+                        if np.any(c_view < -(1e-9 if is_float else 0)):
+                            raise ValueError("Custom ShelfLifeDepletionPolicy depleted cohort below 0.")
+                        if is_float:
+                            c_view[c_view < 1e-12] = zero
+                    unfulfilled = needed - s
                     if is_float and unfulfilled <= stockout_eps:
                         unfulfilled = zero
-                    on_hand = zero
-                    if allow_backlog:
-                        backlog = unfulfilled
+                    bl = unfulfilled if (allow_backlog and unfulfilled > zero) else zero
+                    exp_u = c_view[0]
+                    if is_float and exp_u < 1e-12:
+                        exp_u = zero
+                    expired_out[i, t] = exp_u
+                    if sl_i > 1:
+                        c_view[:-1] = c_view[1:]
+                    c_view[sl_i - 1] = zero
+                    oh = qty_dtype.type(c_view.sum())
+                else:
+                    if oh >= needed:
+                        s = needed
+                        oh = oh - needed
+                        unfulfilled = zero
+                        bl = zero
+                    else:
+                        s = oh
+                        unfulfilled = needed - oh
+                        oh = zero
+                        bl = unfulfilled if allow_backlog else zero
 
-                if t >= warmup_periods:
-                    s_acc += s
-                    l_acc += unfulfilled
-                    c_acc += on_hand
-                    if unfulfilled > (stockout_eps if is_float else zero):
-                        so_acc += 1
+                on_hand_vec[i] = oh
+                in_transit_vec[i] = it
+                backlog_vec[i] = bl
+                sold[i, t] = s
+                lost_sales[i, t] = unfulfilled
+                closing_inv[i, t] = oh
+                in_transit_end[i, t] = it
 
-            tot_sold[sim, i] = s_acc
-            tot_lost[sim, i] = l_acc
-            tot_ordered[sim, i] = o_acc
-            sum_closing_inv[sim, i] = c_acc
-            stockout_periods[sim, i] = so_acc
-
-    return tot_sold, tot_lost, tot_ordered, sum_closing_inv, stockout_periods
+    return (
+        opening_inv,
+        arrivals_out,
+        on_hand_before_demand,
+        in_transit_before_order,
+        inv_pos_out,
+        order_placed,
+        sold,
+        lost_sales,
+        expired_out,
+        closing_inv,
+        in_transit_end,
+    )
 
 
 def _lead_time_mean_var_vectors(
@@ -1325,12 +2218,15 @@ def compute_simulation_kpis(
         n_days = gdf[period_col].nunique() if period_col in gdf.columns else n_item_days
         n_items = gdf[id_cols].drop_duplicates().shape[0] if id_cols else max(1, n_item_days // max(1, n_days))
 
+        has_exp_col = "expired" in gdf.columns
         if is_float_qty:
             tot_demand: int | float = round(float(gdf["demand"].sum()), 4)
             tot_sold: int | float = round(float(gdf["sold"].sum()), 4)
             tot_lost: int | float = round(float(gdf["lost_sales"].sum()), 4)
             tot_ordered: int | float = round(float(gdf["order_placed"].sum()), 4)
             tot_arrivals: int | float = round(float(gdf["arrivals"].sum()), 4)
+            raw_exp = float(gdf["expired"].sum()) if has_exp_col else 0.0
+            tot_expired: int | float = round(raw_exp, 4)
             raw_dem = float(gdf["demand"].sum())
             raw_sold = float(gdf["sold"].sum())
         else:
@@ -1339,12 +2235,16 @@ def compute_simulation_kpis(
             tot_lost = int(gdf["lost_sales"].sum())
             tot_ordered = int(gdf["order_placed"].sum())
             tot_arrivals = int(gdf["arrivals"].sum())
+            tot_expired = int(gdf["expired"].sum()) if has_exp_col else 0
+            raw_exp = float(tot_expired)
             raw_dem = float(tot_demand)
             raw_sold = float(tot_sold)
 
         fill_rate = float(raw_sold / raw_dem) if raw_dem > 0.0 else 1.0
         stockout_freq = float((gdf["lost_sales"] > so_eps).mean()) if n_item_days > 0 else 0.0
         cycle_sl = 1.0 - stockout_freq
+        waste_denom = raw_sold + raw_exp
+        waste_rate = float(raw_exp / waste_denom) if waste_denom > 0.0 else 0.0
 
         avg_target = float(gdf["target_inventory"].mean()) if (n_item_days > 0 and "target_inventory" in gdf.columns) else 0.0
         avg_closing = float(gdf["closing_inv"].mean()) if n_item_days > 0 else 0.0
@@ -1364,6 +2264,8 @@ def compute_simulation_kpis(
             "total_lost_sales": tot_lost,
             "total_ordered": tot_ordered,
             "total_arrivals": tot_arrivals,
+            "total_expired": tot_expired,
+            "waste_rate": round(waste_rate, 4),
             "fill_rate": round(fill_rate, 4),
             "cycle_service_level": round(cycle_sl, 4),
             "stockout_frequency": round(stockout_freq, 4),
@@ -1378,12 +2280,14 @@ def compute_simulation_kpis(
             pur = float(gdf["purchase_spend"].sum())
             hld = float(gdf["holding_cost"].sum())
             sht = float(gdf["shortage_cost"].sum())
+            spl = float(gdf["spoilage_cost"].sum()) if "spoilage_cost" in gdf.columns else 0.0
             prf = float(gdf["net_profit"].sum())
             row.update({
                 "total_revenue": round(rev, 2),
                 "total_purchase_cost": round(pur, 2),
                 "total_holding_cost": round(hld, 2),
                 "total_shortage_cost": round(sht, 2),
+                "total_spoilage_cost": round(spl, 2),
                 "total_profit": round(prf, 2),
                 "profit_margin_pct": round(100.0 * prf / rev, 2) if rev > 0.0 else np.nan,
             })
@@ -1458,6 +2362,26 @@ class InventorySimulationResult:
             item_id_cols=self.item_id_cols,
             period_col=self.period_col,
         )
+
+
+def _resolve_case_pack_alias(
+    order_multiple: int | float | str | None,
+    case_pack: int | float | str | None,
+) -> int | float | str | None:
+    """Resolve ergonomic ``case_pack`` alias alongside ``order_multiple`` without silent conflict."""
+    if case_pack is None:
+        return order_multiple
+    if order_multiple is None:
+        return case_pack
+    if not isinstance(order_multiple, str) and float(order_multiple) == 0.0:
+        return case_pack
+    if not isinstance(case_pack, str) and float(case_pack) == 0.0:
+        return order_multiple
+    if order_multiple == case_pack:
+        return case_pack
+    raise ValueError(
+        f"Conflicting 'case_pack' ({case_pack!r}) and 'order_multiple' ({order_multiple!r}); specify only one."
+    )
 
 
 def _parse_warmup_spec(val: int | str) -> int | str:
@@ -1554,6 +2478,12 @@ class InventorySimulator:
         order_multiple: int | float | str = 0,
         reorder_point: int | float | str | None = None,
         *,
+        moq_mode: str = "top_up",
+        case_pack: int | float | str | None = None,
+        case_pack_rounding: str = "ceil",
+        shelf_life: int | str | None = None,
+        shelf_life_policy: str | ShelfLifeDepletionPolicy | Callable[[np.ndarray, int | float], int | float] | None = "fifo",
+        enforce_pipeline_budget: bool | str = "auto",
         warmup_days: int | str | None = None,
     ):
         if cycle_time < 1:
@@ -1565,6 +2495,17 @@ class InventorySimulator:
             raise ValueError(
                 f"Unsupported quantity_dtype={quantity_dtype!r}. Choose from 'int', 'float', or 'auto'."
             )
+        _parse_moq_mode(moq_mode)
+        _parse_case_pack_rounding(case_pack_rounding)
+        resolved_mult = _resolve_case_pack_alias(order_multiple, case_pack)
+        resolved_sl_policy = coerce_shelf_life_policy(shelf_life_policy)
+        if not isinstance(enforce_pipeline_budget, bool):
+            epb_str = str(enforce_pipeline_budget).strip().lower()
+            if epb_str not in ("auto", "true", "false", "1", "0", "yes", "no", "on", "off", "none"):
+                raise ValueError(
+                    f"Unsupported enforce_pipeline_budget={enforce_pipeline_budget!r}. "
+                    "Choose from 'auto', True, or False."
+                )
         raw_warmup = warmup_days if warmup_days is not None else warmup_periods
         eff_warmup = _parse_warmup_spec(raw_warmup)
         rate_unit_norm = str(holding_cost_rate_unit).strip().lower()
@@ -1575,7 +2516,13 @@ class InventorySimulator:
         self.holding_cost_rate_unit = rate_unit_norm
         self.quantity_dtype = q_norm
         self.min_order_qty = min_order_qty
-        self.order_multiple = order_multiple
+        self.moq_mode = moq_mode
+        self.order_multiple = 0 if resolved_mult is None else resolved_mult
+        self.case_pack = self.order_multiple
+        self.case_pack_rounding = case_pack_rounding
+        self.shelf_life = shelf_life
+        self.shelf_life_policy: ShelfLifeDepletionPolicy = resolved_sl_policy
+        self.enforce_pipeline_budget = enforce_pipeline_budget
         self.reorder_point = reorder_point
         self.lead_time = lead_time
         self.lead_time_keys = list(lead_time_keys) if lead_time_keys else []
@@ -1771,6 +2718,138 @@ class InventorySimulator:
         sval = int(round(fval)) if np_dtype == np.int64 else fval
         return np.full(n_items, sval, dtype=np_dtype), (allow_negative or fval > 0.0)
 
+    @staticmethod
+    def _resolve_shelf_life_vector(
+        spec: int | float | str | None,
+        items_df: pd.DataFrame,
+    ) -> np.ndarray:
+        """
+        Resolve per-item integer ``shelf_life`` in periods (`0` = non-perishable / infinite shelf life;
+        ``>= 1`` = expires after ``L`` periods).
+        """
+        n_items = len(items_df)
+        if spec is None:
+            return np.zeros(n_items, dtype=np.int64)
+        if isinstance(spec, str):
+            col = spec.strip()
+            if col not in items_df.columns:
+                raise ValueError(f"Column {col!r} specified for 'shelf_life' was not found on DataFrame.")
+            raw = pd.to_numeric(items_df[col], errors="coerce").to_numpy(dtype=np.float64)
+            out = np.zeros(n_items, dtype=np.int64)
+            for idx in range(n_items):
+                v = raw[idx]
+                if not np.isfinite(v) or v == 0.0:
+                    out[idx] = 0
+                elif v < 0.0:
+                    raise ValueError(f"'shelf_life' column {col!r} cannot contain negative values (got {v}).")
+                else:
+                    out[idx] = max(1, int(round(v)))
+            return out
+        fval = float(spec)
+        if not np.isfinite(fval) or fval == 0.0:
+            return np.zeros(n_items, dtype=np.int64)
+        if fval < 0.0:
+            raise ValueError(f"'shelf_life' must be >= 1 (or None / 0 / inf for non-perishable), got {spec!r}.")
+        return np.full(n_items, max(1, int(round(fval))), dtype=np.int64)
+
+    @staticmethod
+    def _prepare_pipeline_budget_inputs(
+        df: pd.DataFrame,
+        items_df: pd.DataFrame,
+        n_periods: int,
+        period_col: str,
+        nv_group_cols: list[str],
+        budget: float | dict[Any, float] | None,
+        policy: str | ReplenishmentPolicy,
+        enforce_spec: bool | str,
+    ) -> tuple[bool, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Prepare CSR item-group partitions ``(group_items, group_offsets)``, ``group_budgets``,
+        ``cost_mat``, and ``priority_mat`` for pipeline budget enforcement:
+
+            sum_{i in g} purchase_cost[i, t] * (on_hand[i, t] + in_transit[i, t] + q[i, t]) <= budget[g, t]
+        """
+        n_items = len(items_df)
+        eff_budget = budget
+        if eff_budget is None and isinstance(policy, NewsvendorPolicy):
+            eff_budget = policy.budget
+
+        if eff_budget is None:
+            has_finite = False
+        elif isinstance(eff_budget, dict):
+            has_finite = any(np.isfinite(float(v)) for v in eff_budget.values())
+        else:
+            has_finite = bool(np.isfinite(float(eff_budget)))
+
+        has_cost = "purchase_cost" in df.columns
+        if isinstance(enforce_spec, bool):
+            if enforce_spec and not has_finite:
+                raise ValueError("enforce_pipeline_budget=True requires a finite 'budget'.")
+            if enforce_spec and not has_cost:
+                raise ValueError("enforce_pipeline_budget=True requires 'purchase_cost' column on DataFrame.")
+            active = enforce_spec
+        else:
+            mode = str(enforce_spec).strip().lower()
+            if mode in ("false", "0", "no", "off", "none"):
+                active = False
+            elif mode in ("true", "1", "yes", "on"):
+                if not has_finite:
+                    raise ValueError("enforce_pipeline_budget=True requires a finite 'budget'.")
+                if not has_cost:
+                    raise ValueError("enforce_pipeline_budget=True requires 'purchase_cost' column on DataFrame.")
+                active = True
+            else:  # "auto"
+                active = bool(has_finite and has_cost)
+
+        if not active or n_items == 0 or n_periods == 0:
+            return (
+                False,
+                np.arange(n_items, dtype=np.int64),
+                np.arange(n_items + 1, dtype=np.int64),
+                np.empty((0, 0), dtype=np.float64),
+                np.empty((0, 0), dtype=np.float64),
+                np.empty((0, 0), dtype=np.float64),
+            )
+
+        b_cols = [c for c in nv_group_cols if c != period_col and c in items_df.columns]
+        if not b_cols:
+            g_items = np.arange(n_items, dtype=np.int64)
+            g_offs = np.array([0, n_items], dtype=np.int64)
+            b_val = _resolve_group_budget(eff_budget, None, items_df)
+            g_budgets = np.full((1, n_periods), float(b_val), dtype=np.float64)
+        else:
+            grp_indices = list(items_df.groupby(b_cols, observed=True, sort=False).indices.items())
+            n_g = len(grp_indices)
+            chunks: list[np.ndarray] = []
+            g_offs = np.empty(n_g + 1, dtype=np.int64)
+            g_offs[0] = 0
+            g_budgets = np.empty((n_g, n_periods), dtype=np.float64)
+            for g_idx, (g_key, idx_arr) in enumerate(grp_indices):
+                arr_i64 = np.asarray(idx_arr, dtype=np.int64)
+                chunks.append(arr_i64)
+                g_offs[g_idx + 1] = g_offs[g_idx] + len(arr_i64)
+                b_val = _resolve_group_budget(eff_budget, g_key, items_df.iloc[arr_i64])
+                g_budgets[g_idx, :] = float(b_val)
+            g_items = np.concatenate(chunks) if chunks else np.empty(0, dtype=np.int64)
+
+        cost_mat = np.ascontiguousarray(
+            df["purchase_cost"].fillna(0.0).to_numpy(dtype=np.float64).reshape(n_items, n_periods)
+        )
+        if "sell_price" in df.columns:
+            sp_mat = df["sell_price"].fillna(0.0).to_numpy(dtype=np.float64).reshape(n_items, n_periods)
+            sh_mat = (
+                df["shortage_penalty"].fillna(0.0).to_numpy(dtype=np.float64).reshape(n_items, n_periods)
+                if "shortage_penalty" in df.columns
+                else np.zeros_like(sp_mat)
+            )
+            priority_mat = np.ascontiguousarray(
+                np.maximum(sp_mat - cost_mat + sh_mat, 1e-6) / np.maximum(cost_mat, 1e-12)
+            )
+        else:
+            priority_mat = np.ones((n_items, n_periods), dtype=np.float64)
+
+        return True, np.ascontiguousarray(g_items), np.ascontiguousarray(g_offs), g_budgets, cost_mat, priority_mat
+
     def run(
         self,
         predictions_df: pd.DataFrame,
@@ -1800,6 +2879,12 @@ class InventorySimulator:
         order_multiple: int | float | str | None = None,
         reorder_point: int | float | str | None = None,
         *,
+        moq_mode: str | None = None,
+        case_pack: int | float | str | None = None,
+        case_pack_rounding: str | None = None,
+        shelf_life: int | str | None = None,
+        shelf_life_policy: str | ShelfLifeDepletionPolicy | Callable[[np.ndarray, int | float], int | float] | None = None,
+        enforce_pipeline_budget: bool | str | None = None,
         warmup_days: int | str | None = None,
     ) -> InventorySimulationResult:
         """
@@ -1839,7 +2924,20 @@ class InventorySimulator:
         np_qdtype = np.float64 if resolved_qdtype == "float" else np.int64
         stockout_eps = 1e-9 if resolved_qdtype == "float" else 0.0
         eff_moq = self.min_order_qty if min_order_qty is None else min_order_qty
-        eff_mult = self.order_multiple if order_multiple is None else order_multiple
+        eff_moq_mode_code = _parse_moq_mode(self.moq_mode if moq_mode is None else moq_mode)
+        if order_multiple is None and case_pack is None:
+            eff_mult: int | float | str = self.order_multiple
+        else:
+            resolved_run_mult = _resolve_case_pack_alias(order_multiple, case_pack)
+            eff_mult = self.order_multiple if resolved_run_mult is None else resolved_run_mult
+        eff_pack_round_code = _parse_case_pack_rounding(
+            self.case_pack_rounding if case_pack_rounding is None else case_pack_rounding
+        )
+        eff_shelf_life = self.shelf_life if shelf_life is None else shelf_life
+        eff_sl_policy = (
+            self.shelf_life_policy if shelf_life_policy is None else coerce_shelf_life_policy(shelf_life_policy)
+        )
+        eff_epb = self.enforce_pipeline_budget if enforce_pipeline_budget is None else enforce_pipeline_budget
         eff_rop = self.reorder_point if reorder_point is None else reorder_point
         eff_warmup_arg = warmup_days if warmup_days is not None else warmup_periods
         warmup_spec = self.warmup_periods if eff_warmup_arg is None else _parse_warmup_spec(eff_warmup_arg)
@@ -1905,7 +3003,7 @@ class InventorySimulator:
         for extra_meta in ("demand_regime", "demand_regime_name", "velocity_tier", "cat_id", "dept_id", "store_id", "state_id"):
             if extra_meta not in item_meta_cols and extra_meta in df.columns:
                 item_meta_cols.append(extra_meta)
-        for p_spec in (eff_moq, eff_mult, eff_rop):
+        for p_spec in (eff_moq, eff_mult, eff_rop, eff_shelf_life):
             if isinstance(p_spec, str) and p_spec.strip() in df.columns and p_spec.strip() not in item_meta_cols:
                 item_meta_cols.append(p_spec.strip())
         items_df = df[item_meta_cols].drop_duplicates(subset=item_id_cols).reset_index(drop=True)
@@ -1950,6 +3048,27 @@ class InventorySimulator:
         )
         if eff_rop is None:
             has_rop = False
+        shelf_life_vec = self._resolve_shelf_life_vector(eff_shelf_life, items_df)
+        max_shelf_life = int(np.max(shelf_life_vec)) if len(shelf_life_vec) > 0 else 0
+        use_custom_sl_policy = max_shelf_life > 0 and not isinstance(eff_sl_policy, FIFODepletionPolicy)
+
+        (
+            has_pipe_budget,
+            b_group_items,
+            b_group_offsets,
+            b_group_budgets,
+            b_cost_mat,
+            b_priority_mat,
+        ) = self._prepare_pipeline_budget_inputs(
+            df=df,
+            items_df=items_df,
+            n_periods=n_periods,
+            period_col=period_col,
+            nv_group_cols=nv_group_cols,
+            budget=budget,
+            policy=policy,
+            enforce_spec=eff_epb,
+        )
 
         pmfs, mins, bin_sizes, item_lt_idx = self._prepare_lead_time_lookup(items_df)
         w_periods = (
@@ -1994,30 +3113,79 @@ class InventorySimulator:
             self.initial_inventory if not isinstance(self.initial_inventory, np.ndarray) else "custom_array",
         )
 
-        (
-            opening_inv,
-            arrivals_out,
-            on_hand_before_demand,
-            in_transit_before_order,
-            inv_pos_out,
-            order_placed,
-            sold,
-            lost_sales,
-            closing_inv,
-            in_transit_end,
-        ) = _simulate_inventory_trajectory_core_numba(
-            demand_mat,
-            target_mat,
-            lead_times_mat,
-            init_oh,
-            self.cycle_time,
-            self.allow_backlog,
-            moq_vec,
-            mult_vec,
-            rop_vec,
-            has_rop,
-            stockout_eps,
-        )
+        if use_custom_sl_policy:
+            (
+                opening_inv,
+                arrivals_out,
+                on_hand_before_demand,
+                in_transit_before_order,
+                inv_pos_out,
+                order_placed,
+                sold,
+                lost_sales,
+                expired_mat,
+                closing_inv,
+                in_transit_end,
+            ) = _simulate_trajectory_custom_shelf_policy(
+                demand_mat,
+                target_mat,
+                lead_times_mat,
+                init_oh,
+                self.cycle_time,
+                self.allow_backlog,
+                moq_vec,
+                mult_vec,
+                rop_vec,
+                has_rop,
+                eff_moq_mode_code,
+                eff_pack_round_code,
+                shelf_life_vec,
+                max_shelf_life,
+                has_pipe_budget,
+                b_group_items,
+                b_group_offsets,
+                b_group_budgets,
+                b_cost_mat,
+                b_priority_mat,
+                stockout_eps,
+                eff_sl_policy,
+            )
+        else:
+            (
+                opening_inv,
+                arrivals_out,
+                on_hand_before_demand,
+                in_transit_before_order,
+                inv_pos_out,
+                order_placed,
+                sold,
+                lost_sales,
+                expired_mat,
+                closing_inv,
+                in_transit_end,
+            ) = _simulate_inventory_trajectory_ext_numba(
+                demand_mat,
+                target_mat,
+                lead_times_mat,
+                init_oh,
+                self.cycle_time,
+                self.allow_backlog,
+                moq_vec,
+                mult_vec,
+                rop_vec,
+                has_rop,
+                eff_moq_mode_code,
+                eff_pack_round_code,
+                shelf_life_vec,
+                max_shelf_life,
+                has_pipe_budget,
+                b_group_items,
+                b_group_offsets,
+                b_group_budgets,
+                b_cost_mat,
+                b_priority_mat,
+                stockout_eps,
+            )
 
         df["opening_inv"] = opening_inv.ravel()
         df["arrivals"] = arrivals_out.ravel()
@@ -2030,6 +3198,7 @@ class InventorySimulator:
         df["demand"] = demand_mat.ravel()
         df["sold"] = sold.ravel()
         df["lost_sales"] = lost_sales.ravel()
+        df["expired"] = expired_mat.ravel()
         df["closing_inv"] = closing_inv.ravel()
         df["in_transit_end"] = in_transit_end.ravel()
 
@@ -2078,7 +3247,17 @@ class InventorySimulator:
             sold_f = df["sold"].to_numpy(dtype=np.float64)
             lost_f = df["lost_sales"].to_numpy(dtype=np.float64)
             ord_f = df["order_placed"].to_numpy(dtype=np.float64)
+            exp_f = df["expired"].to_numpy(dtype=np.float64)
             close_f = df["closing_inv"].to_numpy(dtype=np.float64)
+            salv_v = (
+                df["salvage_value"].fillna(0.0).to_numpy(dtype=np.float64)
+                if "salvage_value" in df.columns
+                else np.zeros(len(df), dtype=np.float64)
+            )
+            if has_cost:
+                oh_bd_f = df["on_hand_before_demand"].to_numpy(dtype=np.float64)
+                it_end_f = df["in_transit_end"].to_numpy(dtype=np.float64)
+                df["pipeline_value"] = np.round((oh_bd_f + it_end_f) * purch_c, 4)
 
             df["unit_holding_cost"] = np.round(unit_hold, 6)
             df["revenue"] = np.round(sold_f * sell_p, 4)
@@ -2086,6 +3265,8 @@ class InventorySimulator:
             df["cogs_sold"] = np.round(sold_f * purch_c, 4)
             df["holding_cost"] = np.round(close_f * unit_hold, 4)
             df["shortage_cost"] = np.round(lost_f * short_p, 4)
+            df["spoilage_cost"] = np.round(exp_f * np.maximum(0.0, purch_c - salv_v), 4)
+            salvage_rev = np.round(exp_f * salv_v, 4)
             lost_margin = (
                 np.zeros(len(df), dtype=np.float64)
                 if self.allow_backlog
@@ -2094,13 +3275,21 @@ class InventorySimulator:
             df["lost_margin_cost"] = lost_margin
             df["underage_cost"] = np.round(lost_margin + df["shortage_cost"].to_numpy(dtype=np.float64), 4)
             df["operational_cost"] = np.round(
-                df["holding_cost"].to_numpy(dtype=np.float64) + df["underage_cost"].to_numpy(dtype=np.float64), 4
+                df["holding_cost"].to_numpy(dtype=np.float64)
+                + df["underage_cost"].to_numpy(dtype=np.float64)
+                + df["spoilage_cost"].to_numpy(dtype=np.float64),
+                4,
             )
             df["net_profit"] = np.round(
-                df["revenue"] - df["purchase_spend"] - df["holding_cost"] - df["shortage_cost"], 4
+                df["revenue"] + salvage_rev - df["purchase_spend"] - df["holding_cost"] - df["shortage_cost"], 4
             )
             df["accrual_profit"] = np.round(
-                df["revenue"] - df["cogs_sold"] - df["holding_cost"] - df["shortage_cost"], 4
+                df["revenue"]
+                - df["cogs_sold"]
+                - df["holding_cost"]
+                - df["shortage_cost"]
+                - df["spoilage_cost"],
+                4,
             )
 
         if w_periods > 0 and n_periods > 0:
@@ -2114,6 +3303,7 @@ class InventorySimulator:
             o_eval = order_placed[:, w_periods:]
             a_eval = arrivals_out[:, w_periods:]
             t_eval = target_mat[:, w_periods:]
+            e_eval = expired_mat[:, w_periods:]
             c_eval = closing_inv[:, w_periods:]
             oh_eval = on_hand_before_demand[:, w_periods:]
             it_eval = in_transit_end[:, w_periods:]
@@ -2127,6 +3317,7 @@ class InventorySimulator:
             o_eval = order_placed
             a_eval = arrivals_out
             t_eval = target_mat
+            e_eval = expired_mat
             c_eval = closing_inv
             oh_eval = on_hand_before_demand
             it_eval = in_transit_end
@@ -2145,6 +3336,9 @@ class InventorySimulator:
         tot_l_item = l_eval.sum(axis=1)
         tot_o_item = o_eval.sum(axis=1)
         tot_a_item = a_eval.sum(axis=1)
+        tot_e_item = e_eval.sum(axis=1)
+        waste_denom_item = tot_s_item.astype(np.float64) + tot_e_item.astype(np.float64)
+        waste_item = np.where(waste_denom_item > 0.0, tot_e_item.astype(np.float64) / np.where(waste_denom_item > 0.0, waste_denom_item, 1.0), 0.0)
         fr_item = np.where(tot_d_item > 0, tot_s_item / np.where(tot_d_item > 0, tot_d_item, 1.0), 1.0)
         so_item = (l_eval > stockout_eps).mean(axis=1) if n_eval_periods > 0 else np.zeros(n_items, dtype=np.float64)
         csl_item = 1.0 - so_item
@@ -2178,12 +3372,15 @@ class InventorySimulator:
             item_summary_df["total_lost_sales"] = np.round(tot_l_item.astype(np.float64), 4)
             item_summary_df["total_ordered"] = np.round(tot_o_item.astype(np.float64), 4)
             item_summary_df["total_arrivals"] = np.round(tot_a_item.astype(np.float64), 4)
+            item_summary_df["total_expired"] = np.round(tot_e_item.astype(np.float64), 4)
         else:
             item_summary_df["total_demand"] = tot_d_item.astype(np.int64)
             item_summary_df["total_sold"] = tot_s_item.astype(np.int64)
             item_summary_df["total_lost_sales"] = tot_l_item.astype(np.int64)
             item_summary_df["total_ordered"] = tot_o_item.astype(np.int64)
             item_summary_df["total_arrivals"] = tot_a_item.astype(np.int64)
+            item_summary_df["total_expired"] = tot_e_item.astype(np.int64)
+        item_summary_df["waste_rate"] = np.round(waste_item, 4)
         item_summary_df["fill_rate"] = np.round(fr_item, 4)
         item_summary_df["cycle_service_level"] = np.round(csl_item, 4)
         item_summary_df["stockout_frequency"] = np.round(so_item, 4)
@@ -2197,11 +3394,17 @@ class InventorySimulator:
             pur_item = eval_df["purchase_spend"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_periods).sum(axis=1)
             hld_item = eval_df["holding_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_periods).sum(axis=1)
             sht_item = eval_df["shortage_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_periods).sum(axis=1)
+            spl_item = (
+                eval_df["spoilage_cost"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_periods).sum(axis=1)
+                if "spoilage_cost" in eval_df.columns
+                else np.zeros(n_items, dtype=np.float64)
+            )
             prf_item = eval_df["net_profit"].to_numpy(dtype=np.float64).reshape(n_items, n_eval_periods).sum(axis=1)
             item_summary_df["total_revenue"] = np.round(rev_item, 2)
             item_summary_df["total_purchase_cost"] = np.round(pur_item, 2)
             item_summary_df["total_holding_cost"] = np.round(hld_item, 2)
             item_summary_df["total_shortage_cost"] = np.round(sht_item, 2)
+            item_summary_df["total_spoilage_cost"] = np.round(spl_item, 2)
             item_summary_df["total_profit"] = np.round(prf_item, 2)
             item_summary_df["profit_margin_pct"] = np.round(
                 np.where(rev_item > 0.0, 100.0 * prf_item / np.where(rev_item > 0.0, rev_item, 1.0), np.nan), 2
@@ -2226,24 +3429,87 @@ class InventorySimulator:
         mc_summary_df = None
         if n_mc_simulations > 1:
             u_cube = rng.random((int(n_mc_simulations), n_items, n_periods), dtype=np.float64)
-            tot_s, tot_l, tot_o, sum_c, so_periods = _simulate_inventory_mc_numba(
-                demand_mat,
-                target_mat,
-                pmfs,
-                mins,
-                bin_sizes,
-                item_lt_idx,
-                init_oh,
-                u_cube,
-                cycle_time=self.cycle_time,
-                allow_backlog=self.allow_backlog,
-                warmup_periods=w_periods,
-                min_order_qty_vec=moq_vec,
-                order_multiple_vec=mult_vec,
-                reorder_point_vec=rop_vec,
-                has_reorder_point=has_rop,
-                stockout_eps=stockout_eps,
-            )
+            if use_custom_sl_policy:
+                n_s = int(n_mc_simulations)
+                tot_s = np.empty((n_s, n_items), dtype=np_qdtype)
+                tot_l = np.empty((n_s, n_items), dtype=np_qdtype)
+                tot_o = np.empty((n_s, n_items), dtype=np_qdtype)
+                tot_e = np.empty((n_s, n_items), dtype=np_qdtype)
+                sum_c = np.empty((n_s, n_items), dtype=np_qdtype)
+                so_periods = np.empty((n_s, n_items), dtype=np.int64)
+                for s_idx in range(n_s):
+                    lt_sim = _sample_lead_times_numba(pmfs, mins, bin_sizes, item_lt_idx, u_cube[s_idx])
+                    (
+                        _op,
+                        _ar,
+                        _ohb,
+                        _itb,
+                        _ip,
+                        o_sim,
+                        s_sim,
+                        l_sim,
+                        e_sim,
+                        c_sim,
+                        _ite,
+                    ) = _simulate_trajectory_custom_shelf_policy(
+                        demand_mat,
+                        target_mat,
+                        lt_sim,
+                        init_oh,
+                        self.cycle_time,
+                        self.allow_backlog,
+                        moq_vec,
+                        mult_vec,
+                        rop_vec,
+                        has_rop,
+                        eff_moq_mode_code,
+                        eff_pack_round_code,
+                        shelf_life_vec,
+                        max_shelf_life,
+                        has_pipe_budget,
+                        b_group_items,
+                        b_group_offsets,
+                        b_group_budgets,
+                        b_cost_mat,
+                        b_priority_mat,
+                        stockout_eps,
+                        eff_sl_policy,
+                    )
+                    tot_s[s_idx] = s_sim[:, w_periods:].sum(axis=1)
+                    tot_l[s_idx] = l_sim[:, w_periods:].sum(axis=1)
+                    tot_o[s_idx] = o_sim[:, w_periods:].sum(axis=1)
+                    tot_e[s_idx] = e_sim[:, w_periods:].sum(axis=1)
+                    sum_c[s_idx] = c_sim[:, w_periods:].sum(axis=1)
+                    so_periods[s_idx] = (l_sim[:, w_periods:] > stockout_eps).sum(axis=1)
+            else:
+                tot_s, tot_l, tot_o, tot_e, sum_c, so_periods = _simulate_inventory_mc_ext_numba(
+                    demand_mat,
+                    target_mat,
+                    pmfs,
+                    mins,
+                    bin_sizes,
+                    item_lt_idx,
+                    init_oh,
+                    u_cube,
+                    self.cycle_time,
+                    self.allow_backlog,
+                    w_periods,
+                    moq_vec,
+                    mult_vec,
+                    rop_vec,
+                    has_rop,
+                    eff_moq_mode_code,
+                    eff_pack_round_code,
+                    shelf_life_vec,
+                    max_shelf_life,
+                    has_pipe_budget,
+                    b_group_items,
+                    b_group_offsets,
+                    b_group_budgets,
+                    b_cost_mat,
+                    b_priority_mat,
+                    stockout_eps,
+                )
             total_dem_all = float(d_eval.sum())
             sim_fill_rates = (
                 tot_s.sum(axis=1) / total_dem_all
@@ -2253,36 +3519,21 @@ class InventorySimulator:
             sim_stockout_freq = so_periods.sum(axis=1) / float(max(1, n_items * n_eval_periods))
             sim_avg_inv = sum_c.sum(axis=1) / float(max(1, n_items * n_eval_periods))
             sim_tot_ordered = tot_o.sum(axis=1)
+            sim_tot_expired = tot_e.sum(axis=1)
+            mc_metrics = [
+                ("fill_rate", sim_fill_rates),
+                ("cycle_service_level", 1.0 - sim_stockout_freq),
+                ("stockout_frequency", sim_stockout_freq),
+                ("avg_closing_inv", sim_avg_inv),
+                ("total_ordered", sim_tot_ordered),
+                ("total_expired", sim_tot_expired),
+            ]
             mc_summary_df = pd.DataFrame({
-                "metric": ["fill_rate", "cycle_service_level", "stockout_frequency", "avg_closing_inv", "total_ordered"],
-                "mean": [
-                    float(np.mean(sim_fill_rates)),
-                    float(np.mean(1.0 - sim_stockout_freq)),
-                    float(np.mean(sim_stockout_freq)),
-                    float(np.mean(sim_avg_inv)),
-                    float(np.mean(sim_tot_ordered)),
-                ],
-                "std": [
-                    float(np.std(sim_fill_rates)),
-                    float(np.std(1.0 - sim_stockout_freq)),
-                    float(np.std(sim_stockout_freq)),
-                    float(np.std(sim_avg_inv)),
-                    float(np.std(sim_tot_ordered)),
-                ],
-                "p05": [
-                    float(np.quantile(sim_fill_rates, 0.05)),
-                    float(np.quantile(1.0 - sim_stockout_freq, 0.05)),
-                    float(np.quantile(sim_stockout_freq, 0.05)),
-                    float(np.quantile(sim_avg_inv, 0.05)),
-                    float(np.quantile(sim_tot_ordered, 0.05)),
-                ],
-                "p95": [
-                    float(np.quantile(sim_fill_rates, 0.95)),
-                    float(np.quantile(1.0 - sim_stockout_freq, 0.95)),
-                    float(np.quantile(sim_stockout_freq, 0.95)),
-                    float(np.quantile(sim_avg_inv, 0.95)),
-                    float(np.quantile(sim_tot_ordered, 0.95)),
-                ],
+                "metric": [m_name for m_name, _ in mc_metrics],
+                "mean": [float(np.mean(arr)) for _, arr in mc_metrics],
+                "std": [float(np.std(arr)) for _, arr in mc_metrics],
+                "p05": [float(np.quantile(arr, 0.05)) for _, arr in mc_metrics],
+                "p95": [float(np.quantile(arr, 0.95)) for _, arr in mc_metrics],
             })
 
         logger.info(
@@ -2346,6 +3597,12 @@ def simulate_inventory(
     order_multiple: int | float | str = 0,
     reorder_point: int | float | str | None = None,
     *,
+    moq_mode: str = "top_up",
+    case_pack: int | float | str | None = None,
+    case_pack_rounding: str = "ceil",
+    shelf_life: int | str | None = None,
+    shelf_life_policy: str | ShelfLifeDepletionPolicy | Callable[[np.ndarray, int | float], int | float] | None = "fifo",
+    enforce_pipeline_budget: bool | str = "auto",
     warmup_days: int | str | None = None,
 ) -> InventorySimulationResult:
     """
@@ -2354,7 +3611,9 @@ def simulate_inventory(
     Accepts either a composable :class:`ReplenishmentPolicy` object (`policy=QuantilePolicy(...)`,
     `policy=ForecastKingsPolicy(...)`, `policy=NewsvendorPolicy(...)`) or a legacy string name,
     and supports both integer (`quantity_dtype="int"`) and continuous (`quantity_dtype="float"`
-    or `"auto"`) simulation physics.
+    or `"auto"`) simulation physics, order-quantity MOQ (`moq_mode`), case packs (`case_pack` /
+    `order_multiple`), total pipeline budget enforcement (`enforce_pipeline_budget`), and finite
+    shelf life (`shelf_life` with default FIFO depletion and pluggable `shelf_life_policy`).
     """
     eff_warmup = _parse_warmup_spec(warmup_days if warmup_days is not None else warmup_periods)
     simulator = InventorySimulator(
@@ -2375,6 +3634,12 @@ def simulate_inventory(
         min_order_qty=min_order_qty,
         order_multiple=order_multiple,
         reorder_point=reorder_point,
+        moq_mode=moq_mode,
+        case_pack=case_pack,
+        case_pack_rounding=case_pack_rounding,
+        shelf_life=shelf_life,
+        shelf_life_policy=shelf_life_policy,
+        enforce_pipeline_budget=enforce_pipeline_budget,
     )
     return simulator.run(
         predictions_df=predictions_df,
@@ -2402,4 +3667,10 @@ def simulate_inventory(
         min_order_qty=min_order_qty,
         order_multiple=order_multiple,
         reorder_point=reorder_point,
+        moq_mode=moq_mode,
+        case_pack=case_pack,
+        case_pack_rounding=case_pack_rounding,
+        shelf_life=shelf_life,
+        shelf_life_policy=shelf_life_policy,
+        enforce_pipeline_budget=enforce_pipeline_budget,
     )

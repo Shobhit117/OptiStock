@@ -27,8 +27,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 
 from opti_stock.distributions.discrete import DiscreteDistribution
@@ -438,4 +439,107 @@ def coerce_policy(
         f"Unsupported policy '{policy}'. Choose from 'auto', 'quantile', 'kings', "
         f"'forecast_kings', 'newsvendor', 'newsvendor_kings', 'newsvendor_forecast_kings', "
         f"'precomputed', or pass a ReplenishmentPolicy object."
+    )
+
+
+class ShelfLifeDepletionPolicy(ABC):
+    """
+    Abstract strategy for depleting age-stratified on-hand inventory cohorts during demand
+    fulfillment when ``shelf_life`` is finite.
+
+    Cohort Indexing Convention
+    --------------------------
+    ``cohorts`` is a 1D NumPy view of length ``L = shelf_life`` ordered from **oldest to freshest**:
+    - ``cohorts[0]``: units with **1 period** of shelf life remaining (any units left in
+      ``cohorts[0]`` after ``deplete(...)`` returns will **expire** at the end of the current period).
+    - ``cohorts[a]``: units with ``a + 1`` periods of remaining shelf life.
+    - ``cohorts[L - 1]``: freshest units (newly arrived shipments in the current period).
+
+    Custom Policies
+    ---------------
+    Subclass :class:`ShelfLifeDepletionPolicy` (or pass a ``callable(cohorts, needed) -> sold``
+    directly to ``shelf_life_policy=...``) to implement custom store-floor picking behavior
+    (e.g., shopper freshness preference, fractional rotation, or markdown bucket depletion).
+    Mutate ``cohorts`` in-place and return the total quantity ``sold``.
+    """
+
+    policy_name: str = "custom"
+
+    @abstractmethod
+    def deplete(self, cohorts: np.ndarray, needed: int | float) -> int | float:
+        """Deplete up to ``needed`` units from ``cohorts`` in-place and return units ``sold``."""
+        ...
+
+
+@dataclass(frozen=True)
+class FIFODepletionPolicy(ShelfLifeDepletionPolicy):
+    """
+    Default First-In, First-Out / First-Expired, First-Out (FIFO/FEFO) shelf-life depletion policy.
+
+    Depletes oldest stock (``cohorts[0]``, ``cohorts[1]``, ...) before fresher cohorts. When selected,
+    :class:`~opti_stock.inventory.simulation.InventorySimulator` executes the compiled Numba fast path.
+    """
+
+    policy_name: str = "fifo"
+
+    def deplete(self, cohorts: np.ndarray, needed: int | float) -> int | float:
+        zero = cohorts.dtype.type(0)
+        if needed <= zero:
+            return zero
+        rem = needed
+        sold = zero
+        is_float = np.issubdtype(cohorts.dtype, np.floating)
+        for a in range(len(cohorts)):
+            avail = cohorts[a]
+            if avail <= zero:
+                continue
+            if avail >= rem:
+                cohorts[a] = avail - rem
+                if is_float and cohorts[a] < 1e-12:
+                    cohorts[a] = zero
+                sold = sold + rem
+                break
+            sold = sold + avail
+            rem = rem - avail
+            cohorts[a] = zero
+        return sold
+
+
+class _CallableShelfLifeDepletionPolicy(ShelfLifeDepletionPolicy):
+    """Adapter wrapping a user-supplied ``callable(cohorts, needed) -> sold``."""
+
+    policy_name: str = "callable"
+
+    def __init__(self, fn: Callable[[np.ndarray, int | float], int | float]):
+        self._fn = fn
+
+    def deplete(self, cohorts: np.ndarray, needed: int | float) -> int | float:
+        return self._fn(cohorts, needed)
+
+
+def coerce_shelf_life_policy(
+    policy: str | ShelfLifeDepletionPolicy | Callable[[np.ndarray, int | float], int | float] | None,
+) -> ShelfLifeDepletionPolicy:
+    """
+    Normalize ``shelf_life_policy`` (`None` / `'fifo'`, a :class:`ShelfLifeDepletionPolicy` subclass
+    instance, or a custom ``callable(cohorts, needed) -> sold``) into a :class:`ShelfLifeDepletionPolicy`.
+    """
+    if policy is None:
+        return FIFODepletionPolicy()
+    if isinstance(policy, ShelfLifeDepletionPolicy):
+        return policy
+    if isinstance(policy, str):
+        p_norm = policy.strip().lower()
+        if p_norm in ("fifo", "fefo"):
+            return FIFODepletionPolicy()
+        raise ValueError(
+            f"Unsupported built-in shelf_life_policy={policy!r}. Built-in default is 'fifo'; "
+            "to use a custom depletion rule, pass a ShelfLifeDepletionPolicy instance or a "
+            "callable(cohorts, needed) -> sold."
+        )
+    if callable(policy):
+        return _CallableShelfLifeDepletionPolicy(policy)
+    raise TypeError(
+        f"'shelf_life_policy' must be 'fifo', a ShelfLifeDepletionPolicy, or a callable(cohorts, needed) -> sold, "
+        f"got {type(policy).__name__}."
     )

@@ -83,11 +83,12 @@ Source: [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py
 | `cycle_time` | `1` | Review interval $R$ in periods |
 | `policy` | `"auto"` | `ReplenishmentPolicy` instance (e.g. `QuantilePolicy(0.95)`, `NewsvendorPolicy(budget=500)`) or legacy string name |
 | `quantity_dtype` | `"int"` | `"int"` (discrete `int64` units), `"float"` (continuous `float64` quantities such as kg/liters), or `"auto"` (inferred from demand values) |
-| `min_order_qty` | `None` | Optional scalar or column name for Minimum Order Quantity (MOQ) |
-| `order_multiple` | `None` | Optional scalar or column name for case-pack / lot-size rounding multiple |
+| `min_order_qty` / `moq_mode` | `0` / `"top_up"` | Minimum Order Quantity on **order placed** $q_{i,t}$ (scalar or column name). `moq_mode`: `"top_up"` (`0` or $\ge \text{MOQ}$ by topping up), `"skip"` (`0` or $\ge \text{MOQ}$ by waiting until deficit $\ge \text{MOQ}$), or `"always"` ($\ge \text{MOQ}$ on every review period). |
+| `case_pack` / `order_multiple` | `None` / `0` | Case-pack / lot-size multiple on **order placed** $q_{i,t}$ (`case_pack_rounding`: `"ceil"`, `"nearest"`, or `"floor"`). |
 | `reorder_point` | `None` | Optional scalar or column name for `(R, s, S)` reorder threshold $s_i$ |
 | `service_level` | `0.95` | Target quantile $\tau$ (scalar or per-regime dict) |
-| `budget` | `None` | Purchasing budget (scalar or dict per group) for `"newsvendor"` |
+| `budget` / `enforce_pipeline_budget` | `None` / `"auto"` | Purchasing & **total pipeline inventory budget** (`on_hand + in_transit + order <= B_g`, scalar or dict per group) enforced dynamically at every review period when `enforce_pipeline_budget="auto"` (or `True`). |
+| `shelf_life` / `shelf_life_policy` | `None` / `"fifo"` | Optional perishability horizon in periods (scalar or per-item column; `0`/`None` = non-perishable). Default depletion is Numba-compiled `"fifo"` (`FIFODepletionPolicy()`); users can supply a custom `ShelfLifeDepletionPolicy` subclass or `callable(cohorts, needed) -> sold`. |
 | `initial_inventory` | `"target_period_0"` | Initial stock: `"target_period_0"` (or alias `"target_day_0"`), `"zero"`, scalar, or per-item array |
 | `warmup_periods` | `0` | Burn-in periods excluded from KPIs: integer `>= 0` or `"auto"` (`max(L) + cycle_time`; `warmup_days` accepted as alias) |
 | `lead_time_mode` | `"sample"` | `"sample"` (stochastic draws), `"mean"` (rounded mean), or `"median"` (rounded median) |
@@ -117,10 +118,12 @@ Source: [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py
 | `avg_on_hand` / `avg_closing_inv` | Mean on-hand stock before / after demand |
 | `avg_in_transit` | Mean end-of-period pipeline inventory |
 | `inventory_turnover` | `total_sold / avg_closing_inv` |
+| `total_expired` / `waste_rate` | Units expired at end of shelf life and `total_expired / (total_sold + total_expired)` |
+| `total_spoilage_cost` | $\sum \max(0, c_i - v_i) \cdot \text{expired}_{i,t}$ |
 | `total_holding_cost` | $\sum h_i \cdot \text{closing\_inv}_{i,t}$ |
 | `total_lost_margin_cost` | $\sum \max(0, p_{i,t} - c_i) \cdot \text{lost\_sales}_{i,t}$ |
 | `total_shortage_cost` | $\sum b_i \cdot \text{lost\_sales}_{i,t}$ |
 | `total_underage_cost` | `total_lost_margin_cost + total_shortage_cost` |
-| `total_operational_cost` | `total_holding_cost + total_underage_cost` (primary accrual cost metric) |
-| `total_accrual_profit` | `total_revenue - total_cogs_sold - total_holding_cost - total_shortage_cost` |
+| `total_operational_cost` | `total_holding_cost + total_underage_cost + total_spoilage_cost` (primary accrual cost metric) |
+| `total_accrual_profit` | `total_revenue - total_cogs_sold - total_holding_cost - total_shortage_cost - total_spoilage_cost` |
 | `total_profit` / `profit_margin_pct` | Cash-flow net profit (`revenue - purchase_spend - holding - shortage`) and margin % |
