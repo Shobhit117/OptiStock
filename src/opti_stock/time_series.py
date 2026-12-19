@@ -2000,8 +2000,47 @@ def compute_lead_time_demand(
             model=model_data,
             max_service_level=max_service_level,
         )
+    if model_type in ("xgboost_count", "xgboost_hurdle"):
+        from opti_stock.models.xgboost_count import XGBoostCountForecaster
+
+        return XGBoostCountForecaster(
+            distribution=getattr(model_data, "distribution", "nbinom"),
+            hurdle=bool(getattr(model_data, "hurdle", model_type == "xgboost_hurdle")),
+        ).compute_ddlt(
+            ts,
+            lead_time=lead_time,
+            lead_time_keys=lead_time_keys,
+            cycle_time=cycle_time,
+            service_levels=service_levels,
+            return_distribution=return_distribution,
+            pred_first_period=eff_first,
+            df=df,
+            period=period,
+            model=model_data,
+            max_service_level=max_service_level,
+        )
+    if model_type == "catboost_count":
+        from opti_stock.models.catboost_count import CatBoostCountForecaster
+
+        return CatBoostCountForecaster(
+            distribution=getattr(model_data, "distribution", "nbinom"),
+            hurdle=bool(getattr(model_data, "hurdle", False)),
+        ).compute_ddlt(
+            ts,
+            lead_time=lead_time,
+            lead_time_keys=lead_time_keys,
+            cycle_time=cycle_time,
+            service_levels=service_levels,
+            return_distribution=return_distribution,
+            pred_first_period=eff_first,
+            df=df,
+            period=period,
+            model=model_data,
+            max_service_level=max_service_level,
+        )
     raise ValueError(
-        f"Unsupported model type: '{model_type}'. Supported options are 'glm', 'glm_hurdle', 'catboost', 'xgboost'."
+        f"Unsupported model type: '{model_type}'. Supported options are "
+        "'glm', 'glm_hurdle', 'catboost', 'catboost_count', 'xgboost', 'xgboost_count', 'xgboost_hurdle'."
     )
 
 

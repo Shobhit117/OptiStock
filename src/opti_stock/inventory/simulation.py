@@ -280,7 +280,7 @@ def _simulate_inventory_trajectory_numba(
     """
     n_items = demand_mat.shape[0]
     zeros_q = np.zeros(n_items, dtype=demand_mat.dtype)
-    eps = 0.0 if demand_mat.dtype == np.int64 else 1e-9
+    eps = 0.0 if demand_mat.dtype == np.dtype(np.int64) else 1e-9
     return _simulate_inventory_trajectory_core_numba(
         demand_mat,
         target_mat,

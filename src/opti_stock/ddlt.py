@@ -2147,6 +2147,7 @@ class DDLTCalculator:
         glm_lambda_cols: list[str] | None = None,
         *,
         pred_first_day: bool | None = None,
+        use_hurdle: bool | None = None,
     ) -> pd.DataFrame:
         """
         Compute DDLT distributions or ``target_inventory`` from GLM parameter columns
@@ -2183,10 +2184,15 @@ class DDLTCalculator:
 
         default_pi_cols = [f"{col_name}_pi" for col_name in target_cols]
         default_lam_cols = [f"{col_name}_lambda" for col_name in target_cols]
-        use_hurdle = (
-            (glm_pi_cols is not None and glm_lambda_cols is not None)
-            or all(c in gdf.columns for c in default_pi_cols + default_lam_cols)
-        )
+        if use_hurdle is None:
+            has_explicit_hurdle = glm_pi_cols is not None and glm_lambda_cols is not None
+            has_default_hurdle = all(c in gdf.columns for c in default_pi_cols + default_lam_cols) and (
+                len(gdf) == 0 or not bool(gdf[default_lam_cols].isna().all().all())
+            )
+            eff_hurdle = has_explicit_hurdle or has_default_hurdle
+        else:
+            eff_hurdle = bool(use_hurdle)
+        use_hurdle = eff_hurdle
         if use_hurdle:
             if glm_pi_cols is None:
                 glm_pi_cols = default_pi_cols

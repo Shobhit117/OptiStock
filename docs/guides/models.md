@@ -10,10 +10,11 @@ Complete reference for every forecasting model in OptiStock: what each model out
 4. [`XGBoostQuantileForecaster` (GPU Vector-Leaf MultiQuantile)](#4-xgboostquantileforecaster-gpu-vector-leaf-multiquantile)
 5. [`XGBoostMeanForecaster` (Mean-Only Global GBDT)](#5-xgboostmeanforecaster-mean-only-global-gbdt)
 6. [`CatBoostCountForecaster` (Parametric Count GBT)](#6-catboostcountforecaster-parametric-count-gbt)
-7. [`RegimeRouterForecaster` (SBC Demand-Regime Router)](#7-regimerouterforecaster-sbc-demand-regime-router)
-8. [`EmpiricalQuantileForecaster` (Rolling Baseline)](#8-empiricalquantileforecaster-rolling-baseline)
-9. [Legacy models & universal bundle loading](#9-legacy-models--universal-bundle-loading)
-10. [Quantile-to-PMF reconstruction & SBC regimes](#10-quantile-to-pmf-reconstruction--sbc-regimes)
+7. [`XGBoostCountForecaster` & `XGBoostHurdleForecaster` (GPU/CPU Parametric Count & Hurdle GBT)](#7-xgboostcountforecaster--xgboosthurdleforecaster-gpucpu-parametric-count--hurdle-gbt)
+8. [`RegimeRouterForecaster` (SBC Demand-Regime Router)](#8-regimerouterforecaster-sbc-demand-regime-router)
+9. [`EmpiricalQuantileForecaster` (Rolling Baseline)](#9-empiricalquantileforecaster-rolling-baseline)
+10. [Legacy models & universal bundle loading](#10-legacy-models--universal-bundle-loading)
+11. [Quantile-to-PMF reconstruction & SBC regimes](#11-quantile-to-pmf-reconstruction--sbc-regimes)
 
 ---
 
@@ -26,8 +27,9 @@ Complete reference for every forecasting model in OptiStock: what each model out
 | [`XGBoostQuantileForecaster`](#4-xgboostquantileforecaster-gpu-vector-leaf-multiquantile) | Multi-quantile grid + implied mean | Good (`log1p` + two-regime `base_margin`) | Native CUDA `multi_output_tree` | Very fast on GPU (~46s / 3k SKUs) | Large panels with a CUDA GPU; zero structural quantile crossings |
 | [`XGBoostMeanForecaster`](#5-xgboostmeanforecaster-mean-only-global-gbdt) | Point mean (`_mu`) only | Good (`count:poisson`) | Native CUDA | Very fast | Fast cycle-stock forecaster for hybrid `forecast_kings` policies |
 | [`CatBoostCountForecaster`](#6-catboostcountforecaster-parametric-count-gbt) | Exact parametric count PMF (Poisson / NB2 / hurdle) | Strong with `hurdle=True` | CatBoost CPU/GPU | Moderate | Non-linear tree features with exact count-distribution tails |
-| [`RegimeRouterForecaster`](#7-regimerouterforecaster-sbc-demand-regime-router) | Unified quantiles + DDLT | Dedicated branch for intermittent/lumpy SKUs | Inherits child models | Depends on children | Combining a strong active-SKU model with a specialized intermittent model |
-| [`EmpiricalQuantileForecaster`](#8-empiricalquantileforecaster-rolling-baseline) | Empirical quantile grid | Native (rolling history) | CPU (Numba) | Instant | Sanity-check yardstick; every ML model should beat this on decision KPIs |
+| [`XGBoostCountForecaster` / `XGBoostHurdleForecaster`](#7-xgboostcountforecaster--xgboosthurdleforecaster-gpucpu-parametric-count--hurdle-gbt) | Exact parametric count PMF (Poisson / NB2 / hurdle ZTP & ZTNB2) | Strong with `hurdle=True` (`XGBoostHurdleForecaster`) | Native CUDA & CPU (`hist`) | Very fast on GPU | Fast GPU/CPU tree interactions + smooth parametric count upper tails |
+| [`RegimeRouterForecaster`](#8-regimerouterforecaster-sbc-demand-regime-router) | Unified quantiles + DDLT | Dedicated branch for intermittent/lumpy SKUs | Inherits child models | Depends on children | Combining a strong active-SKU model with a specialized intermittent model |
+| [`EmpiricalQuantileForecaster`](#9-empiricalquantileforecaster-rolling-baseline) | Empirical quantile grid | Native (rolling history) | CPU (Numba) | Instant | Sanity-check yardstick; every ML model should beat this on decision KPIs |
 
 ---
 
@@ -144,7 +146,31 @@ Combines gradient-boosted trees with exact parametric count PMFs:
 
 ---
 
-## 7. `RegimeRouterForecaster` (SBC Demand-Regime Router)
+## 7. `XGBoostCountForecaster` & `XGBoostHurdleForecaster` (GPU/CPU Parametric Count & Hurdle GBT)
+
+Source: [`models/xgboost_count.py`](../../src/opti_stock/models/xgboost_count.py)
+
+Unifies GPU/CPU gradient-boosted trees (`QuantileDMatrix` + `tree_method="hist"`, `device="auto" | "cuda" | "cpu"`) with exact discrete count and zero-hurdle PMFs:
+- **Standard count mode (`hurdle=False`)**: trains one global stacked conditional-mean booster (`mean_objective="count:poisson"` or `"reg:tweedie"`) with two-regime multiplicative log-link `base_margin` anchoring, paired with `"poisson"` ($\alpha = 0$) or `"nbinom"` (NB2 $\alpha$ estimated via held-out validation MLE).
+- **Zero-hurdle mode (`hurdle=True`, or `XGBoostHurdleForecaster`)**: trains Stage 1 `binary:logistic` occurrence $\pi(x, h) = \mathbb{P}(Y > 0)$ (with Poisson-consistent two-regime log-odds `base_margin`) and Stage 2 positive conditional mean $m(x, h) = \mathbb{E}[Y \mid Y > 0]$ on $Y \ge 1$ rows (with zero-truncated Poisson conditional-mean `base_margin`), inverted into exact Zero-Truncated Poisson (`ZTP`) or Zero-Truncated NB2 (`ZTNB2`) parameters.
+
+| Parameter | Default | Meaning |
+|---|---|---|---|
+| `distribution` | `"nbinom"` | `"nbinom"` (NB2 / ZTNB2) or `"poisson"` (Poisson / ZTP) |
+| `hurdle` | `False` (`True` on `XGBoostHurdleForecaster`) | Two-stage occurrence + zero-truncated positive count model |
+| `mean_objective` | `"count:poisson"` | `"count:poisson"` or `"reg:tweedie"` |
+| `xgboost_params` | `None` | Shared XGBoost parameters (`device="auto"` uses CUDA if available, else CPU) |
+| `zero_xgboost_params`, `positive_xgboost_params` | `None` | Optional stage-specific overrides when `hurdle=True` |
+| `anchor_col` | `"auto"` | Trailing rolling-mean column used for two-regime `base_margin` (`None` disables) |
+| `alpha_horizon_edges` | `(0, 1, 4, 8)` | Horizon buckets for held-out NB2 / ZTNB2 dispersion MLE |
+| `alpha_group_col` | `"demand_regime"` | Series grouping column for dispersion buckets |
+
+**DDLT path**: `DDLTCalculator.from_glm_group` (exact log-space Numba PMFs).  
+**Bundle**: `.ubj` stage boosters (cross-device portable between CUDA and CPU), `xgboost_count_meta.json` / `xgboost_hurdle_meta.json`, `feature_spec.json`, `series_metadata.csv`, `forecaster_meta.json`.
+
+---
+
+## 8. `RegimeRouterForecaster` (SBC Demand-Regime Router)
 
 Source: [`models/router.py`](../../src/opti_stock/models/router.py)
 
@@ -158,7 +184,7 @@ Saves both child bundles inside subdirectories and reloads seamlessly via `load_
 
 ---
 
-## 8. `EmpiricalQuantileForecaster` (Rolling Baseline)
+## 9. `EmpiricalQuantileForecaster` (Rolling Baseline)
 
 Source: [`models/baseline.py`](../../src/opti_stock/models/baseline.py)
 
@@ -170,14 +196,14 @@ Produces the exact same quantile and mean columns as `CatBoostQuantileForecaster
 
 ---
 
-## 9. Legacy models & universal bundle loading
+## 10. Legacy models & universal bundle loading
 
 - **`LegacyPerHorizonCatBoostForecaster`** ([`models/legacy.py`](../../src/opti_stock/models/legacy.py)): the original one-CatBoost-model-per-horizon implementation, retained for backward compatibility with older saved bundles and ablation comparisons.
-- **`load_forecaster(out_dir)`** ([`models/forecasters.py`](../../src/opti_stock/models/forecasters.py)): inspects `forecaster_meta.json` (and legacy metadata files) to automatically instantiate and load any saved forecaster (`GLMForecaster`, `CatBoostQuantileForecaster`, `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, `CatBoostCountForecaster`, `RegimeRouterForecaster`, `EmpiricalQuantileForecaster`, or `LegacyPerHorizonCatBoostForecaster`).
+- **`load_forecaster(out_dir)`** ([`models/io.py`](../../src/opti_stock/models/io.py)): inspects `forecaster_meta.json` (and legacy metadata files) to automatically instantiate and load any saved forecaster (`GLMForecaster`, `CatBoostQuantileForecaster`, `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, `XGBoostCountForecaster`, `XGBoostHurdleForecaster`, `CatBoostCountForecaster`, `RegimeRouterForecaster`, `EmpiricalQuantileForecaster`, or `LegacyPerHorizonCatBoostForecaster`).
 
 ---
 
-## 10. Quantile-to-PMF reconstruction & SBC regimes
+## 11. Quantile-to-PMF reconstruction & SBC regimes
 
 - **Quantile → discrete PMF** ([`distributions/quantile.py`](../../src/opti_stock/distributions/quantile.py)): applies Chernozhukov rearrangement (`rearrange_quantiles`) to eliminate quantile crossings, clips at 0, linearly interpolates the CDF over integer grid points $0, 1, \dots, M$, and differences consecutive CDF values to obtain a valid discrete PMF.
 - **SBC regime classification** ([`classify_demand_regimes`](../../src/opti_stock/time_series.py)): classifies every series into `smooth`, `erratic`, `intermittent`, or `lumpy` strictly from training periods using `SBC_ADI_THRESHOLD = 1.32` and `SBC_CV2_THRESHOLD = 0.49`.

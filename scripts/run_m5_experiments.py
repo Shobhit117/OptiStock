@@ -62,6 +62,8 @@ from opti_stock import (
     LegacyPerHorizonCatBoostForecaster,
     M5Section,
     RegimeRouterForecaster,
+    XGBoostCountForecaster,
+    XGBoostHurdleForecaster,
     XGBoostQuantileForecaster,
     build_m5_sections,
     compute_pit_uniformity_metrics,
@@ -93,6 +95,17 @@ CB_COUNT_MODELS = (
     "catboost_nbinom",
     "catboost_hurdle",
     "catboost_hurdle_poisson",
+)
+
+# Parametric count & zero-hurdle XGBoost GBTs (CPU & CUDA):
+XGB_COUNT_MODELS = (
+    "xgboost_poisson",
+    "xgboost_nbinom",
+    "xgboost_tweedie_nbinom",
+    "xgboost_hurdle",
+    "xgboost_hurdle_poisson",
+    "xgboost_hurdle_tweedie",
+    "router_xgb_count_hurdle",
 )
 
 ROUTER_MODELS = (
@@ -534,7 +547,15 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=list(ALL_MODELS),
-        choices=[*ALL_MODELS, *ROUTER_MODELS, *LEGACY_MODELS, *CB_COUNT_MODELS, "all", "all_with_routers"],
+        choices=[
+            *ALL_MODELS,
+            *ROUTER_MODELS,
+            *LEGACY_MODELS,
+            *CB_COUNT_MODELS,
+            *XGB_COUNT_MODELS,
+            "all",
+            "all_with_routers",
+        ],
         help="Models to train and evaluate (default: core 5 models; 'all_with_routers' includes SBC router variants; 'legacy_catboost' runs the 14-model per-horizon CatBoost).",
     )
     parser.add_argument(
@@ -765,7 +786,16 @@ def main() -> None:
     cb_models_ordered = [
         m
         for m in models_to_run
-        if m in ("catboost", "xgboost", "legacy_catboost", "router_cb_hurdle", "router_cb_emp", *CB_COUNT_MODELS)
+        if m
+        in (
+            "catboost",
+            "xgboost",
+            "legacy_catboost",
+            "router_cb_hurdle",
+            "router_cb_emp",
+            *CB_COUNT_MODELS,
+            *XGB_COUNT_MODELS,
+        )
     ]
 
     for store_id in stores_to_run:
@@ -1053,6 +1083,48 @@ def main() -> None:
                             },
                         )
                         forecaster.fit(ts_cb)
+                        active_ts = ts_cb
+                    elif model_name in XGB_COUNT_MODELS:
+                        assert ts_cb is not None
+                        xgb_base_params = {
+                            "n_estimators": args.xgboost_iterations,
+                            "learning_rate": 0.08,
+                            "max_depth": 6,
+                            "reg_lambda": 3.0,
+                            "device": args.xgboost_device,
+                            "nthread": args.n_jobs,
+                            "verbose_eval": False,
+                        }
+                        if model_name == "router_xgb_count_hurdle":
+                            forecaster = RegimeRouterForecaster(
+                                primary_forecaster=XGBoostCountForecaster(
+                                    distribution="nbinom",
+                                    hurdle=False,
+                                    xgboost_params=xgb_base_params,
+                                ),
+                                intermittent_forecaster=XGBoostHurdleForecaster(
+                                    distribution="nbinom",
+                                    xgboost_params=xgb_base_params,
+                                ),
+                                intermittent_regimes=("intermittent", "lumpy"),
+                                quantiles=quantiles,
+                            )
+                            forecaster.fit(ts_cb, history=sales_slice)
+                        elif model_name.startswith("xgboost_hurdle"):
+                            forecaster = XGBoostHurdleForecaster(
+                                distribution="poisson" if model_name.endswith("poisson") else "nbinom",
+                                mean_objective="reg:tweedie" if "tweedie" in model_name else "count:poisson",
+                                xgboost_params=xgb_base_params,
+                            )
+                            forecaster.fit(ts_cb)
+                        else:
+                            forecaster = XGBoostCountForecaster(
+                                distribution="poisson" if model_name.endswith("poisson") else "nbinom",
+                                hurdle=False,
+                                mean_objective="reg:tweedie" if "tweedie" in model_name else "count:poisson",
+                                xgboost_params=xgb_base_params,
+                            )
+                            forecaster.fit(ts_cb)
                         active_ts = ts_cb
                     elif model_name == "router_cb_hurdle":
                         assert ts_cb is not None

@@ -17,6 +17,8 @@ from opti_stock.models.base import BaseForecaster, get_forecaster_class
 # Maps bare container metadata filename -> registered forecaster_type for legacy bundles:
 _BARE_META_LOADERS: tuple[tuple[str, str], ...] = (
     ("catboost_count_meta.json", "catboost_count"),
+    ("xgboost_count_meta.json", "xgboost_count"),
+    ("xgboost_hurdle_meta.json", "xgboost_hurdle"),
     ("xgboost_meta.json", "xgboost"),
     ("xgboost_mean_meta.json", "xgboost_mean"),
     ("glm_meta.json", "glm"),

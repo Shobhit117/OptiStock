@@ -55,6 +55,9 @@ from opti_stock import (
     GLMForecaster,
     InventorySimulator,
     PackedDDLTBundle,
+    RegimeRouterForecaster,
+    XGBoostCountForecaster,
+    XGBoostHurdleForecaster,
     XGBoostMeanForecaster,
     XGBoostQuantileForecaster,
     build_m5_sections,
@@ -82,6 +85,18 @@ from scripts.run_m5_experiments import (
 
 # Standard validated 13-quantile grid (0.05 .. 0.99) matching run_kings_vs_ddlt_experiment.py:
 DEFAULT_NV_QUANTILES: tuple[float, ...] = tuple(sorted(set(DEFAULT_QUANTILES) | {0.85}))
+
+DEFAULT_NV_MODELS: tuple[str, ...] = (
+    "pure_kings",
+    "glm_hurdle",
+    "xgboost_mean",
+    "xgboost_quantile",
+)
+
+ALL_NV_MODELS: tuple[str, ...] = (
+    *DEFAULT_NV_MODELS,
+    "xgb_count_hurdle",
+)
 
 
 # =============================================================================
@@ -185,10 +200,16 @@ def get_memory_snapshot_mb() -> dict[str, float]:
     }
 
 
-def check_memory_guardrail(stage: str, max_ram_gb: float, logger: Any) -> dict[str, float]:
-    """Log current memory usage and abort cleanly if process commit exceeds ``max_ram_gb`` or system free RAM < 4 GB."""
+def check_memory_guardrail(
+    stage: str,
+    max_ram_gb: float,
+    logger: Any,
+    min_free_sys_ram_gb: float = 1.0,
+) -> dict[str, float]:
+    """Log current memory usage and abort cleanly if process commit exceeds ``max_ram_gb`` or system free RAM < ``min_free_sys_ram_gb``."""
     snap = get_memory_snapshot_mb()
     limit_mb = float(max_ram_gb) * 1024.0
+    min_free_mb = float(min_free_sys_ram_gb) * 1024.0
     logger.info(
         "[MEM | %-28s] RSS=%6.0f MB | Commit=%6.0f MB | PeakCommit=%6.0f MB | SysFree=%6.0f MB",
         stage,
@@ -202,9 +223,9 @@ def check_memory_guardrail(stage: str, max_ram_gb: float, logger: Any) -> dict[s
             f"Safety guardrail triggered at '{stage}': process memory ({max(snap['commit_mb'], snap['rss_mb']):.0f} MB) "
             f"exceeded --max-worker-ram-gb ({limit_mb:.0f} MB)."
         )
-    if snap["sys_avail_mb"] < 3584.0:
+    if min_free_mb > 0.0 and snap["sys_avail_mb"] < min_free_mb:
         raise MemoryError(
-            f"Safety guardrail triggered at '{stage}': system free physical RAM dropped to {snap['sys_avail_mb']:.0f} MB (< 3.5 GB)."
+            f"Safety guardrail triggered at '{stage}': system free physical RAM dropped to {snap['sys_avail_mb']:.0f} MB (< {min_free_sys_ram_gb:.1f} GB)."
         )
     return snap
 
@@ -649,6 +670,14 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--stores", type=str, nargs="+", default=["CA_1", "TX_1", "WI_1"])
     parser.add_argument(
+        "--models",
+        type=str,
+        nargs="+",
+        default=list(DEFAULT_NV_MODELS),
+        choices=[*ALL_NV_MODELS, "all"],
+        help="Model families to run in each section worker (use --merge-from-dir to append a single new model).",
+    )
+    parser.add_argument(
         "--scenarios",
         type=str,
         nargs="+",
@@ -706,6 +735,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--random-seed", type=int, default=42)
     parser.add_argument("--data-dir", type=Path, default=Path("data/m5-forecasting-accuracy/partitioned_data"))
     parser.add_argument("--output-dir", type=Path, default=Path("data/output/experiments_newsvendor_cost"))
+    parser.add_argument(
+        "--merge-from-dir",
+        type=Path,
+        default=None,
+        help="Optional existing newsvendor output directory whose per-section checkpoints are merged with new runs.",
+    )
     parser.add_argument("--include-ddlt-round", action="store_true", default=True)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
@@ -823,7 +858,7 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
     precomputed_econ = _prepare_causal_inputs(
         sales_df=sales_slice,
         prices_df=raw_price_slice,
-        train_end_day=sec.train_end_day,
+        train_end_period=sec.train_end_day,
         budget_window=args.kings_window,
         price_is_log1p=False,
         period_col="day",
@@ -977,316 +1012,489 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
                 }
             )
 
+    models_set = set(ALL_NV_MODELS) if "all" in args.models else set(args.models)
+
     # ------------------------------------------------------------------
     # MODEL 1: Pure King's Formula (Trailing 56d Moments -> Newsvendor)
     # ------------------------------------------------------------------
-    from opti_stock._panel import DenseHistory
+    mu_d_vec = np.empty(0, dtype=np.float64)
+    std_d_vec = np.empty(0, dtype=np.float64)
+    if models_set & {"pure_kings", "xgboost_mean"}:
+        from opti_stock._panel import DenseHistory
 
-    dense_hist = DenseHistory.from_frame(sales_slice, ["store_id", "item_id"], "day", "demand")
-    r_idx, c_idx = dense_hist.locate(base_grid_df)
-    hist_mat = dense_hist.matrix
-    offs = np.arange(-max(2, int(args.kings_window)), 0)
-    idx_m = c_idx[:, None] + offs[None, :]
-    val_mask = (idx_m >= 0) & (idx_m < hist_mat.shape[1]) & (r_idx[:, None] >= 0) & (c_idx[:, None] >= 0)
-    vals_m = np.where(
-        val_mask,
-        hist_mat[np.clip(r_idx, 0, None)[:, None], np.clip(idx_m, 0, hist_mat.shape[1] - 1)],
-        np.nan,
-    )
-    n_v = np.sum(np.isfinite(vals_m), axis=1)
-    mu_d_vec = np.nan_to_num(np.where(n_v > 0, np.nanmean(vals_m, axis=1), 0.0), nan=0.0, posinf=0.0, neginf=0.0)
-    std_d_vec = np.nan_to_num(
-        np.where(n_v > 1, np.nanstd(vals_m, axis=1, ddof=1), 0.0), nan=0.0, posinf=0.0, neginf=0.0
-    )
-    del dense_hist, vals_m
-    gc.collect()
-
-    t_sw = time.perf_counter()
-    for lt_prof_name, lt_map in lead_time_maps.items():
-        mu_lt_vec, var_lt_vec = _lead_time_mean_var_vectors(base_grid_df, lt_map, lead_time_keys=["store_id", "cat_id"])
-        exp_mean_vec = mu_lt_vec + float(args.cycle_time)
-        pure_kings_mu = np.ascontiguousarray((exp_mean_vec * mu_d_vec).reshape(n_items, n_days), dtype=np.float64)
-        kings_sigma = np.ascontiguousarray(
-            np.sqrt(np.maximum(0.0, exp_mean_vec * (std_d_vec ** 2) + var_lt_vec * (mu_d_vec ** 2))).reshape(
-                n_items, n_days
-            ),
-            dtype=np.float64,
+        dense_hist = DenseHistory.from_frame(sales_slice, ["store_id", "item_id"], "day", "demand")
+        r_idx, c_idx = dense_hist.locate(base_grid_df)
+        hist_mat = dense_hist.matrix
+        offs = np.arange(-max(2, int(args.kings_window)), 0)
+        idx_m = c_idx[:, None] + offs[None, :]
+        val_mask = (idx_m >= 0) & (idx_m < hist_mat.shape[1]) & (r_idx[:, None] >= 0) & (c_idx[:, None] >= 0)
+        vals_m = np.where(
+            val_mask,
+            hist_mat[np.clip(r_idx, 0, None)[:, None], np.clip(idx_m, 0, hist_mat.shape[1] - 1)],
+            np.nan,
         )
-        for scen_name in scenarios:
-            ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
-            for beta in budget_grid:
-                b_cap = ec["budgets"][beta]
-                t_c, k_c = solve_kings_newsvendor_matrix(
-                    pure_kings_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
-                )
-                _record_policy_run(lt_prof_name, scen_name, beta, "nv_kings_ceil", "pure_kings", t_c, k_c, ec)
-                t_r, k_r = solve_kings_newsvendor_matrix(
-                    pure_kings_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
-                )
-                _record_policy_run(lt_prof_name, scen_name, beta, "nv_kings_round", "pure_kings", t_r, k_r, ec)
-    sim_sweep_sec += time.perf_counter() - t_sw
-    check_memory_guardrail("after_pure_kings", args.max_worker_ram_gb, logger)
+        n_v = np.sum(np.isfinite(vals_m), axis=1)
+        mu_d_vec = np.nan_to_num(np.where(n_v > 0, np.nanmean(vals_m, axis=1), 0.0), nan=0.0, posinf=0.0, neginf=0.0)
+        std_d_vec = np.nan_to_num(
+            np.where(n_v > 1, np.nanstd(vals_m, axis=1, ddof=1), 0.0), nan=0.0, posinf=0.0, neginf=0.0
+        )
+        del dense_hist, vals_m
+        gc.collect()
+
+    if "pure_kings" in models_set:
+        t_sw = time.perf_counter()
+        for lt_prof_name, lt_map in lead_time_maps.items():
+            mu_lt_vec, var_lt_vec = _lead_time_mean_var_vectors(
+                base_grid_df, lt_map, lead_time_keys=["store_id", "cat_id"]
+            )
+            exp_mean_vec = mu_lt_vec + float(args.cycle_time)
+            pure_kings_mu = np.ascontiguousarray((exp_mean_vec * mu_d_vec).reshape(n_items, n_days), dtype=np.float64)
+            kings_sigma = np.ascontiguousarray(
+                np.sqrt(np.maximum(0.0, exp_mean_vec * (std_d_vec ** 2) + var_lt_vec * (mu_d_vec ** 2))).reshape(
+                    n_items, n_days
+                ),
+                dtype=np.float64,
+            )
+            for scen_name in scenarios:
+                ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
+                for beta in budget_grid:
+                    b_cap = ec["budgets"][beta]
+                    t_c, k_c = solve_kings_newsvendor_matrix(
+                        pure_kings_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
+                    )
+                    _record_policy_run(lt_prof_name, scen_name, beta, "nv_kings_ceil", "pure_kings", t_c, k_c, ec)
+                    t_r, k_r = solve_kings_newsvendor_matrix(
+                        pure_kings_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+                    )
+                    _record_policy_run(lt_prof_name, scen_name, beta, "nv_kings_round", "pure_kings", t_r, k_r, ec)
+        sim_sweep_sec += time.perf_counter() - t_sw
+        check_memory_guardrail("after_pure_kings", args.max_worker_ram_gb, logger)
 
     # ------------------------------------------------------------------
     # MODEL 2: GLM Hurdle + DDLT Convolution -> Multi-Product Newsvendor
     # ------------------------------------------------------------------
-    t_glm0 = time.perf_counter()
-    ts_glm = build_section_time_series(
-        sales_slice=sales_slice,
-        calendar_slice=cal_slice,
-        prices_slice=log_price_slice,
-        section=sec,
-        horizon=args.horizon,
-        for_catboost=False,
-        downsample_zeros_frac=args.downsample_zeros_frac,
-    )
-    glm_forecaster = GLMForecaster(
-        train_groups=["store_id", "cat_id"],
-        hurdle=True,
-        velocity_tiers="demand_regime",
-        n_jobs=args.n_jobs,
-    )
-    glm_forecaster.fit(ts_glm)
-    pred_glm = glm_forecaster.predict(ts_glm, period=eval_period)
-    glm_fit_pred_sec = time.perf_counter() - t_glm0
-    fcst_diags.append(
-        _compute_forecast_point_diagnostics(pred_glm, "glm_hurdle", store_id, sec.name, args.horizon, eval_start_day)
-    )
-    for c_id in ("store_id", "item_id"):
-        if isinstance(pred_glm[c_id].dtype, pd.CategoricalDtype):
-            pred_glm[c_id] = pred_glm[c_id].astype(str)
-    pred_glm = pred_glm.sort_values(["store_id", "item_id", "day"], ignore_index=True)
-    glm_keep = [
-        c
-        for c in pred_glm.columns
-        if c in ("store_id", "item_id", "cat_id", "day", "target_t_plus_0", "overdispersion", "positive_overdispersion")
-        or any(
-            c.startswith(f"target_t_plus_{h}_") and c.endswith(("_mu", "_alpha", "_pi", "_lambda"))
-            for h in range(args.horizon)
-        )
-    ]
-    pred_glm = pred_glm[list(dict.fromkeys(glm_keep))].copy()
-    del ts_glm
-    gc.collect()
-    check_memory_guardrail("after_glm_fit_and_panel_free", args.max_worker_ram_gb, logger)
-
+    glm_fit_pred_sec = 0.0
     glm_ddlt_sec = 0.0
-    for lt_prof_name, lt_map in lead_time_maps.items():
-        t_dg = time.perf_counter()
-        ddlt_glm_df = glm_forecaster.compute_ddlt(
-            df=pred_glm,
-            lead_time=lt_map,
-            lead_time_keys=["store_id", "cat_id"],
-            cycle_time=args.cycle_time,
-            return_distribution=True,
-            pred_first_day=False,
+    if "glm_hurdle" in models_set:
+        t_glm0 = time.perf_counter()
+        ts_glm = build_section_time_series(
+            sales_slice=sales_slice,
+            calendar_slice=cal_slice,
+            prices_slice=log_price_slice,
+            section=sec,
+            horizon=args.horizon,
+            for_catboost=False,
+            downsample_zeros_frac=args.downsample_zeros_frac,
         )
-        ddlt_glm_df = ddlt_glm_df.sort_values(["store_id", "item_id", "day"], ignore_index=True)
-        packed_glm = PackedDDLTBundle.from_distributions(
-            ddlt_glm_df["demand_distribution"], n_items=n_items, n_days=n_days
+        glm_forecaster = GLMForecaster(
+            train_groups=["store_id", "cat_id"],
+            hurdle=True,
+            velocity_tiers="demand_regime",
+            n_jobs=args.n_jobs,
         )
-        del ddlt_glm_df
+        glm_forecaster.fit(ts_glm)
+        pred_glm = glm_forecaster.predict(ts_glm, period=eval_period)
+        glm_fit_pred_sec = time.perf_counter() - t_glm0
+        fcst_diags.append(
+            _compute_forecast_point_diagnostics(pred_glm, "glm_hurdle", store_id, sec.name, args.horizon, eval_start_day)
+        )
+        for c_id in ("store_id", "item_id"):
+            if isinstance(pred_glm[c_id].dtype, pd.CategoricalDtype):
+                pred_glm[c_id] = pred_glm[c_id].astype(str)
+        pred_glm = pred_glm.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+        glm_keep = [
+            c
+            for c in pred_glm.columns
+            if c in ("store_id", "item_id", "cat_id", "day", "target_t_plus_0", "overdispersion", "positive_overdispersion")
+            or any(
+                c.startswith(f"target_t_plus_{h}_") and c.endswith(("_mu", "_alpha", "_pi", "_lambda"))
+                for h in range(args.horizon)
+            )
+        ]
+        pred_glm = pred_glm[list(dict.fromkeys(glm_keep))].copy()
+        del ts_glm
         gc.collect()
-        glm_ddlt_sec += time.perf_counter() - t_dg
+        check_memory_guardrail("after_glm_fit_and_panel_free", args.max_worker_ram_gb, logger)
 
-        t_sw = time.perf_counter()
-        for scen_name in scenarios:
-            ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
-            for beta in budget_grid:
-                b_cap = ec["budgets"][beta]
-                t_c, k_c = solve_packed_newsvendor_matrix(
-                    packed_glm, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
-                )
-                _record_policy_run(lt_prof_name, scen_name, beta, "nv_ddlt_glm_hurdle", "glm_hurdle_ddlt", t_c, k_c, ec)
-                if args.include_ddlt_round:
-                    t_r, k_r = solve_packed_newsvendor_matrix(
-                        packed_glm, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
-                    )
-                    _record_policy_run(
-                        lt_prof_name, scen_name, beta, "nv_ddlt_glm_hurdle_round", "glm_hurdle_ddlt", t_r, k_r, ec
-                    )
-        sim_sweep_sec += time.perf_counter() - t_sw
-        del packed_glm
-        gc.collect()
-
-    del pred_glm, glm_forecaster
-    gc.collect()
-    check_memory_guardrail("after_glm_ddlt_complete", args.max_worker_ram_gb, logger)
-
-    # ------------------------------------------------------------------
-    # MODEL 3 & 4: Build Tree Panel Once -> Fit XGBoost Mean, then XGBoost Quantile on GPU
-    # ------------------------------------------------------------------
-    t_pcb = time.perf_counter()
-    ts_cb = build_section_time_series(
-        sales_slice=sales_slice,
-        calendar_slice=cal_slice,
-        prices_slice=log_price_slice,
-        section=sec,
-        horizon=args.horizon,
-        for_catboost=True,
-        downsample_zeros_frac=args.downsample_zeros_frac,
-    )
-    cb_panel_sec = time.perf_counter() - t_pcb
-    del sales_slice, cal_slice, log_price_slice
-    gc.collect()
-    check_memory_guardrail("after_tree_panel_build", args.max_worker_ram_gb, logger)
-
-    # 3A. Fit GPU XGBoostMeanForecaster (`count:poisson`), extract 14-col mean panel, free booster immediately:
-    t_xm0 = time.perf_counter()
-    xgb_m_forecaster = XGBoostMeanForecaster(
-        objective=args.xgboost_mean_objective,
-        xgboost_params={
-            "n_estimators": args.xgboost_mean_iterations,
-            "learning_rate": 0.08,
-            "max_depth": 6,
-            "reg_lambda": 3.0,
-            "device": xgb_device,
-            "nthread": args.n_jobs,
-            "verbose_eval": 100,
-        },
-    )
-    xgb_m_forecaster.fit(ts_cb)
-    pred_xgb_m = xgb_m_forecaster.predict(ts_cb, period=eval_period)
-    xgb_m_fit_pred_sec = time.perf_counter() - t_xm0
-    fcst_diags.append(
-        _compute_forecast_point_diagnostics(pred_xgb_m, "xgboost_mean", store_id, sec.name, args.horizon, eval_start_day)
-    )
-    for c_id in ("store_id", "item_id"):
-        if isinstance(pred_xgb_m[c_id].dtype, pd.CategoricalDtype):
-            pred_xgb_m[c_id] = pred_xgb_m[c_id].astype(str)
-    pred_xgb_m = pred_xgb_m.sort_values(["store_id", "item_id", "day"], ignore_index=True)
-    mu_cols = [f"target_t_plus_{h}_mu" for h in range(args.horizon)]
-    xgb_mean_panel = pred_xgb_m[["store_id", "item_id", "cat_id", "day", *mu_cols]].copy()
-    del pred_xgb_m, xgb_m_forecaster
-    gc.collect()
-
-    t_sw = time.perf_counter()
-    for lt_prof_name, lt_map in lead_time_maps.items():
-        mu_lt_vec, var_lt_vec = _lead_time_mean_var_vectors(base_grid_df, lt_map, lead_time_keys=["store_id", "cat_id"])
-        exp_mean_vec = mu_lt_vec + float(args.cycle_time)
-        xgb_cs_mu = np.ascontiguousarray(
-            _sum_forecast_over_exposure(xgb_mean_panel, exposure_mean=exp_mean_vec).reshape(n_items, n_days),
-            dtype=np.float64,
-        )
-        kings_sigma = np.ascontiguousarray(
-            np.sqrt(np.maximum(0.0, exp_mean_vec * (std_d_vec ** 2) + var_lt_vec * (mu_d_vec ** 2))).reshape(
-                n_items, n_days
-            ),
-            dtype=np.float64,
-        )
-        for scen_name in scenarios:
-            ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
-            for beta in budget_grid:
-                b_cap = ec["budgets"][beta]
-                t_c, k_c = solve_kings_newsvendor_matrix(
-                    xgb_cs_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
-                )
-                _record_policy_run(
-                    lt_prof_name, scen_name, beta, "nv_xgb_mean_kings_ceil", "xgboost_mean_kings", t_c, k_c, ec
-                )
-                t_r, k_r = solve_kings_newsvendor_matrix(
-                    xgb_cs_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
-                )
-                _record_policy_run(
-                    lt_prof_name, scen_name, beta, "nv_xgb_mean_kings_round", "xgboost_mean_kings", t_r, k_r, ec
-                )
-    sim_sweep_sec += time.perf_counter() - t_sw
-    del xgb_mean_panel, mu_d_vec, std_d_vec
-    gc.collect()
-    check_memory_guardrail("after_xgb_mean_complete", args.max_worker_ram_gb, logger)
-
-    # 3B. Fit GPU XGBoostQuantileForecaster (`multi_output_tree`), predict quantiles, then FREE ts_cb & booster BEFORE DDLT:
-    t_xq0 = time.perf_counter()
-    xgb_q_forecaster = XGBoostQuantileForecaster(
-        quantiles=DEFAULT_NV_QUANTILES,
-        xgboost_params={
-            "n_estimators": args.xgboost_iterations,
-            "learning_rate": 0.08,
-            "max_depth": 6,
-            "reg_lambda": 3.0,
-            "device": xgb_device,
-            "multi_strategy": "multi_output_tree",
-            "nthread": args.n_jobs,
-            "verbose_eval": 100,
-        },
-    )
-    xgb_q_forecaster.fit(ts_cb)
-    pred_xgb_q = xgb_q_forecaster.predict(ts_cb, period=eval_period)
-    xgb_q_fit_pred_sec = time.perf_counter() - t_xq0
-    fcst_diags.append(
-        _compute_forecast_point_diagnostics(
-            pred_xgb_q, "xgboost_quantile", store_id, sec.name, args.horizon, eval_start_day
-        )
-    )
-    xgb_target_cols = list(xgb_q_forecaster.model.target_cols)
-    xgb_quantiles = tuple(xgb_q_forecaster.model.quantiles)
-    xgb_q_cols = [col for target in xgb_target_cols for col in xgb_q_forecaster.model.quantile_cols(target)]
-    xgb_tol = float(xgb_q_forecaster.tol)
-
-    for c_id in ("store_id", "item_id"):
-        if isinstance(pred_xgb_q[c_id].dtype, pd.CategoricalDtype):
-            pred_xgb_q[c_id] = pred_xgb_q[c_id].astype(str)
-    pred_xgb_q = pred_xgb_q.sort_values(["store_id", "item_id", "day"], ignore_index=True)
-    pred_xgb_q = pred_xgb_q[list(dict.fromkeys(["store_id", "item_id", "cat_id", "day", *xgb_q_cols]))].copy()
-
-    # Release ALL tree training data and CUDA Booster VRAM before starting Numba DDLT convolutions:
-    del ts_cb, xgb_q_forecaster
-    gc.collect()
-    check_memory_guardrail("after_xgb_q_fit_and_panel_free", args.max_worker_ram_gb, logger)
-
-    xgb_ddlt_sec = 0.0
-    for lt_prof_name, lt_map in lead_time_maps.items():
-        t_dx = time.perf_counter()
-        ddlt_xgb_df = _apply_ddlt_across_groups(
-            predictions=pred_xgb_q,
-            lead_time=lt_map,
-            lead_time_keys=["store_id", "cat_id"],
-            service_levels=None,
-            return_distribution=True,
-            group_fn=lambda gdf, lt_distr: DDLTCalculator(
-                lt_distr, args.cycle_time, tol=xgb_tol
-            ).from_quantiles_group(
-                gdf,
-                lt_distr,
-                xgb_target_cols,
-                xgb_quantiles,
+        for lt_prof_name, lt_map in lead_time_maps.items():
+            t_dg = time.perf_counter()
+            ddlt_glm_df = glm_forecaster.compute_ddlt(
+                df=pred_glm,
+                lead_time=lt_map,
+                lead_time_keys=["store_id", "cat_id"],
+                cycle_time=args.cycle_time,
                 return_distribution=True,
                 pred_first_day=False,
-                period_col="day",
-            ),
-        )
-        ddlt_xgb_df = ddlt_xgb_df.sort_values(["store_id", "item_id", "day"], ignore_index=True)
-        packed_xgb = PackedDDLTBundle.from_distributions(
-            ddlt_xgb_df["demand_distribution"], n_items=n_items, n_days=n_days
-        )
-        del ddlt_xgb_df
-        gc.collect()
-        xgb_ddlt_sec += time.perf_counter() - t_dx
+            )
+            ddlt_glm_df = ddlt_glm_df.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+            packed_glm = PackedDDLTBundle.from_distributions(
+                ddlt_glm_df["demand_distribution"], n_items=n_items, n_days=n_days
+            )
+            del ddlt_glm_df
+            gc.collect()
+            glm_ddlt_sec += time.perf_counter() - t_dg
 
-        t_sw = time.perf_counter()
-        for scen_name in scenarios:
-            ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
-            for beta in budget_grid:
-                b_cap = ec["budgets"][beta]
-                t_c, k_c = solve_packed_newsvendor_matrix(
-                    packed_xgb, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
-                )
-                _record_policy_run(
-                    lt_prof_name, scen_name, beta, "nv_ddlt_xgboost", "xgboost_quantile_ddlt", t_c, k_c, ec
-                )
-                if args.include_ddlt_round:
-                    t_r, k_r = solve_packed_newsvendor_matrix(
-                        packed_xgb, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+            t_sw = time.perf_counter()
+            for scen_name in scenarios:
+                ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
+                for beta in budget_grid:
+                    b_cap = ec["budgets"][beta]
+                    t_c, k_c = solve_packed_newsvendor_matrix(
+                        packed_glm, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
                     )
                     _record_policy_run(
-                        lt_prof_name, scen_name, beta, "nv_ddlt_xgboost_round", "xgboost_quantile_ddlt", t_r, k_r, ec
+                        lt_prof_name, scen_name, beta, "nv_ddlt_glm_hurdle", "glm_hurdle_ddlt", t_c, k_c, ec
                     )
-        sim_sweep_sec += time.perf_counter() - t_sw
-        del packed_xgb
+                    if args.include_ddlt_round:
+                        t_r, k_r = solve_packed_newsvendor_matrix(
+                            packed_glm, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+                        )
+                        _record_policy_run(
+                            lt_prof_name, scen_name, beta, "nv_ddlt_glm_hurdle_round", "glm_hurdle_ddlt", t_r, k_r, ec
+                        )
+            sim_sweep_sec += time.perf_counter() - t_sw
+            del packed_glm
+            gc.collect()
+
+        del pred_glm, glm_forecaster
+        gc.collect()
+        check_memory_guardrail("after_glm_ddlt_complete", args.max_worker_ram_gb, logger)
+
+    # ------------------------------------------------------------------
+    # MODEL 3, 4 & 5: Build Tree Panel Once -> Fit Requested XGBoost Models on GPU
+    # ------------------------------------------------------------------
+    cb_panel_sec = 0.0
+    xgb_m_fit_pred_sec = 0.0
+    xgb_q_fit_pred_sec = 0.0
+    xgb_ddlt_sec = 0.0
+    xch_fit_pred_sec = 0.0
+    xch_ddlt_sec = 0.0
+    tree_models_needed = models_set & {"xgboost_mean", "xgboost_quantile", "xgb_count_hurdle"}
+
+    if tree_models_needed:
+        t_pcb = time.perf_counter()
+        ts_cb = build_section_time_series(
+            sales_slice=sales_slice,
+            calendar_slice=cal_slice,
+            prices_slice=log_price_slice,
+            section=sec,
+            horizon=args.horizon,
+            for_catboost=True,
+            downsample_zeros_frac=args.downsample_zeros_frac,
+        )
+        cb_panel_sec = time.perf_counter() - t_pcb
+        del cal_slice, log_price_slice
+        if "xgb_count_hurdle" not in models_set:
+            del sales_slice
+        gc.collect()
+        check_memory_guardrail("after_tree_panel_build", args.max_worker_ram_gb, logger)
+
+        # 3A. Fit GPU XGBoostMeanForecaster (`count:poisson`):
+        if "xgboost_mean" in models_set:
+            t_xm0 = time.perf_counter()
+            xgb_m_forecaster = XGBoostMeanForecaster(
+                objective=args.xgboost_mean_objective,
+                xgboost_params={
+                    "n_estimators": args.xgboost_mean_iterations,
+                    "learning_rate": 0.08,
+                    "max_depth": 6,
+                    "reg_lambda": 3.0,
+                    "device": xgb_device,
+                    "nthread": args.n_jobs,
+                    "verbose_eval": 100,
+                },
+            )
+            xgb_m_forecaster.fit(ts_cb)
+            pred_xgb_m = xgb_m_forecaster.predict(ts_cb, period=eval_period)
+            xgb_m_fit_pred_sec = time.perf_counter() - t_xm0
+            fcst_diags.append(
+                _compute_forecast_point_diagnostics(
+                    pred_xgb_m, "xgboost_mean", store_id, sec.name, args.horizon, eval_start_day
+                )
+            )
+            for c_id in ("store_id", "item_id"):
+                if isinstance(pred_xgb_m[c_id].dtype, pd.CategoricalDtype):
+                    pred_xgb_m[c_id] = pred_xgb_m[c_id].astype(str)
+            pred_xgb_m = pred_xgb_m.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+            mu_cols = [f"target_t_plus_{h}_mu" for h in range(args.horizon)]
+            xgb_mean_panel = pred_xgb_m[["store_id", "item_id", "cat_id", "day", *mu_cols]].copy()
+            del pred_xgb_m, xgb_m_forecaster
+            gc.collect()
+
+            t_sw = time.perf_counter()
+            for lt_prof_name, lt_map in lead_time_maps.items():
+                mu_lt_vec, var_lt_vec = _lead_time_mean_var_vectors(
+                    base_grid_df, lt_map, lead_time_keys=["store_id", "cat_id"]
+                )
+                exp_mean_vec = mu_lt_vec + float(args.cycle_time)
+                xgb_cs_mu = np.ascontiguousarray(
+                    _sum_forecast_over_exposure(xgb_mean_panel, exposure_mean=exp_mean_vec).reshape(n_items, n_days),
+                    dtype=np.float64,
+                )
+                kings_sigma = np.ascontiguousarray(
+                    np.sqrt(np.maximum(0.0, exp_mean_vec * (std_d_vec ** 2) + var_lt_vec * (mu_d_vec ** 2))).reshape(
+                        n_items, n_days
+                    ),
+                    dtype=np.float64,
+                )
+                for scen_name in scenarios:
+                    ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
+                    for beta in budget_grid:
+                        b_cap = ec["budgets"][beta]
+                        t_c, k_c = solve_kings_newsvendor_matrix(
+                            xgb_cs_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
+                        )
+                        _record_policy_run(
+                            lt_prof_name, scen_name, beta, "nv_xgb_mean_kings_ceil", "xgboost_mean_kings", t_c, k_c, ec
+                        )
+                        t_r, k_r = solve_kings_newsvendor_matrix(
+                            xgb_cs_mu, kings_sigma, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+                        )
+                        _record_policy_run(
+                            lt_prof_name, scen_name, beta, "nv_xgb_mean_kings_round", "xgboost_mean_kings", t_r, k_r, ec
+                        )
+            sim_sweep_sec += time.perf_counter() - t_sw
+            del xgb_mean_panel
+            gc.collect()
+            check_memory_guardrail("after_xgb_mean_complete", args.max_worker_ram_gb, logger)
+        del mu_d_vec, std_d_vec
+
+        # 3B. Fit GPU Regime-Routed XGBoost Count + Hurdle (`xgb_count_hurdle`):
+        pred_xch = None
+        xch_forecaster = None
+        if "xgb_count_hurdle" in models_set:
+            t_xch0 = time.perf_counter()
+            xch_params = {
+                "n_estimators": args.xgboost_iterations,
+                "learning_rate": 0.08,
+                "max_depth": 6,
+                "reg_lambda": 3.0,
+                "device": xgb_device,
+                "nthread": args.n_jobs,
+                "verbose_eval": 100,
+            }
+            xch_forecaster = RegimeRouterForecaster(
+                primary_forecaster=XGBoostCountForecaster(
+                    distribution="nbinom",
+                    hurdle=False,
+                    xgboost_params=xch_params,
+                ),
+                intermittent_forecaster=XGBoostHurdleForecaster(
+                    distribution="nbinom",
+                    xgboost_params=xch_params,
+                ),
+                intermittent_regimes=("intermittent", "lumpy"),
+                populate_quantiles=False,
+            )
+            xch_forecaster.fit(ts_cb, history=sales_slice)
+            del sales_slice
+            pred_xch = xch_forecaster.predict(ts_cb, period=eval_period)
+            xch_fit_pred_sec = time.perf_counter() - t_xch0
+            fcst_diags.append(
+                _compute_forecast_point_diagnostics(
+                    pred_xch, "xgb_count_hurdle", store_id, sec.name, args.horizon, eval_start_day
+                )
+            )
+            for c_id in ("store_id", "item_id"):
+                if isinstance(pred_xch[c_id].dtype, pd.CategoricalDtype):
+                    pred_xch[c_id] = pred_xch[c_id].astype(str)
+            pred_xch = pred_xch.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+            xch_keep = [
+                c
+                for c in pred_xch.columns
+                if c
+                in (
+                    *xch_forecaster.ts_id_cols_,
+                    "store_id",
+                    "item_id",
+                    "cat_id",
+                    "dept_id",
+                    "state_id",
+                    "day",
+                    "target_t_plus_0",
+                    "demand_regime",
+                    "demand_regime_name",
+                    "zero_freq",
+                    "model_route",
+                    "best_fit",
+                    "distr_param_0",
+                    "distr_param_1",
+                    "distr_param_2",
+                )
+                or any(
+                    c.startswith(f"target_t_plus_{h}_") and c.endswith(("_mu", "_alpha", "_pi", "_lambda"))
+                    for h in range(args.horizon)
+                )
+            ]
+            pred_xch = pred_xch[list(dict.fromkeys(xch_keep))].copy()
+            # Free CUDA boosters inside router children before DDLT:
+            xch_forecaster.primary_forecaster.model.models.clear()
+            xch_forecaster.intermittent_forecaster.model.models.clear()
+            gc.collect()
+            check_memory_guardrail("after_xgb_count_hurdle_fit", args.max_worker_ram_gb, logger)
+
+        # 3C. Fit GPU XGBoostQuantileForecaster (`multi_output_tree`):
+        pred_xgb_q = None
+        if "xgboost_quantile" in models_set:
+            t_xq0 = time.perf_counter()
+            xgb_q_forecaster = XGBoostQuantileForecaster(
+                quantiles=DEFAULT_NV_QUANTILES,
+                xgboost_params={
+                    "n_estimators": args.xgboost_iterations,
+                    "learning_rate": 0.08,
+                    "max_depth": 6,
+                    "reg_lambda": 3.0,
+                    "device": xgb_device,
+                    "multi_strategy": "multi_output_tree",
+                    "nthread": args.n_jobs,
+                    "verbose_eval": 100,
+                },
+            )
+            xgb_q_forecaster.fit(ts_cb)
+            pred_xgb_q = xgb_q_forecaster.predict(ts_cb, period=eval_period)
+            xgb_q_fit_pred_sec = time.perf_counter() - t_xq0
+            fcst_diags.append(
+                _compute_forecast_point_diagnostics(
+                    pred_xgb_q, "xgboost_quantile", store_id, sec.name, args.horizon, eval_start_day
+                )
+            )
+            xgb_target_cols = list(xgb_q_forecaster.model.target_cols)
+            xgb_quantiles = tuple(xgb_q_forecaster.model.quantiles)
+            xgb_q_cols = [col for target in xgb_target_cols for col in xgb_q_forecaster.model.quantile_cols(target)]
+            xgb_tol = float(xgb_q_forecaster.tol)
+
+            for c_id in ("store_id", "item_id"):
+                if isinstance(pred_xgb_q[c_id].dtype, pd.CategoricalDtype):
+                    pred_xgb_q[c_id] = pred_xgb_q[c_id].astype(str)
+            pred_xgb_q = pred_xgb_q.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+            pred_xgb_q = pred_xgb_q[list(dict.fromkeys(["store_id", "item_id", "cat_id", "day", *xgb_q_cols]))].copy()
+            del xgb_q_forecaster
+
+        # Release ALL tree training data before starting Numba DDLT convolutions:
+        del ts_cb
+        gc.collect()
+        check_memory_guardrail("after_tree_fit_and_panel_free", args.max_worker_ram_gb, logger)
+
+        if pred_xch is not None and xch_forecaster is not None:
+            for lt_prof_name, lt_map in lead_time_maps.items():
+                t_dch = time.perf_counter()
+                ddlt_xch_df = xch_forecaster.compute_ddlt(
+                    df=pred_xch,
+                    lead_time=lt_map,
+                    lead_time_keys=["store_id", "cat_id"],
+                    cycle_time=args.cycle_time,
+                    return_distribution=True,
+                    pred_first_day=False,
+                )
+                ddlt_xch_df = ddlt_xch_df.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+                packed_xch = PackedDDLTBundle.from_distributions(
+                    ddlt_xch_df["demand_distribution"], n_items=n_items, n_days=n_days
+                )
+                del ddlt_xch_df
+                gc.collect()
+                xch_ddlt_sec += time.perf_counter() - t_dch
+
+                t_sw = time.perf_counter()
+                for scen_name in scenarios:
+                    ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
+                    for beta in budget_grid:
+                        b_cap = ec["budgets"][beta]
+                        t_c, k_c = solve_packed_newsvendor_matrix(
+                            packed_xch, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
+                        )
+                        _record_policy_run(
+                            lt_prof_name,
+                            scen_name,
+                            beta,
+                            "nv_ddlt_xgb_count_hurdle",
+                            "xgb_count_hurdle_ddlt",
+                            t_c,
+                            k_c,
+                            ec,
+                        )
+                        if args.include_ddlt_round:
+                            t_r, k_r = solve_packed_newsvendor_matrix(
+                                packed_xch, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+                            )
+                            _record_policy_run(
+                                lt_prof_name,
+                                scen_name,
+                                beta,
+                                "nv_ddlt_xgb_count_hurdle_round",
+                                "xgb_count_hurdle_ddlt",
+                                t_r,
+                                k_r,
+                                ec,
+                            )
+                sim_sweep_sec += time.perf_counter() - t_sw
+                del packed_xch
+                gc.collect()
+            del pred_xch, xch_forecaster
+            gc.collect()
+
+        if pred_xgb_q is not None:
+            for lt_prof_name, lt_map in lead_time_maps.items():
+                t_dx = time.perf_counter()
+                ddlt_xgb_df = _apply_ddlt_across_groups(
+                    predictions=pred_xgb_q,
+                    lead_time=lt_map,
+                    lead_time_keys=["store_id", "cat_id"],
+                    service_levels=None,
+                    return_distribution=True,
+                    group_fn=lambda gdf, lt_distr: DDLTCalculator(
+                        lt_distr, args.cycle_time, tol=xgb_tol
+                    ).from_quantiles_group(
+                        gdf,
+                        lt_distr,
+                        xgb_target_cols,
+                        xgb_quantiles,
+                        return_distribution=True,
+                        pred_first_day=False,
+                        period_col="day",
+                    ),
+                )
+                ddlt_xgb_df = ddlt_xgb_df.sort_values(["store_id", "item_id", "day"], ignore_index=True)
+                packed_xgb = PackedDDLTBundle.from_distributions(
+                    ddlt_xgb_df["demand_distribution"], n_items=n_items, n_days=n_days
+                )
+                del ddlt_xgb_df
+                gc.collect()
+                xgb_ddlt_sec += time.perf_counter() - t_dx
+
+                t_sw = time.perf_counter()
+                for scen_name in scenarios:
+                    ec = econ_arrays_by_prof_scen[(lt_prof_name, scen_name)]
+                    for beta in budget_grid:
+                        b_cap = ec["budgets"][beta]
+                        t_c, k_c = solve_packed_newsvendor_matrix(
+                            packed_xgb, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "ceil"
+                        )
+                        _record_policy_run(
+                            lt_prof_name, scen_name, beta, "nv_ddlt_xgboost", "xgboost_quantile_ddlt", t_c, k_c, ec
+                        )
+                        if args.include_ddlt_round:
+                            t_r, k_r = solve_packed_newsvendor_matrix(
+                                packed_xgb, ec["sp_mat"], ec["pc_vec"], ec["sh_vec"], b_cap, ec["sv_vec"], "round"
+                            )
+                            _record_policy_run(
+                                lt_prof_name,
+                                scen_name,
+                                beta,
+                                "nv_ddlt_xgboost_round",
+                                "xgboost_quantile_ddlt",
+                                t_r,
+                                k_r,
+                                ec,
+                            )
+                sim_sweep_sec += time.perf_counter() - t_sw
+                del packed_xgb
+                gc.collect()
+            del pred_xgb_q
+            gc.collect()
+    else:
+        del sales_slice, cal_slice, log_price_slice, mu_d_vec, std_d_vec
         gc.collect()
 
-    del pred_xgb_q
-    gc.collect()
     snap_end = check_memory_guardrail("worker_complete", args.max_worker_ram_gb, logger)
     sec_total_sec = time.perf_counter() - sec_t0
 
@@ -1294,7 +1502,7 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
     sec_cat_df = pd.DataFrame(sec_cat_rows)
     sec_reg_df = pd.DataFrame(sec_reg_rows)
     sec_diag_df = pd.DataFrame(fcst_diags)
-    timing_row = {
+    timing_row: dict[str, Any] = {
         "store_id": store_id,
         "section": sec.name,
         "n_skus": n_items,
@@ -1304,11 +1512,92 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
         "xgboost_quantile_fit_pred_s": round(xgb_q_fit_pred_sec, 2),
         "xgboost_quantile_ddlt_s": round(xgb_ddlt_sec, 2),
         "xgboost_mean_fit_pred_s": round(xgb_m_fit_pred_sec, 2),
+        "xgb_count_hurdle_fit_pred_s": round(xch_fit_pred_sec, 2),
+        "xgb_count_hurdle_ddlt_s": round(xch_ddlt_sec, 2),
         "newsvendor_and_sim_sweep_s": round(sim_sweep_sec, 2),
         "n_newsvendor_sim_runs": len(sec_ov_df),
         "peak_commit_mb": round(snap_end["peak_commit_mb"], 1),
         "section_total_s": round(sec_total_sec, 2),
     }
+
+    if args.merge_from_dir is not None:
+        m_ckpt = Path(args.merge_from_dir) / "checkpoints" / f"{store_id}_{sec.name}"
+        m_ov = m_ckpt.with_name(f"{m_ckpt.name}_overall.csv")
+        if m_ov.exists():
+            prev_ov = pd.read_csv(m_ov)
+            sec_ov_df = (
+                pd.concat([prev_ov, sec_ov_df], ignore_index=True)
+                .drop_duplicates(
+                    subset=[
+                        "store_id",
+                        "section_id",
+                        "section",
+                        "lead_time_profile",
+                        "economic_scenario",
+                        "budget_regime",
+                        "policy",
+                    ],
+                    keep="last",
+                )
+                .reset_index(drop=True)
+            )
+        m_cat = m_ckpt.with_name(f"{m_ckpt.name}_cat.csv")
+        if m_cat.exists():
+            prev_cat = pd.read_csv(m_cat)
+            sec_cat_df = (
+                pd.concat([prev_cat, sec_cat_df], ignore_index=True)
+                .drop_duplicates(
+                    subset=[
+                        "store_id",
+                        "section_id",
+                        "section",
+                        "lead_time_profile",
+                        "economic_scenario",
+                        "budget_regime",
+                        "cat_id",
+                        "policy",
+                    ],
+                    keep="last",
+                )
+                .reset_index(drop=True)
+            )
+        m_reg = m_ckpt.with_name(f"{m_ckpt.name}_regime.csv")
+        if m_reg.exists():
+            prev_reg = pd.read_csv(m_reg)
+            sec_reg_df = (
+                pd.concat([prev_reg, sec_reg_df], ignore_index=True)
+                .drop_duplicates(
+                    subset=[
+                        "store_id",
+                        "section_id",
+                        "section",
+                        "lead_time_profile",
+                        "economic_scenario",
+                        "budget_regime",
+                        "demand_regime_name",
+                        "policy",
+                    ],
+                    keep="last",
+                )
+                .reset_index(drop=True)
+            )
+        m_diag = m_ckpt.with_name(f"{m_ckpt.name}_fcst_diag.csv")
+        if m_diag.exists():
+            prev_diag = pd.read_csv(m_diag)
+            sec_diag_df = (
+                pd.concat([prev_diag, sec_diag_df], ignore_index=True)
+                .drop_duplicates(subset=["store_id", "section", "model"], keep="last")
+                .reset_index(drop=True)
+            )
+        m_tim = m_ckpt.with_name(f"{m_ckpt.name}_timing.csv")
+        if m_tim.exists():
+            prev_t = pd.read_csv(m_tim).to_dict(orient="records")[0]
+            for k_col, v_val in prev_t.items():
+                if k_col not in ("n_newsvendor_sim_runs", "peak_commit_mb", "section_total_s") and (
+                    timing_row.get(k_col, 0.0) in (0, 0.0)
+                ):
+                    timing_row[k_col] = v_val
+            timing_row["n_newsvendor_sim_runs"] = len(sec_ov_df)
 
     sec_ov_df.to_csv(ckpt_prefix.with_name(f"{ckpt_prefix.name}_overall.csv"), index=False)
     sec_cat_df.to_csv(ckpt_prefix.with_name(f"{ckpt_prefix.name}_cat.csv"), index=False)
@@ -1318,7 +1607,7 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
     ckpt_prefix.with_name(f"{ckpt_prefix.name}_done.flag").write_text("ok", encoding="utf-8")
 
     logger.info(
-        "Completed [%s | %s] in %.2fs (PeakCommit=%.0f MB) | GLM=%.1fs+%.1fs, XGB-Mean=%.1fs, XGB-Q=%.1fs+%.1fs, %d Sims=%.2fs",
+        "Completed [%s | %s] in %.2fs (PeakCommit=%.0f MB) | GLM=%.1fs+%.1fs, XGB-Mean=%.1fs, XGB-CH=%.1fs+%.1fs, XGB-Q=%.1fs+%.1fs, %d Rows=%.2fs",
         store_id,
         sec.name,
         sec_total_sec,
@@ -1326,6 +1615,8 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
         glm_fit_pred_sec,
         glm_ddlt_sec,
         xgb_m_fit_pred_sec,
+        xch_fit_pred_sec,
+        xch_ddlt_sec,
         xgb_q_fit_pred_sec,
         xgb_ddlt_sec,
         len(sec_ov_df),

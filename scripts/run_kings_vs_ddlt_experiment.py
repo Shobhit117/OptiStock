@@ -70,6 +70,9 @@ from opti_stock import (
     EmpiricalQuantileForecaster,
     GLMForecaster,
     InventorySimulator,
+    RegimeRouterForecaster,
+    XGBoostCountForecaster,
+    XGBoostHurdleForecaster,
     XGBoostQuantileForecaster,
     build_m5_sections,
     compute_forecast_kings_target_inventory,
@@ -96,6 +99,10 @@ ALL_SIM_MODELS = (
     "xgboost",
     "empirical_trailing",
     "empirical_seasonal",
+)
+
+EXTRA_SIM_MODELS = (
+    "xgb_count_hurdle",
 )
 
 
@@ -302,7 +309,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=["glm", "glm_hurdle", "empirical_trailing", "empirical_seasonal"],
-        choices=[*ALL_SIM_MODELS, "all"],
+        choices=[*ALL_SIM_MODELS, *EXTRA_SIM_MODELS, "all"],
         help="DDLT forecasting models to compare against King's formula.",
     )
     parser.add_argument(
@@ -540,7 +547,8 @@ def main() -> None:
 
         resolved_cb_task_type = "GPU" if get_gpu_device_count() > 0 else "CPU"
 
-    resolved_xgb_device = resolve_xgboost_device(args.xgboost_device) if "xgboost" in models_to_run else "cpu"
+    has_xgb = any(m in models_to_run for m in ("xgboost", "xgb_count_hurdle"))
+    resolved_xgb_device = resolve_xgboost_device(args.xgboost_device) if has_xgb else "cpu"
 
     logger.info("=====================================================================")
     logger.info("Inventory Simulation Benchmark: King's Formula vs. DDLT Convolution")
@@ -548,7 +556,7 @@ def main() -> None:
     logger.info("  DDLT Models            : %s", models_to_run)
     if "catboost" in models_to_run:
         logger.info("  CatBoost Task Type     : %s (requested=%s)", resolved_cb_task_type, args.catboost_task_type)
-    if "xgboost" in models_to_run:
+    if has_xgb:
         logger.info(
             "  XGBoost Backend        : device=%s (requested=%s), multi_strategy=%s, iterations=%d",
             resolved_xgb_device,
@@ -594,7 +602,7 @@ def main() -> None:
     glm_phase_models = [
         m for m in models_to_run if m in ("glm", "glm_hurdle", "empirical_trailing", "empirical_seasonal")
     ]
-    cb_phase_models = [m for m in models_to_run if m in ("catboost", "xgboost")]
+    cb_phase_models = [m for m in models_to_run if m in ("catboost", "xgboost", "xgb_count_hurdle")]
 
     for store_id in stores_to_run:
         sales_path = data_dir / f"sales_data_{store_id}.parquet"
@@ -1018,6 +1026,32 @@ def main() -> None:
                         )
                         forecaster.fit(ts_cb)
                         active_ts = ts_cb
+                    elif model_name == "xgb_count_hurdle":
+                        assert ts_cb is not None
+                        xgb_ch_params = {
+                            "n_estimators": args.xgboost_iterations,
+                            "learning_rate": 0.08,
+                            "max_depth": 6,
+                            "reg_lambda": 3.0,
+                            "device": resolved_xgb_device,
+                            "nthread": args.n_jobs,
+                            "verbose_eval": 100,
+                        }
+                        forecaster = RegimeRouterForecaster(
+                            primary_forecaster=XGBoostCountForecaster(
+                                distribution="nbinom",
+                                hurdle=False,
+                                xgboost_params=xgb_ch_params,
+                            ),
+                            intermittent_forecaster=XGBoostHurdleForecaster(
+                                distribution="nbinom",
+                                xgboost_params=xgb_ch_params,
+                            ),
+                            intermittent_regimes=("intermittent", "lumpy"),
+                            populate_quantiles=False,
+                        )
+                        forecaster.fit(ts_cb, history=sales_slice)
+                        active_ts = ts_cb
                     elif model_name == "empirical_trailing":
                         assert ts_glm is not None
                         forecaster = EmpiricalQuantileForecaster(
@@ -1044,7 +1078,13 @@ def main() -> None:
                     pred_eval_df = forecaster.predict(active_ts, period=eval_period)
 
                     # 2a. Hybrid Policy: Forecast Cycle Stock (sum over E[L] + R days) + King's Safety Stock
-                    if (not args.no_forecast_kings) and model_name in ("glm", "glm_hurdle", "catboost", "xgboost"):
+                    if (not args.no_forecast_kings) and model_name in (
+                        "glm",
+                        "glm_hurdle",
+                        "catboost",
+                        "xgboost",
+                        "xgb_count_hurdle",
+                    ):
                         fk_t0 = time.perf_counter()
                         mu_cols = [f"target_t_plus_{h}_mu" for h in range(args.horizon)]
                         fk_base = pd.merge(
@@ -1125,7 +1165,7 @@ def main() -> None:
                             )
 
                             # Also record nearest-integer interpolated discrete quantile for GLM/Hurdle/CatBoost/XGBoost
-                            if model_name in ("glm", "glm_hurdle", "catboost", "xgboost"):
+                            if model_name in ("glm", "glm_hurdle", "catboost", "xgboost", "xgb_count_hurdle"):
                                 decided_round = resolve_target_inventory(
                                     ddlt_slim_df,
                                     policy="quantile",
@@ -1252,12 +1292,16 @@ def main() -> None:
                 [
                     "fcst_kings_xgboost_ceil",
                     "fcst_kings_xgboost_round",
+                    "fcst_kings_xgb_count_hurdle_ceil",
+                    "fcst_kings_xgb_count_hurdle_round",
                     "fcst_kings_catboost_ceil",
                     "fcst_kings_catboost_round",
                     "fcst_kings_glm_hurdle_ceil",
                     "fcst_kings_glm_hurdle_round",
                     "ddlt_xgboost",
                     "ddlt_xgboost_round",
+                    "ddlt_xgb_count_hurdle",
+                    "ddlt_xgb_count_hurdle_round",
                     "ddlt_catboost",
                     "ddlt_catboost_round",
                     "ddlt_glm_hurdle",

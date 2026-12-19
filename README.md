@@ -32,7 +32,7 @@ flowchart LR
 
 ## Feature overview
 
-- **Forecasting models** — `GLMForecaster` (Poisson / NB / hurdle, SBC regime partitioning), global multi-horizon `CatBoostQuantileForecaster`, GPU-native `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, parametric `CatBoostCountForecaster` (Poisson / NB / hurdle), `RegimeRouterForecaster`, and `EmpiricalQuantileForecaster` baselines. → [Model guide](docs/guides/models.md)
+- **Forecasting models** — `GLMForecaster` (Poisson / NB / hurdle, SBC regime partitioning), global multi-horizon `CatBoostQuantileForecaster`, GPU-native `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, parametric `XGBoostCountForecaster` & `XGBoostHurdleForecaster` (GPU/CPU Poisson / NB / hurdle), `CatBoostCountForecaster` (Poisson / NB / hurdle), `RegimeRouterForecaster`, and `EmpiricalQuantileForecaster` baselines. → [Model guide](docs/guides/models.md)
 - **Feature engineering** — leak-free lags and rolling statistics, future-known covariates (planned promotions, prices, holidays), calendar dimensions with annual anchors, event lifts, hierarchy features, intraday features. → [Feature-engineering guide](docs/guides/feature-engineering.md)
 - **Any time granularity** — daily, weekly, monthly or sub-daily panels via `TimeGranularity`. → [Tutorial 11](docs/tutorials/11-time-granularity.md)
 - **Distribution algebra** — `DiscreteDistribution` with convolution, random sums, quantiles, CDF, CRPS and sampling; quantile grids → proper PMFs. → [Tutorial 10](docs/tutorials/10-distribution-algebra.md)

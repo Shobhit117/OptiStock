@@ -773,6 +773,7 @@ class CatBoostCountForecaster(ProbabilisticForecaster):
                 return_distribution=return_distribution,
                 pred_first_period=eff_first,
                 period_col=period_col,
+                use_hurdle=cm.hurdle,
             ),
         )
 
