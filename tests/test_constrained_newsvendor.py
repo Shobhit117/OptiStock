@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,6 +13,7 @@ from opti_stock import (
     GaussianDemandDistribution,
     NewsvendorPolicy,
     NewsvendorResult,
+    build_perishable_mixture_distribution,
     build_shelf_life_distribution,
     compute_shelf_life_demand,
     generate_economic_scenario_suite,
@@ -670,3 +673,327 @@ def test_oda_vs_highs_milp_synthetic_economic_scenarios_no_shelf_life():
         assert np.all(A_4[:3] @ r_cp_oda.x <= b_pack + 1e-6)
         rel_cp_gap = abs(r_cp_oda.expected_cost - r_cp_hi.expected_cost) / max(1.0, abs(r_cp_hi.expected_cost))
         assert rel_cp_gap < 0.015
+
+
+def test_oda_vs_highs_milp_synthetic_economic_scenarios_with_shelf_life():
+    """
+    Compare ODA vs. zero-SOS2 HiGHS LP/MILP across all 5 synthetic economic scenarios WITH
+    synthetic shelf-life data (mixing exact discrete convolution shelf-life distributions,
+    CLT Gaussian shelf-life distributions, and durable non-perishable SKUs).
+    """
+    rng = np.random.default_rng(4096)
+    n_skus = 28
+    n_days = 60
+    days = np.arange(1, n_days + 1)
+    depts = [
+        ("FOODS_1", "FOODS"),
+        ("FOODS_2", "FOODS"),
+        ("FOODS_3", "FOODS"),
+        ("HOUSEHOLD_1", "HOUSEHOLD"),
+        ("HOUSEHOLD_2", "HOUSEHOLD"),
+        ("HOBBIES_1", "HOBBIES"),
+        ("HOBBIES_2", "HOBBIES"),
+    ]
+
+    sales_rows, price_rows, period_dists, ddlt_dists, sku_order = [], [], [], [], []
+    for i in range(n_skus):
+        dept_id, cat_id = depts[i % len(depts)]
+        regime = i % 4
+        base_price = round(float(rng.uniform(2.0, 22.0)), 2)
+        if regime == 0:
+            mu = float(rng.uniform(4.0, 15.0))
+            dem = rng.poisson(mu, size=n_days)
+            period_dists.append(DiscreteDistribution.from_parametric("poisson", (mu, 0)))
+            ddlt_dists.append(DiscreteDistribution.from_parametric("poisson", (2.0 * mu, 0)))
+        elif regime == 1:
+            r_nb = float(rng.uniform(2.0, 4.5))
+            p_nb = float(rng.uniform(0.25, 0.45))
+            dem = rng.negative_binomial(r_nb, p_nb, size=n_days)
+            period_dists.append(DiscreteDistribution.from_parametric("nbinom", (r_nb, p_nb, 0)))
+            ddlt_dists.append(DiscreteDistribution.from_parametric("nbinom", (2.0 * r_nb, p_nb, 0)))
+        elif regime == 2:
+            pi_h = float(rng.uniform(0.22, 0.45))
+            lam_h = float(rng.uniform(1.5, 3.2))
+            dem = rng.binomial(1, pi_h, size=n_days) * np.maximum(1, rng.poisson(lam_h, size=n_days))
+            period_dists.append(DiscreteDistribution.from_parametric("hurdle_poisson", (pi_h, lam_h, 0)))
+            ddlt_dists.append(DiscreteDistribution.from_parametric("hurdle_poisson", (min(0.92, 1.8 * pi_h), 1.5 * lam_h, 0)))
+        else:
+            pi_h = float(rng.uniform(0.20, 0.40))
+            dem = rng.binomial(1, pi_h, size=n_days) * np.maximum(1, rng.negative_binomial(2, 0.35, size=n_days))
+            period_dists.append(DiscreteDistribution.from_parametric("hurdle_nbinom", (pi_h, 2.0, 0.35, 0)))
+            ddlt_dists.append(DiscreteDistribution.from_parametric("hurdle_nbinom", (min(0.90, 1.8 * pi_h), 2.5, 0.35, 0)))
+
+        sku_id = f"{dept_id}_{i:04d}"
+        sku_order.append(sku_id)
+        sales_rows.append(
+            pd.DataFrame(
+                {
+                    "store_id": "CA_1",
+                    "state_id": "CA",
+                    "item_id": sku_id,
+                    "dept_id": dept_id,
+                    "cat_id": cat_id,
+                    "day": days,
+                    "demand": dem,
+                }
+            )
+        )
+        price_rows.append(pd.DataFrame({"store_id": "CA_1", "item_id": sku_id, "day": days, "sell_price": base_price}))
+
+    suite = generate_economic_scenario_suite(
+        sales_df=pd.concat(sales_rows, ignore_index=True),
+        prices_df=pd.concat(price_rows, ignore_index=True),
+        scenarios=ECONOMIC_SCENARIOS,
+        seeds=[42],
+        train_end_day=45,
+        cycle_time=1,
+        lead_time=1,
+        include_shelf_life=True,
+    )
+
+    vol = rng.uniform(0.5, 3.0, size=n_skus)
+    wt = rng.uniform(1.0, 5.0, size=n_skus)
+    xmin_arr = np.where(np.arange(n_skus) % 7 == 0, 2, 0)
+    packs = np.array([1, 2, 4, 6])[np.arange(n_skus) % 4]
+
+    for scen in ECONOMIC_SCENARIOS:
+        econ = suite[(scen, 42)].sku_economics_df.set_index("item_id").loc[sku_order].reset_index()
+        sp = econ["sell_price_ref"].to_numpy()
+        pc = econ["purchase_cost"].to_numpy()
+        sh = econ["shortage_penalty"].to_numpy()
+        sv = econ["salvage_value"].to_numpy()
+        hc = econ["cycle_holding_cost"].to_numpy()
+        sl_p = econ["shelf_life_periods"].to_numpy()
+        # Use clt_threshold=20 so FOODS_2 / HOBBIES_2 exercise CLT Gaussian shelf life alongside exact convolution:
+        sl_dists = [
+            build_shelf_life_distribution(d_p, int(L), clt_threshold=20) if int(L) > 0 else None
+            for d_p, L in zip(period_dists, sl_p)
+        ]
+
+        foods_mask = (econ["cat_id"] == "FOODS").to_numpy(dtype=float)
+        x_unc = solve_constrained_newsvendor(
+            ddlt_dists, sp, pc, sh, sv, shelf_life_distributions=sl_dists, holding_cost=hc
+        ).x
+        A_4 = np.vstack([pc, vol, wt, pc * foods_mask])
+        u_4 = A_4 @ x_unc
+        b_3 = np.maximum((A_4[:3] @ xmin_arr) * 1.3 + 5.0, u_4[:3] * np.array([0.74, 0.78, 0.82]))
+        b_4 = np.maximum((A_4 @ xmin_arr) * 1.3 + 5.0, u_4 * np.array([0.74, 0.78, 0.82, 0.68]))
+
+        # 1. Continuous LP relaxation with coupled primary PMF + shelf-life CDFs:
+        r_cont_oda = solve_constrained_newsvendor(
+            ddlt_dists,
+            sp,
+            pc,
+            sh,
+            sv,
+            shelf_life_distributions=sl_dists,
+            holding_cost=hc,
+            A=A_4[:3],
+            b=b_3,
+            quantile_rounding="none",
+            method="oda",
+        )
+        r_cont_hi = solve_constrained_newsvendor(
+            ddlt_dists,
+            sp,
+            pc,
+            sh,
+            sv,
+            shelf_life_distributions=sl_dists,
+            holding_cost=hc,
+            A=A_4[:3],
+            b=b_3,
+            quantile_rounding="none",
+            method="highs",
+        )
+        assert r_cont_oda.is_feasible and r_cont_hi.is_feasible
+        np.testing.assert_allclose(r_cont_oda.expected_cost, r_cont_hi.expected_cost, rtol=5e-4)
+
+        # 2. Unit-integer multi-constraint with shelf life (ceil, round, and collinear sub-budget + x_min):
+        for A_c, b_c, xm_c, r_mode in [
+            (A_4[:1], b_3[:1], None, "ceil"),
+            (A_4[:3], b_3, None, "ceil"),
+            (A_4[:3], b_3, None, "round"),
+            (A_4, b_4, xmin_arr, "ceil"),
+        ]:
+            r_oda = solve_constrained_newsvendor(
+                ddlt_dists,
+                sp,
+                pc,
+                sh,
+                sv,
+                shelf_life_distributions=sl_dists,
+                holding_cost=hc,
+                A=A_c,
+                b=b_c,
+                x_min=xm_c,
+                quantile_rounding=r_mode,
+                method="oda",
+            )
+            r_hi = solve_constrained_newsvendor(
+                ddlt_dists,
+                sp,
+                pc,
+                sh,
+                sv,
+                shelf_life_distributions=sl_dists,
+                holding_cost=hc,
+                A=A_c,
+                b=b_c,
+                x_min=xm_c,
+                quantile_rounding=r_mode,
+                method="highs",
+            )
+            assert r_oda.is_feasible and r_hi.is_feasible
+            assert np.all(A_c @ r_oda.x <= b_c + 1e-6)
+            assert np.all(A_c @ r_hi.x <= b_c + 1e-6)
+            if xm_c is not None:
+                assert np.all(r_oda.x >= xm_c) and np.all(r_hi.x >= xm_c)
+            if r_mode == "ceil":
+                assert r_oda.dual_lower_bound <= min(r_oda.expected_cost, r_hi.expected_cost) + 1e-6
+            rel_gap = abs(r_oda.expected_cost - r_hi.expected_cost) / max(1.0, abs(r_hi.expected_cost))
+            assert rel_gap < 0.005
+
+        # 3. Heterogeneous case-pack lattice + shelf life:
+        min_pack_lhs = A_4[:3] @ (np.ceil(xmin_arr / packs) * packs)
+        b_pack = np.maximum(b_3, min_pack_lhs * 1.35 + 5.0)
+        r_cp_oda = solve_constrained_newsvendor(
+            ddlt_dists,
+            sp,
+            pc,
+            sh,
+            sv,
+            shelf_life_distributions=sl_dists,
+            holding_cost=hc,
+            A=A_4[:3],
+            b=b_pack,
+            x_min=xmin_arr,
+            case_pack=packs,
+            method="oda",
+        )
+        r_cp_hi = solve_constrained_newsvendor(
+            ddlt_dists,
+            sp,
+            pc,
+            sh,
+            sv,
+            shelf_life_distributions=sl_dists,
+            holding_cost=hc,
+            A=A_4[:3],
+            b=b_pack,
+            x_min=xmin_arr,
+            case_pack=packs,
+            method="highs",
+        )
+        assert r_cp_oda.is_feasible and r_cp_hi.is_feasible
+        assert np.all(r_cp_oda.x % packs == 0) and np.all(r_cp_hi.x % packs == 0)
+        rel_cp_gap = abs(r_cp_oda.expected_cost - r_cp_hi.expected_cost) / max(1.0, abs(r_cp_hi.expected_cost))
+        assert rel_cp_gap < 0.015
+
+
+def test_perishable_economic_mixture_equivalence_and_tail_capping():
+    """
+    Verify that replacing (D_i, D_i^{SL}) with the economically weighted mixture distribution
+        H_i(x) = ((C_{u,i} + h_i) F_{D_i}(x) + (c_i - v_i) F_{D_i^{SL}}(x)) / (C_{u,i} + h_i + c_i - v_i)
+    and solving a standard non-perishable constrained newsvendor yields the exact same optimal
+    decisions x*, dual shadow prices lambda*, and constant-shifted objective.
+    """
+    d_periods = [
+        DiscreteDistribution.from_parametric("poisson", (5.5, 0)),
+        DiscreteDistribution.from_parametric("nbinom", (3.0, 0.38, 0)),
+        DiscreteDistribution.from_parametric("hurdle_poisson", (0.55, 3.2, 0)),
+        DiscreteDistribution.from_parametric("poisson", (8.0, 0)),
+        DiscreteDistribution.from_parametric("nbinom", (4.0, 0.42, 0)),
+    ]
+    ddlt_dists = [dp + dp for dp in d_periods]
+    sl_days = [3, 5, 4, 0, 35]  # item 3 durable (None), item 4 CLT Gaussian (L=35 >= 30), items 0..2 discrete conv
+    sl_dists = [
+        build_shelf_life_distribution(dp, L, clt_threshold=30) if L > 0 else None
+        for dp, L in zip(d_periods, sl_days)
+    ]
+
+    sp = np.array([22.0, 17.5, 25.0, 14.0, 19.0])
+    pc = np.array([9.0, 7.5, 10.0, 6.0, 8.0])
+    sh = np.array([3.0, 2.0, 4.0, 1.5, 2.5])
+    sv = np.array([1.0, 0.5, 1.5, 5.999994, 1.2])
+    hc = np.array([0.25, 0.20, 0.30, 0.15, 0.22])
+    vol = np.array([1.4, 1.8, 1.1, 2.2, 1.6])
+    A = np.vstack([pc, vol])
+
+    # 1. Pure discrete mixture subset (items 0..3) — exact algebraic equivalence across ceil, continuous, and case packs:
+    idx_disc = [0, 1, 2, 3]
+    unc_disc = solve_constrained_newsvendor(
+        [ddlt_dists[i] for i in idx_disc],
+        sp[idx_disc],
+        pc[idx_disc],
+        sh[idx_disc],
+        sv[idx_disc],
+        shelf_life_distributions=[sl_dists[i] for i in idx_disc],
+        holding_cost=hc[idx_disc],
+    )
+    mix_disc_full = [
+        build_perishable_mixture_distribution(
+            ddlt_dists[i], sl_dists[i], sp[i], pc[i], sh[i], sv[i], hc[i]
+        )
+        for i in idx_disc
+    ]
+    mix_disc_capped = [
+        build_perishable_mixture_distribution(
+            ddlt_dists[i], sl_dists[i], sp[i], pc[i], sh[i], sv[i], hc[i], max_support=int(unc_disc.x[k]) + 2
+        )
+        for k, i in enumerate(idx_disc)
+    ]
+
+    b_disc = (A[:, idx_disc] @ unc_disc.x) * np.array([0.72, 0.78])
+    for mix_list, check_const_shift in [(mix_disc_full, True), (mix_disc_capped, False)]:
+        for r_mode, cp_val in [("ceil", None), ("none", None), ("ceil", [2, 3, 2, 4])]:
+            r_perish = solve_constrained_newsvendor(
+                [ddlt_dists[i] for i in idx_disc],
+                sp[idx_disc],
+                pc[idx_disc],
+                sh[idx_disc],
+                sv[idx_disc],
+                shelf_life_distributions=[sl_dists[i] for i in idx_disc],
+                holding_cost=hc[idx_disc],
+                A=A[:, idx_disc],
+                b=b_disc,
+                case_pack=cp_val,
+                quantile_rounding=r_mode,
+                method="oda",
+            )
+            r_mix = solve_constrained_newsvendor(
+                mix_list,
+                sp[idx_disc],
+                pc[idx_disc],
+                sh[idx_disc],
+                sv[idx_disc],
+                shelf_life_distributions=None,
+                holding_cost=hc[idx_disc],
+                A=A[:, idx_disc],
+                b=b_disc,
+                case_pack=cp_val,
+                quantile_rounding=r_mode,
+                method="oda",
+            )
+            np.testing.assert_allclose(r_perish.x, r_mix.x, atol=1e-4)
+            np.testing.assert_allclose(r_perish.dual_variables, r_mix.dual_variables, atol=1e-4, rtol=1e-3)
+            if check_const_shift:
+                cu_sub = sp[idx_disc] - pc[idx_disc] + sh[idx_disc]
+                mean_shift = sum(
+                    cu_sub[k] * (mix_list[k].mean() - ddlt_dists[i].mean())
+                    for k, i in enumerate(idx_disc)
+                )
+                np.testing.assert_allclose(r_mix.expected_cost - r_perish.expected_cost, mean_shift, rtol=1e-6, atol=1e-6)
+
+    # 2. Mixed discrete DDLT + CLT Gaussian shelf-life item (item 4):
+    mix_clt = build_perishable_mixture_distribution(
+        ddlt_dists[4], sl_dists[4], sp[4], pc[4], sh[4], sv[4], hc[4]
+    )
+    assert isinstance(mix_clt, ContinuousQuantileDistribution)
+    r_p4 = solve_constrained_newsvendor(
+        [ddlt_dists[4]], [sp[4]], [pc[4]], [sh[4]], [sv[4]], shelf_life_distributions=[sl_dists[4]], holding_cost=[hc[4]]
+    )
+    r_m4 = solve_constrained_newsvendor(
+        [mix_clt], [sp[4]], [pc[4]], [sh[4]], [sv[4]], shelf_life_distributions=None, holding_cost=[hc[4]], quantile_rounding="ceil"
+    )
+    assert abs(float(r_p4.x[0]) - math.ceil(float(r_m4.x[0]) - 1e-6)) <= 1.0

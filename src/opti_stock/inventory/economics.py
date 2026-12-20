@@ -94,26 +94,31 @@ class DepartmentEconPrior:
     holding_daily_high: float
     goodwill_low: float
     goodwill_high: float
+    perishable_prob: float = 0.0
+    shelf_life_days_low: int = 0
+    shelf_life_days_high: int = 0
+    exp_salvage_low: float = 0.0
+    exp_salvage_high: float = 0.20
 
 
 # Calibrated to US big-box / supermarket category hierarchy (M5 departments + generic fallback):
 DEFAULT_DEPARTMENT_PRIORS: dict[str, DepartmentEconPrior] = {
-    # Refrigerated / prepared / perishable foods: moderate margin, high daily spoilage & shelf chill cost
-    "FOODS_1": DepartmentEconPrior(0.25, 0.35, 2.5, 2.5, 0.025, 0.065, 0.08, 0.20),
-    # Specialty / frozen / packaged foods: moderate margin, medium perishability & space cost
-    "FOODS_2": DepartmentEconPrior(0.24, 0.34, 2.5, 2.5, 0.018, 0.045, 0.10, 0.22),
-    # High-velocity staple grocery: tightest margins, perishable/shrinkage risk, high trip-loss goodwill
-    "FOODS_3": DepartmentEconPrior(0.20, 0.29, 2.5, 3.0, 0.020, 0.055, 0.16, 0.34),
-    # Higher-ticket toys, sporting & hobby goods: high margins, bulky shelf space + fad risk, low goodwill
-    "HOBBIES_1": DepartmentEconPrior(0.38, 0.55, 2.5, 2.2, 0.022, 0.055, 0.03, 0.12),
-    # Seasonal / craft / novelty long-tail items: highest margins, obsolescence/dead-stock cost, minimal goodwill
-    "HOBBIES_2": DepartmentEconPrior(0.42, 0.58, 2.5, 2.0, 0.035, 0.085, 0.00, 0.08),
-    # Fast-moving household consumables (paper, cleaning): moderate-tight margin, bulky shelf cost, high goodwill
-    "HOUSEHOLD_1": DepartmentEconPrior(0.25, 0.35, 2.5, 2.5, 0.014, 0.035, 0.14, 0.28),
-    # Durable household hardware & storage: higher margin, moderate space/damage cost, low-moderate goodwill
-    "HOUSEHOLD_2": DepartmentEconPrior(0.34, 0.48, 2.5, 2.5, 0.018, 0.045, 0.05, 0.15),
+    # Refrigerated / prepared / perishable foods: moderate margin, high daily spoilage & short 3-12d shelf life
+    "FOODS_1": DepartmentEconPrior(0.25, 0.35, 2.5, 2.5, 0.025, 0.065, 0.08, 0.20, 0.90, 3, 12, 0.00, 0.15),
+    # Specialty / chilled / frozen / packaged foods: moderate margin, medium 10-45d shelf life (spans conv + CLT)
+    "FOODS_2": DepartmentEconPrior(0.24, 0.34, 2.5, 2.5, 0.018, 0.045, 0.10, 0.22, 0.55, 10, 45, 0.05, 0.25),
+    # High-velocity staple grocery (bakery/dairy/produce + pantry): 5-28d shelf life on perishables
+    "FOODS_3": DepartmentEconPrior(0.20, 0.29, 2.5, 3.0, 0.020, 0.055, 0.16, 0.34, 0.65, 5, 28, 0.00, 0.20),
+    # Higher-ticket toys, sporting & hobby goods: durable non-perishable
+    "HOBBIES_1": DepartmentEconPrior(0.38, 0.55, 2.5, 2.2, 0.022, 0.055, 0.03, 0.12, 0.00, 0, 0, 0.00, 0.00),
+    # Seasonal / craft / novelty long-tail items: mostly durable with 15% short-lifecycle fad goods (21-60d)
+    "HOBBIES_2": DepartmentEconPrior(0.42, 0.58, 2.5, 2.0, 0.035, 0.085, 0.00, 0.08, 0.15, 21, 60, 0.15, 0.40),
+    # Fast-moving household consumables (paper, cleaning): mostly durable with 5% dated chemical/battery items
+    "HOUSEHOLD_1": DepartmentEconPrior(0.25, 0.35, 2.5, 2.5, 0.014, 0.035, 0.14, 0.28, 0.05, 45, 90, 0.20, 0.45),
+    # Durable household hardware & storage: non-perishable
+    "HOUSEHOLD_2": DepartmentEconPrior(0.34, 0.48, 2.5, 2.5, 0.018, 0.045, 0.05, 0.15, 0.00, 0, 0, 0.00, 0.00),
     # Fallback prior when dept_id is absent or outside M5's 7 departments:
-    "DEFAULT": DepartmentEconPrior(0.26, 0.44, 2.5, 2.5, 0.018, 0.050, 0.06, 0.20),
+    "DEFAULT": DepartmentEconPrior(0.26, 0.44, 2.5, 2.5, 0.018, 0.050, 0.06, 0.20, 0.35, 7, 35, 0.05, 0.25),
 }
 
 
@@ -134,6 +139,9 @@ class EconomicScenarioSpec:
     state_cost_jitter_std: float = 0.012
     homogeneous_fractile: float | None = None
     bimodal_contrast: bool = False
+    shelf_life_multiplier: float = 1.0
+    perishable_prob_multiplier: float = 1.0
+    homogeneous_shelf_life_days: int = 7
 
 
 SCENARIO_SPECS: dict[str, EconomicScenarioSpec] = {
@@ -180,6 +188,8 @@ SCENARIO_SPECS: dict[str, EconomicScenarioSpec] = {
         goodwill_multiplier=0.20,
         velocity_goodwill_boost=1.20,
         state_cost_jitter_std=0.012,
+        shelf_life_multiplier=0.60,
+        perishable_prob_multiplier=1.35,
     ),
     "service_critical_high_penalty": EconomicScenarioSpec(
         name="service_critical_high_penalty",
@@ -195,6 +205,8 @@ SCENARIO_SPECS: dict[str, EconomicScenarioSpec] = {
         goodwill_multiplier=1.45,
         velocity_goodwill_boost=1.50,
         state_cost_jitter_std=0.012,
+        shelf_life_multiplier=1.35,
+        perishable_prob_multiplier=0.85,
     ),
     "high_contrast_portfolio": EconomicScenarioSpec(
         name="high_contrast_portfolio",
@@ -243,6 +255,7 @@ class EconomicScenarioBundle:
     store_budgets_df: pd.DataFrame
     summary_df: pd.DataFrame
     freq: str = "D"
+    include_shelf_life: bool = False
 
     def get_store_budget(self, store_id: str, budget_tightness: float = float("inf")) -> float:
         """
@@ -269,6 +282,7 @@ class EconomicScenarioBundle:
         cycle_time: int | None = None,
         price_is_log1p: bool = False,
         period_col: str = "day",
+        include_shelf_life: bool | None = None,
     ) -> pd.DataFrame:
         """
         Attach this scenario's unit economics and dynamic selling prices onto a panel DataFrame.
@@ -280,6 +294,7 @@ class EconomicScenarioBundle:
             cycle_time=self.cycle_time if cycle_time is None else int(cycle_time),
             price_is_log1p=price_is_log1p,
             period_col=period_col,
+            include_shelf_life=self.include_shelf_life if include_shelf_life is None else bool(include_shelf_life),
         )
 
 
@@ -470,29 +485,35 @@ def summarize_economic_scenario(sku_econ_df: pd.DataFrame) -> pd.DataFrame:
             continue
         cf = g["unconstrained_crit_fractile"].to_numpy(dtype=np.float64)
         p_rate_col = "period_holding_rate" if "period_holding_rate" in g.columns else "daily_holding_rate"
-        rows.append(
-            {
-                "economic_scenario": str(g["economic_scenario"].iloc[0]),
-                "econ_seed": int(g["econ_seed"].iloc[0]),
-                "group_type": group_type,
-                "group_value": group_val,
-                "n_sku_stores": int(len(g)),
-                "sell_price_ref_median": round(float(g["sell_price_ref"].median()), 3),
-                "purchase_cost_median": round(float(g["purchase_cost"].median()), 3),
-                "gross_margin_mean": round(float(g["gross_margin_ref"].mean()), 4),
-                "gross_margin_std": round(float(g["gross_margin_ref"].std(ddof=0)), 4),
-                "period_holding_rate_mean": round(float(g[p_rate_col].mean()), 6),
-                "daily_holding_rate_mean": round(float(g["daily_holding_rate"].mean()), 4),
-                "unit_holding_cost_mean": round(float(g["unit_holding_cost"].mean()), 4),
-                "shortage_penalty_mean": round(float(g["shortage_penalty"].mean()), 4),
-                "crit_fractile_min": round(float(np.min(cf)), 4),
-                "crit_fractile_p05": round(float(np.quantile(cf, 0.05)), 4),
-                "crit_fractile_median": round(float(np.median(cf)), 4),
-                "crit_fractile_mean": round(float(np.mean(cf)), 4),
-                "crit_fractile_p95": round(float(np.quantile(cf, 0.95)), 4),
-                "crit_fractile_max": round(float(np.max(cf)), 4),
-            }
-        )
+        row_dict: dict[str, Any] = {
+            "economic_scenario": str(g["economic_scenario"].iloc[0]),
+            "econ_seed": int(g["econ_seed"].iloc[0]),
+            "group_type": group_type,
+            "group_value": group_val,
+            "n_sku_stores": int(len(g)),
+            "sell_price_ref_median": round(float(g["sell_price_ref"].median()), 3),
+            "purchase_cost_median": round(float(g["purchase_cost"].median()), 3),
+            "gross_margin_mean": round(float(g["gross_margin_ref"].mean()), 4),
+            "gross_margin_std": round(float(g["gross_margin_ref"].std(ddof=0)), 4),
+            "period_holding_rate_mean": round(float(g[p_rate_col].mean()), 6),
+            "daily_holding_rate_mean": round(float(g["daily_holding_rate"].mean()), 4),
+            "unit_holding_cost_mean": round(float(g["unit_holding_cost"].mean()), 4),
+            "shortage_penalty_mean": round(float(g["shortage_penalty"].mean()), 4),
+            "crit_fractile_min": round(float(np.min(cf)), 4),
+            "crit_fractile_p05": round(float(np.quantile(cf, 0.05)), 4),
+            "crit_fractile_median": round(float(np.median(cf)), 4),
+            "crit_fractile_mean": round(float(np.mean(cf)), 4),
+            "crit_fractile_p95": round(float(np.quantile(cf, 0.95)), 4),
+            "crit_fractile_max": round(float(np.max(cf)), 4),
+        }
+        if "shelf_life_periods" in g.columns:
+            sl_p = g["shelf_life_periods"].to_numpy(dtype=np.int64)
+            per_mask = sl_p > 0
+            row_dict["perishable_sku_fraction"] = round(float(np.mean(per_mask)), 4)
+            row_dict["perishable_shelf_life_median"] = (
+                round(float(np.median(sl_p[per_mask])), 2) if np.any(per_mask) else 0.0
+            )
+        rows.append(row_dict)
     return pd.DataFrame(rows)
 
 
@@ -687,6 +708,7 @@ def generate_economic_scenario(
     period_col: str = "day",
     var_col: str = "demand",
     freq: str | TimeGranularity = "D",
+    include_shelf_life: bool = False,
     _precomputed_inputs: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] | None = None,
     *,
     train_end_day: Any = None,
@@ -827,6 +849,65 @@ def generate_economic_scenario(
     sku_table["_sku_holding_rate"] = sku_holding_rate
     sku_table["_sku_goodwill_rate"] = sku_goodwill_rate
 
+    # Generate SKU-consistent synthetic shelf life & expiration disposal recovery using an
+    # isolated sub-seeded RNG so non-perishable draws remain bit-for-bit identical:
+    sl_rng = np.random.default_rng(int(seed) + 1_048_573)
+    sku_sl_days = np.zeros(n_unique_skus, dtype=np.int64)
+    sku_exp_salv_ratio = np.zeros(n_unique_skus, dtype=np.float64)
+    if spec.homogeneous_fractile is not None or homogeneous_fractile is not None:
+        h_sl_days = max(int(cycle_time) + 1, int(spec.homogeneous_shelf_life_days))
+        sku_sl_days[:] = h_sl_days
+        sku_exp_salv_ratio[:] = 0.10
+    elif spec.bimodal_contrast:
+        sl_flagship = sl_rng.random(n_unique_skus) >= 0.50
+        # Non-flagship staples are short-life perishables (3-10d); flagships are 70% durable / 30% long-life (30-55d):
+        flag_perish = sl_rng.random(n_unique_skus) < 0.30
+        short_days = sl_rng.integers(3, 11, size=n_unique_skus, dtype=np.int64)
+        long_days = np.where(flag_perish, sl_rng.integers(30, 56, size=n_unique_skus, dtype=np.int64), 0)
+        sku_sl_days = np.where(sl_flagship, long_days, short_days).astype(np.int64)
+        sku_exp_salv_ratio = np.where(
+            sku_sl_days == 0,
+            1.0 - 1e-6,
+            np.where(
+                sl_flagship,
+                sl_rng.uniform(0.20, 0.40, size=n_unique_skus),
+                sl_rng.uniform(0.00, 0.12, size=n_unique_skus),
+            ),
+        )
+    else:
+        depts_sl = sku_table["dept_id"].to_numpy()
+        for d_name in np.unique(depts_sl):
+            mask = depts_sl == d_name
+            k = int(np.sum(mask))
+            prior = DEFAULT_DEPARTMENT_PRIORS.get(str(d_name), DEFAULT_DEPARTMENT_PRIORS["DEFAULT"])
+            p_prob = float(np.clip(prior.perishable_prob * spec.perishable_prob_multiplier, 0.0, 1.0))
+            if p_prob <= 0.0 or prior.shelf_life_days_high <= 0:
+                sku_sl_days[mask] = 0
+                sku_exp_salv_ratio[mask] = 1.0 - 1e-6
+            else:
+                is_p = sl_rng.random(k) < p_prob
+                lo_d = max(2, int(round(prior.shelf_life_days_low * spec.shelf_life_multiplier)))
+                hi_d = max(lo_d, int(round(prior.shelf_life_days_high * spec.shelf_life_multiplier)))
+                drawn_d = sl_rng.integers(lo_d, hi_d + 1, size=k, dtype=np.int64)
+                # Fast-turning items tolerate the shortest shelf lives; very intermittent SKUs shift toward upper half:
+                interm_shift = np.rint((hi_d - drawn_d) * 0.35 * sku_zrate[mask]).astype(np.int64)
+                drawn_d = np.clip(drawn_d + interm_shift, lo_d, hi_d)
+                sku_sl_days[mask] = np.where(is_p, drawn_d, 0)
+                drawn_salv = sl_rng.uniform(prior.exp_salvage_low, max(prior.exp_salvage_low, prior.exp_salvage_high), size=k)
+                sku_exp_salv_ratio[mask] = np.where(is_p, drawn_salv, 1.0 - 1e-6)
+
+    ppd = gran.periods_per_day if (not gran.is_daily and not gran.is_step) else 1.0
+    min_perish_periods = int(cycle_time) + 1
+    sku_sl_periods = np.where(
+        sku_sl_days > 0,
+        np.maximum(min_perish_periods, np.rint(sku_sl_days.astype(np.float64) * ppd).astype(np.int64)),
+        0,
+    ).astype(np.int64)
+
+    sku_table["_sku_sl_days"] = sku_sl_days
+    sku_table["_sku_sl_periods"] = sku_sl_periods
+    sku_table["_sku_exp_salv_ratio"] = sku_exp_salv_ratio
+
     # State-level logistics cost multiplier (keeps wholesale cost ~99% consistent across stores):
     unique_states = sorted(base_df["state_id"].astype(str).unique())
     if spec.state_cost_jitter_std > 0.0:
@@ -838,7 +919,18 @@ def generate_economic_scenario(
         state_mults = {st: 1.0 for st in unique_states}
 
     econ_df = base_df.merge(
-        sku_table[["item_id", "sku_price_ref", "_sku_margin", "_sku_holding_rate", "_sku_goodwill_rate"]],
+        sku_table[
+            [
+                "item_id",
+                "sku_price_ref",
+                "_sku_margin",
+                "_sku_holding_rate",
+                "_sku_goodwill_rate",
+                "_sku_sl_days",
+                "_sku_sl_periods",
+                "_sku_exp_salv_ratio",
+            ]
+        ],
         on="item_id",
         how="left",
     )
@@ -873,14 +965,33 @@ def generate_economic_scenario(
         daily_h_rate = period_h_rate / rate_scale
 
     unit_hold_cost = purch_cost * period_h_rate
-    salvage_val = np.maximum(0.0, purch_cost - unit_hold_cost * float(cycle_time))
-    salvage_val = np.minimum(salvage_val, purch_cost * (1.0 - 1e-6))
+    cycle_hold_cost = unit_hold_cost * float(cycle_time)
+    carryover_salvage_val = np.maximum(0.0, purch_cost - cycle_hold_cost)
+    carryover_salvage_val = np.minimum(carryover_salvage_val, purch_cost * (1.0 - 1e-6))
+
+    sl_days_col = econ_df["_sku_sl_days"].to_numpy(dtype=np.int64)
+    sl_periods_col = econ_df["_sku_sl_periods"].to_numpy(dtype=np.int64)
+    is_perish_col = sl_periods_col > 0
+    exp_salv_ratio_col = econ_df["_sku_exp_salv_ratio"].to_numpy(dtype=np.float64)
+    exp_salvage_val = np.where(
+        is_perish_col,
+        np.clip(purch_cost * exp_salv_ratio_col, 0.0, purch_cost * 0.90),
+        purch_cost * (1.0 - 1e-6),
+    )
+
+    if include_shelf_life:
+        # Shelf-life-aware mode: perishable items use disposal recovery salvage_value (so pc - sv is
+        # expiration write-off cost c_exp), while non-perishable items set pc - sv ~ 0 so passing
+        # holding_cost = cycle_holding_cost applies h_i * R uniformly without double-counting:
+        salvage_val = exp_salvage_val.copy()
+    else:
+        salvage_val = carryover_salvage_val
 
     goodwill_rate = econ_df["_sku_goodwill_rate"].to_numpy(dtype=np.float64)
     shortage_pen = goodwill_rate * p_ref
 
     cu_ref = (p_ref - purch_cost) + shortage_pen
-    co_ref = purch_cost - salvage_val
+    co_ref = cycle_hold_cost if include_shelf_life else (purch_cost - salvage_val)
     crit_fractile = np.clip(cu_ref / np.maximum(1e-12, cu_ref + co_ref), 0.0, 1.0)
 
     econ_df["gross_margin_ref"] = (p_ref - purch_cost) / p_ref
@@ -888,6 +999,11 @@ def generate_economic_scenario(
     econ_df["period_holding_rate"] = period_h_rate
     econ_df["daily_holding_rate"] = daily_h_rate
     econ_df["unit_holding_cost"] = unit_hold_cost
+    econ_df["cycle_holding_cost"] = cycle_hold_cost
+    econ_df["is_perishable"] = is_perish_col
+    econ_df["shelf_life_days"] = sl_days_col
+    econ_df["shelf_life_periods"] = sl_periods_col
+    econ_df["expiration_salvage_value"] = exp_salvage_val
     econ_df["salvage_value"] = salvage_val
     econ_df["goodwill_penalty_rate"] = goodwill_rate
     econ_df["shortage_penalty"] = shortage_pen
@@ -898,7 +1014,17 @@ def generate_economic_scenario(
     econ_df["econ_seed"] = int(seed)
     econ_df["cycle_time"] = int(cycle_time)
 
-    econ_df = econ_df.drop(columns=["sku_price_ref", "_sku_margin", "_sku_holding_rate", "_sku_goodwill_rate"])
+    econ_df = econ_df.drop(
+        columns=[
+            "sku_price_ref",
+            "_sku_margin",
+            "_sku_holding_rate",
+            "_sku_goodwill_rate",
+            "_sku_sl_days",
+            "_sku_sl_periods",
+            "_sku_exp_salv_ratio",
+        ]
+    )
     validate_economic_dataframe(econ_df)
 
     # 4. Calibrate causal, model-independent store reference budgets across tightness levels:
@@ -935,6 +1061,7 @@ def generate_economic_scenario(
         store_budgets_df=budgets_df,
         summary_df=summary_df,
         freq=gran.freq,
+        include_shelf_life=bool(include_shelf_life),
     )
 
 
@@ -945,6 +1072,7 @@ def attach_dynamic_economics(
     cycle_time: int = 1,
     price_is_log1p: bool = False,
     period_col: str = "day",
+    include_shelf_life: bool = False,
 ) -> pd.DataFrame:
     """
     Join SKU-store unit economics and dynamic ``sell_price`` onto forecast / simulation rows.
@@ -972,6 +1100,11 @@ def attach_dynamic_economics(
             "period_holding_rate",
             "daily_holding_rate",
             "unit_holding_cost",
+            "cycle_holding_cost",
+            "is_perishable",
+            "shelf_life_days",
+            "shelf_life_periods",
+            "expiration_salvage_value",
             "salvage_value",
             "shortage_penalty",
             "unconstrained_crit_fractile",
@@ -1019,15 +1152,22 @@ def attach_dynamic_economics(
     c_arr = out["purchase_cost"].to_numpy(dtype=np.float64)
     h_arr = out["unit_holding_cost"].to_numpy(dtype=np.float64)
     b_arr = out["shortage_penalty"].to_numpy(dtype=np.float64)
+    cyc_h = h_arr * float(cycle_time)
+    out["cycle_holding_cost"] = cyc_h
 
-    # Recompute cycle-adjusted salvage_value = max(0, c - h * R) < c:
-    v_arr = np.maximum(0.0, c_arr - h_arr * float(cycle_time))
-    v_arr = np.minimum(v_arr, c_arr * (1.0 - 1e-6))
+    if include_shelf_life and "expiration_salvage_value" in out.columns:
+        v_arr = np.minimum(out["expiration_salvage_value"].to_numpy(dtype=np.float64), c_arr * (1.0 - 1e-6))
+        co_dyn = cyc_h
+    else:
+        # Recompute cycle-adjusted carry-over salvage_value = max(0, c - h * R) < c:
+        v_arr = np.maximum(0.0, c_arr - cyc_h)
+        v_arr = np.minimum(v_arr, c_arr * (1.0 - 1e-6))
+        co_dyn = c_arr - v_arr
     out["salvage_value"] = v_arr
 
-    # Guard against extreme unseen clearance markdowns where p_t - v + b <= 0:
-    denom = p_arr - v_arr + b_arr
+    # Guard against extreme unseen clearance markdowns where p_t - c + b <= 0:
     num = p_arr - c_arr + b_arr
+    denom = num + co_dyn
     dyn_cf = np.where(
         (num <= 0.0) | (denom <= 0.0),
         0.0,
@@ -1052,6 +1192,7 @@ def generate_economic_scenario_suite(
     period_col: str = "day",
     var_col: str = "demand",
     freq: str | TimeGranularity = "D",
+    include_shelf_life: bool = False,
     *,
     train_end_day: Any = None,
 ) -> dict[tuple[str, int], EconomicScenarioBundle]:
@@ -1089,6 +1230,7 @@ def generate_economic_scenario_suite(
                 period_col=period_col,
                 var_col=var_col,
                 freq=gran,
+                include_shelf_life=include_shelf_life,
                 _precomputed_inputs=precomputed,
             )
     return bundles

@@ -134,6 +134,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "PackedDDLTBundle": "inventory.newsvendor",
     "NewsvendorResult": "inventory.newsvendor",
     "GaussianDemandDistribution": "inventory.newsvendor",
+    "build_perishable_mixture_distribution": "inventory.newsvendor",
     "build_shelf_life_distribution": "inventory.newsvendor",
     "compute_shelf_life_demand": "inventory.newsvendor",
     "solve_constrained_newsvendor": "inventory.newsvendor",

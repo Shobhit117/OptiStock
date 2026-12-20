@@ -130,6 +130,24 @@ Once ODA converges to $\lambda^*$ with $A \tilde{x}(\lambda^*; \eta) \le b$:
 
 ---
 
+### 2.4 Accelerating perishable shelf life in ODA via the economic mixture CDF
+
+For a perishable SKU with protection-window demand $D_i$ and shelf-life demand $D_i^{\text{SL}}$, the penalized marginal optimality condition couples two distinct CDFs:
+
+$$(C_{u,i} + h_i)\,F_{D_i}(x_i) + (c_i - v_i)\,F_{D_i^{\text{SL}}}(x_i) \ge C_{u,i} - \gamma_i(\lambda).$$
+
+Rather than re-evaluating both distributions inside every dual coordinate binary-search step, define positive economic weights $a_i = (C_{u,i} + h_i)_+$ and $b_i = c_i - v_i > 0$ and construct the **economically weighted mixture CDF** ([`build_perishable_mixture_distribution`](../../src/opti_stock/inventory/newsvendor.py)):
+
+$$H_i(x) = \frac{a_i\,F_{D_i}(x) + b_i\,F_{D_i^{\text{SL}}}(x)}{a_i + b_i}.$$
+
+Because $a_i \ge 0, b_i > 0$, $H_i(x)$ is a valid CDF whose random variable $Z_i \sim H_i$ satisfies $(a_i + b_i)\,\mathbb{E}[(x - Z_i)^+] = a_i\,\mathbb{E}[(x - D_i)^+] + b_i\,\mathbb{E}[(x - D_i^{\text{SL}})^+]$. This collapses the perishable newsvendor back into a **single-distribution** critical-fractile problem:
+
+$$x_i^*(\lambda) = H_i^{-1}\!\left(\operatorname{clip}\!\left(\frac{C_{u,i} - \gamma_i(\lambda)}{a_i + b_i},\; 0,\; 1\right)\right), \qquad s_{i,m} = -C_{u,i} + (a_i + b_i)\,H_{i,m}.$$
+
+Inside [`_solve_oda_constrained_numba`](../../src/opti_stock/inventory/newsvendor.py), OptiStock precomputes the truncated mixture marginal-slope table $s_{i,m}$ and its cumulative sum $\sum_{j < m} s_{i,j}$ **once upfront** on $[\underline{x}_i, \min(\overline{x}_i, x_i^{\text{unc}})]$ across all unit-integer, `case_pack`, discrete-convolution, and CLT-Gaussian shelf-life items, turning every inner step query [`_solve_oda_table_item_numba`](../../src/opti_stock/inventory/newsvendor.py) into L1/L2-cached contiguous array reads with zero distribution or `erfc` evaluations during the dual sweeps.
+
+---
+
 ## 3. Convex incremental-delta LP & MILP model (why zero SOS2 constraints are needed)
 
 When constraints have **mixed signs** ($\exists A_{m,i} < 0$, e.g., minimum aggregate spend or portfolio mix ratios) or when exact combinatorial branch-and-cut over coarse `case_pack` multiples is requested (`method="highs"`), OptiStock linearizes $F(x)$ into a sparse HiGHS LP/MILP ([`_build_incremental_pwl_model`](../../src/opti_stock/inventory/newsvendor.py)).
@@ -221,6 +239,7 @@ flowchart TD
 | Certified Remark 1 lower bound | Unregularized weak-duality bound $D(\lambda^*) \le F(x^*)$ | [`_eval_lagrangian_dual_bound_numba`](../../src/opti_stock/inventory/newsvendor.py) (`dual_lower_bound`, `optimality_gap`) |
 | Zero-SOS2 incremental-delta LP/MILP | Marginal buckets $0 \le \delta_{i,k} \le u_{i,k}$ + 2-pass local zoom | [`_build_incremental_pwl_model`](../../src/opti_stock/inventory/newsvendor.py) (`method="highs"`) |
 | Shelf-life demand ($D_i^{\text{SL}}$) | Exact convolution ($L < 30$) vs. CLT Gaussian ($L \ge 30$) | [`build_shelf_life_distribution`](../../src/opti_stock/inventory/newsvendor.py), [`compute_shelf_life_demand`](../../src/opti_stock/inventory/newsvendor.py) |
+| Perishable economic mixture CDF ($H_i$) | $H_i = \frac{(C_{u,i}+h_i)F_{D_i} + (c_i-v_i)F_{D_i^{\text{SL}}}}{C_{u,i}+h_i+c_i-v_i}$ + upfront slope table | [`build_perishable_mixture_distribution`](../../src/opti_stock/inventory/newsvendor.py), [`_solve_oda_table_item_numba`](../../src/opti_stock/inventory/newsvendor.py) |
 | Single-budget parallel panel sweeps | CSR-packed PMFs + `prange(T)` 1D bisection | [`PackedDDLTBundle`](../../src/opti_stock/inventory/newsvendor.py), [`solve_packed_newsvendor_matrix`](../../src/opti_stock/inventory/newsvendor.py) |
 
 ---

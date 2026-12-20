@@ -263,3 +263,89 @@ def test_dynamic_prices_clearance_guard_and_accrual_cost_simulation():
         summ["total_revenue"] - summ["total_cogs_sold"] - summ["total_holding_cost"] - summ["total_shortage_cost"],
         atol=0.05,
     )
+
+
+def test_synthetic_shelf_life_generation_and_end_to_end_perishable_simulation():
+    from opti_stock import NewsvendorPolicy
+
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=321)
+
+    suite_sl = generate_economic_scenario_suite(
+        sales_df=sales_df,
+        prices_df=prices_df,
+        scenarios=ECONOMIC_SCENARIOS,
+        seeds=[42, 43, 44],
+        train_end_day=70,
+        cycle_time=1,
+        include_shelf_life=True,
+    )
+
+    for scen in ECONOMIC_SCENARIOS:
+        b = suite_sl[(scen, 42)]
+        assert b.include_shelf_life is True
+        df_ec = b.sku_economics_df
+        info = validate_economic_dataframe(df_ec)
+        assert info["valid"] is True
+        for col in (
+            "is_perishable",
+            "shelf_life_days",
+            "shelf_life_periods",
+            "expiration_salvage_value",
+            "cycle_holding_cost",
+        ):
+            assert col in df_ec.columns
+
+        # Physical shelf life is consistent across stores for the same item_id:
+        per_item_nunique = df_ec.groupby("item_id")["shelf_life_periods"].nunique()
+        assert int(per_item_nunique.max()) == 1
+
+        # Durable departments (HOUSEHOLD_2, HOBBIES_1) have shelf_life_periods == 0 in realistic scenarios:
+        if scen != "homogeneous_control" and scen != "high_contrast_portfolio":
+            dur = df_ec[df_ec["dept_id"].isin(["HOUSEHOLD_2", "HOBBIES_1"])]
+            assert np.all(dur["shelf_life_periods"].to_numpy() == 0)
+            assert not np.any(dur["is_perishable"].to_numpy())
+
+        # Perishable rows satisfy shelf_life_periods >= cycle_time + 1 and low disposal salvage < purchase_cost:
+        per_rows = df_ec[df_ec["is_perishable"]]
+        if not per_rows.empty:
+            assert np.all(per_rows["shelf_life_periods"].to_numpy() >= 2)
+            assert np.all(per_rows["salvage_value"].to_numpy() < 0.90 * per_rows["purchase_cost"].to_numpy())
+
+    # Scenario ordering across pooled seeds: perishable_high_holding has strictly shorter shelf life than service_critical:
+    ec_per = pd.concat([suite_sl[("perishable_high_holding", s)].sku_economics_df for s in (42, 43, 44)], ignore_index=True)
+    ec_srv = pd.concat([suite_sl[("service_critical_high_penalty", s)].sku_economics_df for s in (42, 43, 44)], ignore_index=True)
+    f_per = ec_per[ec_per["is_perishable"]]["shelf_life_days"].median()
+    f_srv = ec_srv[ec_srv["is_perishable"]]["shelf_life_days"].median()
+    assert f_per < f_srv
+
+    # End-to-end panel attachment + NewsvendorPolicy(shelf_life="shelf_life_periods") + FIFO simulation:
+    b_real = suite_sl[("perishable_high_holding", 42)]
+    eval_df = sales_df[sales_df["day"] > 70].rename(columns={"demand": "target_t_plus_0"}).copy()
+    panel = b_real.attach_to_panel(eval_df, prices_df=prices_df)
+    panel["demand_distribution"] = [
+        DiscreteDistribution.from_parametric("poisson", (3.5, 0)) for _ in range(len(panel))
+    ]
+    panel["best_fit"] = "poisson"
+    panel["distr_param_0"] = 2.0
+    panel["distr_param_1"] = 0.0
+
+    tight_budgets = {st: b_real.get_store_budget(st, 0.75) for st in ("CA_1", "TX_1")}
+    pol_sl = NewsvendorPolicy(
+        budget=tight_budgets,
+        shelf_life="shelf_life_periods",
+        holding_cost="cycle_holding_cost",
+        opt_method="highs",
+    )
+    sim_sl = simulate_inventory(
+        panel,
+        lead_time=1,
+        cycle_time=1,
+        policy=pol_sl,
+        shelf_life="shelf_life_periods",
+        group_cols=["store_id", "day"],
+    )
+    assert "expired" in sim_sl.trajectory_df.columns
+    assert "spoilage_cost" in sim_sl.trajectory_df.columns
+    for (st, _d), grp in sim_sl.trajectory_df.groupby(["store_id", "day"], observed=True):
+        spend_t = float(np.sum(grp["target_inventory"].to_numpy() * grp["purchase_cost"].to_numpy()))
+        assert spend_t <= tight_budgets[st] + 1e-6
