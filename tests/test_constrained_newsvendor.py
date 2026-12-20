@@ -5,6 +5,7 @@ import pandas as pd
 import pytest
 
 from opti_stock import (
+    ECONOMIC_SCENARIOS,
     ContinuousQuantileDistribution,
     DiscreteDistribution,
     GaussianDemandDistribution,
@@ -12,9 +13,11 @@ from opti_stock import (
     NewsvendorResult,
     build_shelf_life_distribution,
     compute_shelf_life_demand,
+    generate_economic_scenario_suite,
     resolve_target_inventory,
     simulate_inventory,
     solve_constrained_newsvendor,
+    solve_constrained_newsvendor_kings,
     solve_multi_product_newsvendor,
 )
 
@@ -383,3 +386,287 @@ def test_newsvendor_policy_and_simulation_end_to_end_integration():
     assert "pipeline_value" in traj.columns
     for q in traj["order_placed"].to_numpy():
         assert q == 0 or (q >= 6 and q % 6 == 0)
+
+
+def test_discrete_cdf_oda_matches_highs_milp_and_certifies_duality_gap():
+    rng = np.random.default_rng(123)
+    n_skus = 30
+    dists = []
+    for i in range(n_skus):
+        kind = i % 4
+        if kind == 0:
+            dists.append(DiscreteDistribution.from_parametric("poisson", (float(rng.uniform(2.0, 18.0)), 0)))
+        elif kind == 1:
+            dists.append(DiscreteDistribution.from_parametric("nbinom", (float(rng.uniform(2.0, 8.0)), 0.35, 0)))
+        elif kind == 2:
+            dists.append(DiscreteDistribution.from_parametric("hurdle_poisson", (0.55, float(rng.uniform(1.5, 9.0)), 0)))
+        else:
+            dists.append(DiscreteDistribution.from_parametric("hurdle_nbinom", (0.45, 3.0, 0.4, 0)))
+
+    pc = rng.uniform(4.0, 15.0, size=n_skus)
+    sp = pc * rng.uniform(1.35, 2.20, size=n_skus)
+    sh = pc * rng.uniform(0.10, 0.50, size=n_skus)
+    sv = pc * rng.uniform(0.05, 0.25, size=n_skus)
+    vol = rng.uniform(0.5, 3.0, size=n_skus)
+    wt = rng.uniform(1.0, 5.0, size=n_skus)
+    dept_a_mask = (np.arange(n_skus) < n_skus // 2).astype(float)
+
+    # 4 simultaneous constraints: store budget, shelf volume, cold weight, and dept-A sub-budget:
+    A = np.vstack([pc, vol, wt, pc * dept_a_mask])
+    res_unc = solve_constrained_newsvendor(dists, sp, pc, sh, sv)
+    unc_usage = A @ res_unc.x
+    b = unc_usage * np.array([0.72, 0.78, 0.85, 0.68])
+    x_min = np.where(np.arange(n_skus) % 5 == 0, 2, 0)
+
+    for r_mode in ("ceil", "round"):
+        res_oda = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, quantile_rounding=r_mode, method="oda"
+        )
+        res_highs = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A, b=b, x_min=x_min, quantile_rounding=r_mode, method="highs"
+        )
+        assert res_oda.is_feasible and res_highs.is_feasible
+        assert res_oda.method_used == "oda"
+        assert res_oda.x.dtype == np.int64
+        assert np.all(res_oda.x >= x_min)
+        assert np.all(A @ res_oda.x <= b + 1e-6)
+        assert res_oda.dual_lower_bound <= res_oda.expected_cost + 1e-7
+        assert res_oda.dual_lower_bound <= res_highs.expected_cost + 1e-7
+        assert 0.0 <= res_oda.optimality_gap < 0.01
+        rel_diff = abs(res_oda.expected_cost - res_highs.expected_cost) / max(1.0, abs(res_highs.expected_cost))
+        assert rel_diff < 0.005
+
+
+def test_multi_constraint_kings_and_forecast_kings_standalone_and_policy():
+    mu_ddlt = np.array([14.0, 8.5, 22.0, 5.0, 11.0])
+    sigma_king = np.array([3.8, 2.5, 5.2, 1.9, 3.1])
+    sp = np.array([24.0, 18.0, 30.0, 14.0, 21.0])
+    pc = np.array([10.0, 8.0, 12.0, 6.0, 9.0])
+    sh = np.array([3.0, 2.0, 5.0, 1.5, 2.5])
+    sv = np.array([2.0, 1.0, 2.5, 0.5, 1.5])
+    vol = np.array([1.5, 1.0, 2.2, 0.8, 1.4])
+    A = np.vstack([pc, vol])
+    b = np.array([480.0, 68.0])
+
+    # 1. Continuous Gaussian ODA vs HiGHS LP (exact strong duality):
+    res_cont_oda = solve_constrained_newsvendor_kings(
+        mu_ddlt, sigma_king, sp, pc, sh, sv, A=A, b=b, x_min=2.0, rounding="none", method="oda"
+    )
+    res_cont_highs = solve_constrained_newsvendor_kings(
+        mu_ddlt, sigma_king, sp, pc, sh, sv, A=A, b=b, x_min=2.0, rounding="none", method="highs"
+    )
+    assert res_cont_oda.is_feasible and res_cont_oda.x.dtype == np.float64
+    assert res_cont_oda.optimality_gap < 1e-3
+    np.testing.assert_allclose(res_cont_oda.expected_cost, res_cont_highs.expected_cost, rtol=2e-3)
+
+    # 2. Integer & case-pack Gaussian King's ODA vs HiGHS MILP:
+    res_int_oda = solve_constrained_newsvendor_kings(
+        mu_ddlt, sigma_king, sp, pc, sh, sv, A=A, b=b, x_min=[4, 2, 6, 2, 2], case_pack=2, rounding="round", method="oda"
+    )
+    res_int_highs = solve_constrained_newsvendor_kings(
+        mu_ddlt, sigma_king, sp, pc, sh, sv, A=A, b=b, x_min=[4, 2, 6, 2, 2], case_pack=2, rounding="round", method="highs"
+    )
+    assert res_int_oda.is_feasible and res_int_oda.x.dtype == np.int64
+    assert np.all(res_int_oda.x % 2 == 0)
+    assert np.all(A @ res_int_oda.x <= b + 1e-6)
+    np.testing.assert_allclose(res_int_oda.expected_cost, res_int_highs.expected_cost, rtol=5e-3)
+
+    # 3. End-to-end NewsvendorPolicy(solver="kings" | "forecast_kings") with multi-constraints & shelf_life:
+    rng = np.random.default_rng(7)
+    hist_rows = []
+    panel_rows = []
+    for item_idx, (m_i, p_i, c_i, v_i) in enumerate([(6.0, 20.0, 8.0, 1.5), (3.5, 16.0, 6.5, 1.0), (9.0, 26.0, 10.0, 2.0)]):
+        sku = f"SKU_{item_idx}"
+        for d in range(1, 45):
+            dem = int(rng.poisson(m_i))
+            hist_rows.append({"store_id": "S1", "item_id": sku, "day": d, "demand": dem})
+            if d >= 41:
+                panel_rows.append(
+                    {
+                        "store_id": "S1",
+                        "item_id": sku,
+                        "day": d,
+                        "target_t_plus_0": dem,
+                        "target_t_plus_0_mu": m_i,
+                        "target_t_plus_1_mu": m_i * 1.05,
+                        "target_t_plus_2_mu": m_i * 0.95,
+                        "sell_price": p_i,
+                        "purchase_cost": c_i,
+                        "shortage_penalty": 2.5,
+                        "salvage_value": 1.0,
+                        "unit_volume": v_i,
+                        "shelf_life_days": 4 if item_idx == 0 else 0,
+                    }
+                )
+    hist_df = pd.DataFrame(hist_rows)
+    panel_df = pd.DataFrame(panel_rows)
+
+    for solver_name in ("kings", "forecast_kings"):
+        pol = NewsvendorPolicy(
+            solver=solver_name,
+            budget=240.0,
+            constraints={"unit_volume": 42.0},
+            x_min=2,
+            case_pack=2,
+            shelf_life="shelf_life_days",
+            holding_cost=0.1,
+            window=28,
+            opt_method="oda",
+        )
+        res_df = resolve_target_inventory(
+            panel_df,
+            policy=pol,
+            lead_time=1,
+            cycle_time=1,
+            history=hist_df,
+            ts_id_cols=["store_id", "item_id"],
+            group_cols=["store_id", "day"],
+        )
+        for (_s, _d), grp in res_df.groupby(["store_id", "day"]):
+            q_g = grp["target_inventory"].to_numpy()
+            assert q_g.dtype == np.int64
+            assert np.all(q_g >= 2)
+            assert np.all(q_g % 2 == 0)
+            assert float(np.sum(q_g * grp["purchase_cost"].to_numpy())) <= 240.0 + 1e-6
+            assert float(np.sum(q_g * grp["unit_volume"].to_numpy())) <= 42.0 + 1e-6
+
+
+def test_oda_vs_highs_milp_synthetic_economic_scenarios_no_shelf_life():
+    """
+    Compare pure Numba ODA (Lagrangian relaxation + coordinate 1D binary search) against
+    the zero-SOS2 incremental-delta HiGHS LP/MILP across all 5 synthetic economic scenarios
+    without shelf life (smooth, erratic, intermittent, and lumpy discrete demand regimes).
+    """
+    rng = np.random.default_rng(2026)
+    n_skus = 28
+    n_days = 60
+    days = np.arange(1, n_days + 1)
+    depts = [
+        ("FOODS_1", "FOODS"),
+        ("FOODS_2", "FOODS"),
+        ("FOODS_3", "FOODS"),
+        ("HOUSEHOLD_1", "HOUSEHOLD"),
+        ("HOUSEHOLD_2", "HOUSEHOLD"),
+        ("HOBBIES_1", "HOBBIES"),
+        ("HOBBIES_2", "HOBBIES"),
+    ]
+
+    sales_rows, price_rows, dists, sku_order = [], [], [], []
+    for i in range(n_skus):
+        dept_id, cat_id = depts[i % len(depts)]
+        regime = i % 4
+        base_price = round(float(rng.uniform(2.0, 24.0)), 2)
+        if regime == 0:
+            mu = float(rng.uniform(4.0, 16.0))
+            dem = rng.poisson(mu, size=n_days)
+            dists.append(DiscreteDistribution.from_parametric("poisson", (2.0 * mu, 0)))
+        elif regime == 1:
+            r_nb = float(rng.uniform(2.0, 5.0))
+            p_nb = float(rng.uniform(0.25, 0.45))
+            dem = rng.negative_binomial(r_nb, p_nb, size=n_days)
+            dists.append(DiscreteDistribution.from_parametric("nbinom", (2.0 * r_nb, p_nb, 0)))
+        elif regime == 2:
+            pi_h = float(rng.uniform(0.20, 0.45))
+            lam_h = float(rng.uniform(1.5, 3.5))
+            dem = rng.binomial(1, pi_h, size=n_days) * np.maximum(1, rng.poisson(lam_h, size=n_days))
+            dists.append(DiscreteDistribution.from_parametric("hurdle_poisson", (min(0.92, 1.8 * pi_h), 1.6 * lam_h, 0)))
+        else:
+            pi_h = float(rng.uniform(0.18, 0.40))
+            dem = rng.binomial(1, pi_h, size=n_days) * np.maximum(1, rng.negative_binomial(2, 0.35, size=n_days))
+            dists.append(DiscreteDistribution.from_parametric("hurdle_nbinom", (min(0.90, 1.8 * pi_h), 2.5, 0.35, 0)))
+
+        sku_id = f"{dept_id}_{i:04d}"
+        sku_order.append(sku_id)
+        sales_rows.append(
+            pd.DataFrame(
+                {
+                    "store_id": "CA_1",
+                    "state_id": "CA",
+                    "item_id": sku_id,
+                    "dept_id": dept_id,
+                    "cat_id": cat_id,
+                    "day": days,
+                    "demand": dem,
+                }
+            )
+        )
+        price_rows.append(pd.DataFrame({"store_id": "CA_1", "item_id": sku_id, "day": days, "sell_price": base_price}))
+
+    suite = generate_economic_scenario_suite(
+        sales_df=pd.concat(sales_rows, ignore_index=True),
+        prices_df=pd.concat(price_rows, ignore_index=True),
+        scenarios=ECONOMIC_SCENARIOS,
+        seeds=[42],
+        train_end_day=45,
+        cycle_time=1,
+        lead_time=1,
+    )
+
+    vol = rng.uniform(0.5, 3.0, size=n_skus)
+    wt = rng.uniform(1.0, 5.0, size=n_skus)
+    xmin_arr = np.where(np.arange(n_skus) % 7 == 0, 2, 0)
+    packs = np.array([1, 2, 4, 6])[np.arange(n_skus) % 4]
+
+    for scen in ECONOMIC_SCENARIOS:
+        econ = suite[(scen, 42)].sku_economics_df.set_index("item_id").loc[sku_order].reset_index()
+        sp = econ["sell_price_ref"].to_numpy()
+        pc = econ["purchase_cost"].to_numpy()
+        sh = econ["shortage_penalty"].to_numpy()
+        sv = econ["salvage_value"].to_numpy()
+        foods_mask = (econ["cat_id"] == "FOODS").to_numpy(dtype=float)
+
+        x_unc = solve_constrained_newsvendor(dists, sp, pc, sh, sv).x
+        A_4 = np.vstack([pc, vol, wt, pc * foods_mask])
+        u_4 = A_4 @ x_unc
+        b_3 = u_4[:3] * np.array([0.74, 0.78, 0.82])
+        b_4 = u_4 * np.array([0.74, 0.78, 0.82, 0.68])
+
+        # 1. Continuous LP relaxation over discrete CDFs (strong duality -> exact objective match):
+        r_cont_oda = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A_4[:3], b=b_3, quantile_rounding="none", method="oda"
+        )
+        r_cont_hi = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A_4[:3], b=b_3, quantile_rounding="none", method="highs"
+        )
+        assert r_cont_oda.is_feasible and r_cont_hi.is_feasible
+        np.testing.assert_allclose(r_cont_oda.expected_cost, r_cont_hi.expected_cost, rtol=1e-4)
+        np.testing.assert_allclose(r_cont_oda.dual_variables, r_cont_hi.dual_variables, atol=2e-3, rtol=2e-2)
+
+        # 2. Unit-integer multi-constraint (ceil, round, and collinear sub-budget + x_min):
+        for A_c, b_c, xm_c, r_mode in [
+            (A_4[:1], b_3[:1], None, "ceil"),
+            (A_4[:3], b_3, None, "ceil"),
+            (A_4[:3], b_3, None, "round"),
+            (A_4, b_4, xmin_arr, "ceil"),
+        ]:
+            r_oda = solve_constrained_newsvendor(
+                dists, sp, pc, sh, sv, A=A_c, b=b_c, x_min=xm_c, quantile_rounding=r_mode, method="oda"
+            )
+            r_hi = solve_constrained_newsvendor(
+                dists, sp, pc, sh, sv, A=A_c, b=b_c, x_min=xm_c, quantile_rounding=r_mode, method="highs"
+            )
+            assert r_oda.is_feasible and r_hi.is_feasible
+            assert r_oda.x.dtype == np.int64 and r_hi.x.dtype == np.int64
+            assert np.all(A_c @ r_oda.x <= b_c + 1e-6)
+            assert np.all(A_c @ r_hi.x <= b_c + 1e-6)
+            if xm_c is not None:
+                assert np.all(r_oda.x >= xm_c) and np.all(r_hi.x >= xm_c)
+            if r_mode == "ceil":
+                assert r_oda.dual_lower_bound <= min(r_oda.expected_cost, r_hi.expected_cost) + 1e-6
+            rel_gap = abs(r_oda.expected_cost - r_hi.expected_cost) / max(1.0, abs(r_hi.expected_cost))
+            assert rel_gap < 0.003
+
+        # 3. Heterogeneous case-pack lattice + x_min:
+        min_pack_lhs = A_4[:3] @ (np.ceil(xmin_arr / packs) * packs)
+        b_pack = np.maximum(b_3, min_pack_lhs * 1.35)
+        r_cp_oda = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A_4[:3], b=b_pack, x_min=xmin_arr, case_pack=packs, method="oda"
+        )
+        r_cp_hi = solve_constrained_newsvendor(
+            dists, sp, pc, sh, sv, A=A_4[:3], b=b_pack, x_min=xmin_arr, case_pack=packs, method="highs"
+        )
+        assert r_cp_oda.is_feasible and r_cp_hi.is_feasible
+        assert np.all(r_cp_oda.x % packs == 0) and np.all(r_cp_hi.x % packs == 0)
+        assert np.all(A_4[:3] @ r_cp_oda.x <= b_pack + 1e-6)
+        rel_cp_gap = abs(r_cp_oda.expected_cost - r_cp_hi.expected_cost) / max(1.0, abs(r_cp_hi.expected_cost))
+        assert rel_cp_gap < 0.015

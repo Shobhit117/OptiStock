@@ -58,7 +58,7 @@ OptiStock/
 │   └── inventory/
 │       ├── __init__.py
 │       ├── economics.py             # Synthetic unit economics, 5 scenarios, causal store budgets
-│       ├── newsvendor.py            # Multi-product Lagrangian newsvendor (DDLT & King's, Numba solvers)
+│       ├── newsvendor.py            # Single-location multi-product, multi-constraint newsvendor (ODA & HiGHS MILP)
 │       └── simulation.py            # InventorySimulator, policies (quantile/kings/forecast_kings/newsvendor), KPIs
 ├── scripts/                         # M5 data prep, pipeline & experiment runners
 ├── notebooks/                       # Colab notebook for full M5 benchmark
@@ -100,7 +100,7 @@ flowchart TD
 
     subgraph L4["4. Evaluation, Optimization & Simulation (evaluation/, inventory/)"]
         Dist --> Calib["evaluate_ddlt_calibration (PIT, Coverage, CRPS)"]
-        Dist --> NV["solve_multi_product_newsvendor (Lagrangian Bisection)"]
+        Dist --> NV["solve_constrained_newsvendor (Numba ODA & Zero-SOS2 HiGHS MILP)"]
         Dist & XGBM --> Pol["resolve_target_inventory (quantile / kings / forecast_kings / newsvendor)"]
         NV & Pol --> Sim["InventorySimulator (Numba Parallel Trajectory + MC)"]
         Sim --> KPIs["InventorySimulationResult (Fill Rate, Stock, Accrual Cost, P&L)"]
@@ -181,7 +181,7 @@ from opti_stock.inventory import generate_economic_scenario
 | [`evaluation/forecast_evaluation.py`](../../src/opti_stock/evaluation/forecast_evaluation.py) | `PanelSection`, `build_panel_sections`, `M5Section`, `build_m5_sections`, `populate_model_quantiles`, `evaluate_quantile_wmape`, `evaluate_forecast_pit`, `evaluate_wspl` | Rolling-origin section builder, multi-quantile WMAPE, non-randomized discrete PIT, and M5 WSPL. |
 | [`evaluation/ddlt_calibration.py`](../../src/opti_stock/evaluation/ddlt_calibration.py) | `evaluate_ddlt_calibration`, `DDLTCalibrationResult` | Decision-level DDLT PIT, service-level coverage, dispersion ratio, pinball loss, and CRPS. |
 | [`inventory/economics.py`](../../src/opti_stock/inventory/economics.py) | `ECONOMIC_SCENARIOS`, `generate_economic_scenario`, `generate_economic_scenario_suite`, `attach_dynamic_economics`, `validate_economic_dataframe` | Causal hierarchical retail unit economics and scale-free working-capital store budgets. |
-| [`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py) | `PackedDDLTBundle`, `solve_multi_product_newsvendor`, `solve_multi_product_newsvendor_kings`, `solve_packed_newsvendor_matrix`, `solve_kings_newsvendor_matrix` | Budget-constrained multi-product newsvendor solvers via Numba Lagrangian bisection. |
+| [`inventory/newsvendor.py`](../../src/opti_stock/inventory/newsvendor.py) | `NewsvendorResult`, `GaussianDemandDistribution`, `PackedDDLTBundle`, `solve_constrained_newsvendor`, `solve_constrained_newsvendor_kings`, `solve_multi_product_newsvendor`, `solve_multi_product_newsvendor_kings`, `solve_packed_newsvendor_matrix`, `solve_kings_newsvendor_matrix`, `build_shelf_life_distribution`, `compute_shelf_life_demand` | Single-location multi-product, multi-constraint newsvendor solvers (compiled Numba ODA coordinate 1D binary search + zero-SOS2 HiGHS LP/MILP + shelf-life perishability). |
 | [`inventory/simulation.py`](../../src/opti_stock/inventory/simulation.py) | `InventorySimulator`, `simulate_inventory`, `resolve_target_inventory`, `compute_kings_target_inventory`, `compute_forecast_kings_target_inventory`, `compute_simulation_kpis`, `REGIME_ADAPTIVE_ROUNDING` | Multi-period inventory simulator with Numba-parallel trajectories, Monte Carlo bands, warm-up, and operational + financial KPIs. |
 
 ---

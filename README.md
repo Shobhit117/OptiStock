@@ -121,7 +121,7 @@ Continue with the [5-minute quick-start tutorial](docs/tutorials/01-quickstart.m
 | 🧠 [Core concepts](docs/concepts.md) | The pipeline, data contracts, horizons, distributions, glossary |
 | 🎓 [Tutorials](docs/tutorials/README.md) | 12 hands-on, step-by-step tutorials with learning paths |
 | 📚 [Guides](docs/index.md#guides) | Architecture, feature engineering, models, evaluation, inventory, performance, scripts |
-| 📐 [Theory](docs/index.md#theory) | Inventory math, synthetic economics, GLM-tree design note, [slides (PDF)](docs/slides/prob_forecasting_main.pdf) |
+| 📐 [Theory](docs/index.md#theory) | Inventory math, multi-constraint newsvendor (Lagrangian & MILP), synthetic economics, GLM-tree note, [slides (PDF)](docs/slides/prob_forecasting_main.pdf) |
 | 📊 [Experiments](docs/EXPERIMENTS.md) | Every benchmark on M5, headline results and exact reproduction commands |
 
 Start at the **[documentation home](docs/index.md)**.

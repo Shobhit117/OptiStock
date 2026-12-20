@@ -31,7 +31,7 @@ flowchart LR
 1. **Panel & features (`DiscreteTimeSeries`)** — turns raw sales history plus calendars, prices, and promotions into a balanced, leak-free panel with lags, rolling stats, multi-horizon targets, and pluggable feature blocks.
 2. **Probabilistic forecasting (`ProbabilisticForecaster`)** — predicts a full probability distribution for each future horizon (either parametric count parameters or a quantile grid), not just a point estimate.
 3. **Uncertainty propagation (`DDLTCalculator` / `compute_lead_time_demand`)** — convolves the horizon distributions over a stochastic supplier lead time $L$ plus a deterministic review period $R$ to produce the exact **Demand During Lead Time (DDLT)** distribution.
-4. **Target-inventory policy (`resolve_target_inventory`)** — converts DDLT distributions (or forecast means + historical variance) into integer order-up-to levels $S_{i,t}$ via a service-level quantile, King's formula, hybrid forecast-King's, or a budget-constrained multi-product newsvendor solver.
+4. **Target-inventory policy (`resolve_target_inventory`)** — converts DDLT distributions (or forecast means + historical variance) into order-up-to levels $S_{i,t}$ via a service-level quantile, King's formula, hybrid forecast-King's, or a single-location multi-constraint multi-product newsvendor solver (`NewsvendorPolicy` / `solve_constrained_newsvendor`).
 5. **Multi-period simulation (`InventorySimulator` / `simulate_inventory`)** — replays daily/periodic replenishment physics with stochastic lead times, lost sales or backorders, warm-up burn-in, and optional Monte Carlo bands to measure operational and financial KPIs.
 
 ---
@@ -84,10 +84,11 @@ Covariates whose future values are known at decision time — such as calendar d
 
 Every forecast distribution implements the abstract [`PredictiveDistribution`](../src/opti_stock/distributions/discrete.py) interface with `mean`, `variance`, `std`, `quantile`, `cdf_at`, `crps`, and `sample`.
 
-Two concrete implementations are provided:
+Three concrete implementations are provided:
 
 - **[`DiscreteDistribution`](../src/opti_stock/distributions/discrete.py)** — represents a PMF over an integer grid `min + k * bin_size`. Supports exact discrete convolution (`+`), i.i.d. random sums (`N @ X`), non-identical random sums (`N.random_sum([X_1, X_2, ...])`), shifting (`shift`), bin merging/splitting, parametric construction (`from_parametric`), empirical/best-fit construction (`from_data`), and plotting.
 - **[`ContinuousQuantileDistribution`](../src/opti_stock/distributions/quantile.py)** — a piecewise-linear continuous quantile function built from `(quantiles, values)`. Converts to a `DiscreteDistribution` via `.to_discrete()` (or in bulk via `quantiles_to_distribution` / Numba kernels).
+- **[`GaussianDemandDistribution`](../src/opti_stock/inventory/newsvendor.py)** — zero-rectified Gaussian distribution $D_+ = \max(0, \mathcal{N}(\mu, \sigma^2))$ with closed-form mean, variance, expected excess $\mathbb{E}[(x - D_+)^+]$, and censored-Gaussian CRPS, used for CLT shelf-life demand ($L \ge 30$) and multi-constraint King's newsvendor optimization.
 
 ---
 

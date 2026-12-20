@@ -91,6 +91,9 @@ To align the single-cycle newsvendor with multi-period retail carry-over (where 
 
 $$v_i = \max(0,\; c_i - h_i R) \implies \alpha_i(k) = \operatorname{clip}\!\left(\frac{(p_i - c_i + b_i) - k\,c_i}{(p_i - c_i + b_i) + h_i R},\; 0,\; 1\right)$$
 
+> [!TIP]
+> **General Multi-Constraint & Perishable Extension**: When multiple linear resource constraints $A x \le b$ (budget, shelf volume, cold-storage weight), Type-1 MOQ bounds $x_{\min} \le x \le x_{\max}$, `case_pack` multiples, or finite `shelf_life` perishability ($D_i^{\text{SL}}$) are present, see **[Multi-Product, Multi-Constraint Newsvendor Optimization](constrained-newsvendor.md)** for the full Lagrangian dual decomposition, zero-SOS2 incremental-delta LP/MILP formulation, and hybrid Numba + HiGHS solution pipeline (`solve_constrained_newsvendor`).
+
 ---
 
 ## 6. Multi-period accrual operational cost

@@ -137,6 +137,7 @@ _LAZY_EXPORTS: dict[str, str] = {
     "build_shelf_life_distribution": "inventory.newsvendor",
     "compute_shelf_life_demand": "inventory.newsvendor",
     "solve_constrained_newsvendor": "inventory.newsvendor",
+    "solve_constrained_newsvendor_kings": "inventory.newsvendor",
     "solve_multi_product_newsvendor": "inventory.newsvendor",
     "solve_multi_product_newsvendor_kings": "inventory.newsvendor",
     "solve_packed_newsvendor_matrix": "inventory.newsvendor",

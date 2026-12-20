@@ -290,8 +290,9 @@ class NewsvendorPolicy(ReplenishmentPolicy):
         is used instead of ``L``-fold discrete convolution.
     holding_cost : float | str | Sequence[float] | np.ndarray | None, default None
         Optional per-unit carry-over holding cost ``h_i >= 0``.
-    opt_method : {"auto", "lagrangian", "highs"}, default "auto"
-        Optimization backend for `solver="exact"`.
+    opt_method : {"auto", "oda", "highs", "lagrangian"}, default "auto"
+        Optimization backend (`"oda"` runs Perakis et al. Optimal Distribution Algorithm via
+        Numba 1D coordinate binary searches; `"lagrangian"` is accepted as an alias).
     polish_discrete : bool, default True
         Whether to greedily pack remaining discrete capacity slack when generalized constraints are used.
     raise_on_infeasible : bool, default True
@@ -345,9 +346,10 @@ class NewsvendorPolicy(ReplenishmentPolicy):
                 f"Unsupported NewsvendorPolicy rounding {self.rounding!r}. Choose from 'auto', 'ceil', 'round', 'none'."
             )
         om = self.opt_method.strip().lower()
-        if om not in ("auto", "lagrangian", "highs"):
+        if om not in ("auto", "oda", "lagrangian", "highs"):
             raise ValueError(
-                f"Unsupported NewsvendorPolicy opt_method {self.opt_method!r}. Choose from 'auto', 'lagrangian', 'highs'."
+                f"Unsupported NewsvendorPolicy opt_method {self.opt_method!r}. "
+                "Choose from 'auto', 'oda', 'highs', or 'lagrangian'."
             )
         if (self.A is None) != (self.b is None):
             raise ValueError("Both 'A' and 'b' must be provided together on NewsvendorPolicy.")
@@ -365,11 +367,11 @@ class NewsvendorPolicy(ReplenishmentPolicy):
         s_norm = self.solver.strip().lower()
         default_int = "ceil" if s_norm == "exact" else "round"
         eff_round = str(_effective_rounding(self.rounding, context.quantity_dtype, default_int_mode=default_int))
+        eff_opt_method = self.opt_method.strip().lower()
+        m_low = self.method.strip().lower()
+        if eff_opt_method == "auto" and m_low in ("auto", "oda", "lagrangian", "highs"):
+            eff_opt_method = m_low
         if s_norm == "exact":
-            eff_opt_method = self.opt_method.strip().lower()
-            m_low = self.method.strip().lower()
-            if eff_opt_method == "auto" and m_low in ("auto", "lagrangian", "highs"):
-                eff_opt_method = m_low
             return _resolve_newsvendor_exact(
                 out,
                 budget=float("inf") if self.budget is None else self.budget,
@@ -403,6 +405,19 @@ class NewsvendorPolicy(ReplenishmentPolicy):
             forecast_suffix=self.forecast_suffix,
             seasonal_period=self.seasonal_period,
             context=context,
+            constraints=self.constraints,
+            A=self.A,
+            b=self.b,
+            x_min=self.x_min,
+            x_max=self.x_max,
+            case_pack=self.case_pack,
+            shelf_life=self.shelf_life,
+            shelf_life_dist_col=self.shelf_life_dist_col,
+            clt_threshold=int(self.clt_threshold),
+            holding_cost=self.holding_cost,
+            opt_method=eff_opt_method,
+            polish_discrete=self.polish_discrete,
+            raise_on_infeasible=self.raise_on_infeasible,
         )
 
 

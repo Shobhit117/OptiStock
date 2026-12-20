@@ -51,6 +51,7 @@ Welcome to the **OptiStock** documentation. OptiStock connects probabilistic dem
 | Document | Covers |
 |---|---|
 | [Inventory Math](theory/inventory-math.md) | DDLT mixture-of-convolutions, periodic-review physics, King's formula, Lagrangian newsvendor, accrual cost |
+| [Multi-Constraint Newsvendor Optimization](theory/constrained-newsvendor.md) | General $A x \le b$ + case-pack + shelf-life newsvendor: discrete-CDF ODA binary search, zero-SOS2 LP/MILP, multi-constraint King's |
 | [Synthetic Retail Economics](theory/synthetic-economics.md) | Hierarchical unit-economics generative model, 5 scenarios × 4 budgets, realized M5 diagnostics |
 | [Research Note: `glmtree` (GLM Trees via SEM)](theory/glmtree.md) | Mathematical foundations of Stochastic-EM GLM trees and zero-hurdle extension (not yet implemented in Python) |
 | [Theory Slides (PDF)](slides/prob_forecasting_main.pdf) | LaTeX/Beamer presentation of probabilistic forecasting and inventory theory |

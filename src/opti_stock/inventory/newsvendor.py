@@ -1785,9 +1785,15 @@ class NewsvendorResult:
         ``max(0.0, max_m(A_m x - b_m))`` (strictly ``> 0`` when capacity-infeasible).
     method_used : str
         Algorithmic path executed (e.g. ``"unconstrained"``, ``"bisection_1d"``,
-        ``"hybrid_lp_lagrangian"``, ``"lagrangian"``, ``"highs_lp"``, ``"highs_milp"``).
+        ``"oda"``, ``"highs_lp"``, ``"highs_milp"``).
     message : str
         Human-readable diagnostic summary.
+    dual_lower_bound : float
+        Certified Lagrangian dual lower bound ``D(lambda^*) <= F(x^*)`` on ``expected_cost``
+        (Perakis, Singhvi & Spantidakis, 2020, Remark 1; ``NaN`` if infeasible).
+    optimality_gap : float
+        Certified relative duality gap ``max(0, expected_cost - dual_lower_bound) / max(1, |expected_cost|)``
+        (``0.0`` when strong duality holds; ``NaN`` if infeasible).
     """
 
     x: np.ndarray
@@ -1801,6 +1807,8 @@ class NewsvendorResult:
     method_used: str
     expected_profit: float = float("nan")
     message: str = ""
+    dual_lower_bound: float = float("nan")
+    optimality_gap: float = float("nan")
 
 
 def _pack_distribution_slots(
@@ -2978,6 +2986,658 @@ def _primal_polish_lattice_numba(
     return x
 
 
+@njit(cache=True)
+def _eval_lagrangian_dual_bound_numba(
+    A: np.ndarray,
+    b: np.ndarray,
+    lam: np.ndarray,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    init_hi: np.ndarray,
+    search_cap: np.ndarray,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> float:
+    """
+    Evaluate the exact unregularized Lagrangian dual lower bound (Perakis et al., 2020, Remark 1):
+        D(lambda) = -lambda^T b + sum_{i=1}^N min_{x_i in X_i} [f_i(x_i) + (A^T lambda)_i * x_i]
+    Guaranteed by weak duality to satisfy ``D(lambda) <= F(x)`` for every feasible ``x in X``
+    with ``A @ x <= b`` whenever ``lambda >= 0``.
+    """
+    m_con, n = A.shape
+    gamma = np.zeros(n, dtype=np.float64)
+    lam_dot_b = 0.0
+    for m in range(m_con):
+        lm = lam[m] if lam[m] > 0.0 else 0.0
+        if lm > 0.0:
+            lam_dot_b += lm * b[m]
+            for i in range(n):
+                gamma[i] += lm * A[m, i]
+
+    x_star = _solve_all_items_penalized_numba(
+        gamma,
+        x_lb,
+        x_ub,
+        step_vec,
+        init_hi,
+        search_cap,
+        False,
+        cu_vec,
+        cu_plus_co_vec,
+        cexp_vec,
+        p_tags,
+        p_means,
+        p_cdf,
+        p_kpmf,
+        p_doff,
+        p_dlen,
+        p_dmin,
+        p_dbin,
+        p_gmu,
+        p_gsig,
+        p_gg0,
+        p_kx,
+        p_kcdf,
+        p_kint,
+        p_koff,
+        p_klen,
+        s_tags,
+        s_means,
+        s_cdf,
+        s_kpmf,
+        s_doff,
+        s_dlen,
+        s_dmin,
+        s_dbin,
+        s_gmu,
+        s_gsig,
+        s_gg0,
+        s_kx,
+        s_kcdf,
+        s_kint,
+        s_koff,
+        s_klen,
+    )
+    dual_val = -lam_dot_b
+    for i in range(n):
+        fi = _eval_item_cost_numba(
+            i,
+            x_star[i],
+            cu_vec,
+            cu_plus_co_vec,
+            cexp_vec,
+            p_tags,
+            p_means,
+            p_cdf,
+            p_kpmf,
+            p_doff,
+            p_dlen,
+            p_dmin,
+            p_dbin,
+            p_gmu,
+            p_gsig,
+            p_gg0,
+            p_kx,
+            p_kcdf,
+            p_kint,
+            p_koff,
+            p_klen,
+            s_tags,
+            s_means,
+            s_cdf,
+            s_kpmf,
+            s_doff,
+            s_dlen,
+            s_dmin,
+            s_dbin,
+            s_gmu,
+            s_gsig,
+            s_gg0,
+            s_kx,
+            s_kcdf,
+            s_kint,
+            s_koff,
+            s_klen,
+            False,
+        )
+        dual_val += fi + gamma[i] * x_star[i]
+    return dual_val
+
+
+@njit(cache=True)
+def _solve_single_item_oda_smooth_numba(
+    i: int,
+    gamma: float,
+    eta: float,
+    x_lb: float,
+    top_x: float,
+    step: float,
+    max_m: int,
+    s0: float,
+    use_round_adj: bool,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> float:
+    """
+    Exact ``O(log M_i)`` Moreau-Yosida smooth primal response ``tilde_x_i(gamma; eta)`` for ODA
+    coordinate binary search on both discrete/case-pack CDFs (``step > 0``) and continuous CDFs (``step == 0``).
+
+    In discrete/case-pack mode, adds proximal curvature ``(eta / 2) * delta_{i,m}^2`` to each incremental
+    step ``delta_{i,m} in [0, 1]``, making ``delta_{i,m}^*(gamma) = clip((-gamma - s_{i,m}) / eta, 0, 1)``
+    continuous and strictly decreasing on active ramps while collapsing the ramp sum via an exact ``O(1)``
+    telescoping difference ``f_i(x_lb + m_zero * step) - f_i(x_lb + m_full * step)``.
+    """
+    if step > 0.0:
+        if max_m <= 0:
+            return x_lb
+        neg_g = -gamma
+        if neg_g <= s0:
+            return x_lb
+
+        thresh_full = neg_g - eta
+        if thresh_full <= s0:
+            m_full = 0
+        else:
+            lo = 0
+            hi = max_m
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                xm = x_lb + float(mid) * step
+                fm0 = _eval_item_cost_numba(
+                    i, xm, cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                fm1 = _eval_item_cost_numba(
+                    i, xm + step, cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                sm = (fm1 - fm0) / step
+                if sm >= thresh_full:
+                    hi = mid
+                else:
+                    lo = mid + 1
+            m_full = lo
+
+        if m_full >= max_m:
+            return x_lb + float(max_m) * step
+
+        xf0 = x_lb + float(m_full) * step
+        f_mfull = _eval_item_cost_numba(
+            i, xf0, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            use_round_adj,
+        )
+        f_mfull_next = _eval_item_cost_numba(
+            i, xf0 + step, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+            use_round_adj,
+        )
+        s_mfull = (f_mfull_next - f_mfull) / step
+        if s_mfull >= neg_g:
+            return xf0
+
+        if m_full + 1 >= max_m:
+            m_zero = max_m
+            f_mzero = f_mfull_next
+        else:
+            f_mfull_next2 = _eval_item_cost_numba(
+                i, xf0 + 2.0 * step, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                use_round_adj,
+            )
+            if (f_mfull_next2 - f_mfull_next) / step >= neg_g:
+                m_zero = m_full + 1
+                f_mzero = f_mfull_next
+            else:
+                lo2 = m_full + 2
+                hi2 = max_m
+                while lo2 < hi2:
+                    mid2 = (lo2 + hi2) >> 1
+                    xm2 = x_lb + float(mid2) * step
+                    fa = _eval_item_cost_numba(
+                        i, xm2, cu_vec, cu_plus_co_vec, cexp_vec,
+                        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                        use_round_adj,
+                    )
+                    fb = _eval_item_cost_numba(
+                        i, xm2 + step, cu_vec, cu_plus_co_vec, cexp_vec,
+                        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                        use_round_adj,
+                    )
+                    if (fb - fa) / step >= neg_g:
+                        hi2 = mid2
+                    else:
+                        lo2 = mid2 + 1
+                m_zero = lo2
+                f_mzero = _eval_item_cost_numba(
+                    i, x_lb + float(m_zero) * step, cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+
+        cnt = float(m_zero - m_full)
+        sum_slopes = (f_mzero - f_mfull) / step
+        frac = (cnt * neg_g - sum_slopes) / eta
+        if frac < 0.0:
+            frac = 0.0
+        elif frac > cnt:
+            frac = cnt
+        return x_lb + (float(m_full) + frac) * step
+
+    if top_x <= x_lb + 1e-14:
+        return x_lb
+    if s0 + gamma >= 0.0:
+        return x_lb
+    span = top_x - x_lb
+    inv_span = 1.0 / (span if span > 1.0 else 1.0)
+    d_hi = (
+        _eval_item_deriv_numba(
+            i, top_x, cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+            s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+        )
+        + eta * (top_x - x_lb) * inv_span
+        + gamma
+    )
+    if d_hi <= 0.0:
+        return top_x
+
+    lo_x = x_lb
+    hi_x = top_x
+    for _ in range(52):
+        mid_x = 0.5 * (lo_x + hi_x)
+        dm = (
+            _eval_item_deriv_numba(
+                i, mid_x, cu_vec, cu_plus_co_vec, cexp_vec,
+                p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+                s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+            )
+            + eta * (mid_x - x_lb) * inv_span
+            + gamma
+        )
+        if dm >= 0.0:
+            hi_x = mid_x
+        else:
+            lo_x = mid_x
+    return 0.5 * (lo_x + hi_x)
+
+
+@njit(cache=True)
+def _solve_oda_constrained_numba(
+    A: np.ndarray,
+    b: np.ndarray,
+    x_lb: np.ndarray,
+    x_ub: np.ndarray,
+    step_vec: np.ndarray,
+    x_unc: np.ndarray,
+    feas_tol_vec: np.ndarray,
+    is_lattice: bool,
+    all_primary_discrete: bool,
+    use_round_adj: bool,
+    max_iters: int,
+    tol: float,
+    cu_vec: np.ndarray,
+    cu_plus_co_vec: np.ndarray,
+    cexp_vec: np.ndarray,
+    p_tags: np.ndarray,
+    p_means: np.ndarray,
+    p_cdf: np.ndarray,
+    p_kpmf: np.ndarray,
+    p_doff: np.ndarray,
+    p_dlen: np.ndarray,
+    p_dmin: np.ndarray,
+    p_dbin: np.ndarray,
+    p_gmu: np.ndarray,
+    p_gsig: np.ndarray,
+    p_gg0: np.ndarray,
+    p_kx: np.ndarray,
+    p_kcdf: np.ndarray,
+    p_kint: np.ndarray,
+    p_koff: np.ndarray,
+    p_klen: np.ndarray,
+    s_tags: np.ndarray,
+    s_means: np.ndarray,
+    s_cdf: np.ndarray,
+    s_kpmf: np.ndarray,
+    s_doff: np.ndarray,
+    s_dlen: np.ndarray,
+    s_dmin: np.ndarray,
+    s_dbin: np.ndarray,
+    s_gmu: np.ndarray,
+    s_gsig: np.ndarray,
+    s_gg0: np.ndarray,
+    s_kx: np.ndarray,
+    s_kcdf: np.ndarray,
+    s_kint: np.ndarray,
+    s_koff: np.ndarray,
+    s_klen: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Generalized Optimal Distribution Algorithm (Perakis, Singhvi & Spantidakis, 2020) via pure
+    compiled Numba 1D coordinate dual binary searches over ``A @ x <= b`` (``A >= 0``), extended
+    to discrete count CDFs and case-pack lattices via Moreau-Yosida ``eta``-continuation.
+    """
+    m_con, n = A.shape
+    top_vec = np.empty(n, dtype=np.float64)
+    max_m_vec = np.zeros(n, dtype=np.int64)
+    s0_vec = np.zeros(n, dtype=np.float64)
+
+    slope_acc = 0.0
+    slope_cnt = 0
+    for i in range(n):
+        tx = x_unc[i] if x_unc[i] > x_lb[i] else x_lb[i]
+        if tx > x_ub[i]:
+            tx = x_ub[i]
+        top_vec[i] = tx
+        st = step_vec[i]
+        if st > 0.0:
+            mm = int(math.floor((tx - x_lb[i]) / st + 1e-9))
+            max_m_vec[i] = mm if mm > 0 else 0
+            if max_m_vec[i] > 0:
+                f0 = _eval_item_cost_numba(
+                    i, x_lb[i], cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                f1 = _eval_item_cost_numba(
+                    i, x_lb[i] + st, cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                    s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    use_round_adj,
+                )
+                s0 = (f1 - f0) / st
+                s0_vec[i] = s0
+                if s0 < 0.0:
+                    slope_acc += -s0
+                    slope_cnt += 1
+        else:
+            if tx > x_lb[i] + 1e-14:
+                s0 = _eval_item_deriv_numba(
+                    i, x_lb[i], cu_vec, cu_plus_co_vec, cexp_vec,
+                    p_tags, p_cdf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_kx, p_kcdf, p_koff, p_klen,
+                    s_tags, s_cdf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_kx, s_kcdf, s_koff, s_klen,
+                )
+                s0_vec[i] = s0
+                if s0 < 0.0:
+                    slope_acc += -s0
+                    slope_cnt += 1
+
+    slope_scale = (slope_acc / float(slope_cnt)) if slope_cnt > 0 else 1.0
+    if slope_scale < 1e-3:
+        slope_scale = 1e-3
+
+    nnz = 0
+    for m in range(m_con):
+        for i in range(n):
+            if A[m, i] > 1e-15:
+                nnz += 1
+    a_indptr = np.zeros(m_con + 1, dtype=np.int64)
+    a_indices = np.empty(nnz, dtype=np.int64)
+    a_data = np.empty(nnz, dtype=np.float64)
+    cursor = 0
+    for m in range(m_con):
+        a_indptr[m] = cursor
+        for i in range(n):
+            val = A[m, i]
+            if val > 1e-15:
+                a_indices[cursor] = i
+                a_data[cursor] = val
+                cursor += 1
+    a_indptr[m_con] = cursor
+
+    lam = np.zeros(m_con, dtype=np.float64)
+    gamma = np.zeros(n, dtype=np.float64)
+
+    if is_lattice or all_primary_discrete:
+        eta_schedule = np.array(
+            [1e-2 * slope_scale, 3e-4 * slope_scale, 1e-6 * slope_scale], dtype=np.float64
+        )
+    else:
+        eta_schedule = np.array([1e-5 * slope_scale, 1e-9 * slope_scale], dtype=np.float64)
+
+    sweeps_per_stage = max(80, int(max_iters))
+    prev_dlam = np.zeros(m_con, dtype=np.float64)
+    cur_dlam = np.zeros(m_con, dtype=np.float64)
+    lam_before = np.empty(m_con, dtype=np.float64)
+
+    for s_idx in range(len(eta_schedule)):
+        eta = eta_schedule[s_idx]
+        stage_tol = tol * (10.0 if s_idx == 0 else (2.0 if s_idx + 1 < len(eta_schedule) else 0.25))
+        max_bisect = 26 if s_idx == 0 else (36 if s_idx + 1 < len(eta_schedule) else 50)
+        for p_zero_i in range(m_con):
+            prev_dlam[p_zero_i] = 0.0
+        for sw_idx in range(sweeps_per_stage):
+            for m in range(m_con):
+                lam_before[m] = lam[m]
+            max_rel_lam_diff = 0.0
+            max_lam_val = 1.0
+            for m in range(m_con):
+                start_p = a_indptr[m]
+                end_p = a_indptr[m + 1]
+                old_lm = lam[m]
+                if start_p == end_p:
+                    lam[m] = 0.0
+                    continue
+
+                if old_lm > 0.0:
+                    for p in range(start_p, end_p):
+                        idx_i = a_indices[p]
+                        g_new = gamma[idx_i] - old_lm * a_data[p]
+                        gamma[idx_i] = g_new if g_new > 0.0 else 0.0
+
+                lhs_zero = 0.0
+                lam_ub = 0.0
+                for p in range(start_p, end_p):
+                    idx_i = a_indices[p]
+                    a_mi = a_data[p]
+                    xi0 = _solve_single_item_oda_smooth_numba(
+                        idx_i, gamma[idx_i], eta, x_lb[idx_i], top_vec[idx_i], step_vec[idx_i],
+                        max_m_vec[idx_i], s0_vec[idx_i], use_round_adj,
+                        cu_vec, cu_plus_co_vec, cexp_vec,
+                        p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                        s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                    )
+                    lhs_zero += a_mi * xi0
+                    rem = -s0_vec[idx_i] - gamma[idx_i]
+                    if rem > 0.0:
+                        cand = rem / a_mi
+                        if cand > lam_ub:
+                            lam_ub = cand
+
+                cap_m = b[m]
+                denom_cap = abs(cap_m) if abs(cap_m) > 1.0 else 1.0
+                row_btol = feas_tol_vec[m] * 0.25
+                stage_btol = 0.05 * stage_tol * denom_cap
+                if stage_btol > row_btol:
+                    row_btol = stage_btol
+                if lhs_zero <= cap_m + row_btol:
+                    new_lm = 0.0
+                else:
+                    lo = 0.0
+                    hi = lam_ub * (1.0 + 1e-8) + 1e-11
+                    for _ in range(max_bisect):
+                        mid = 0.5 * (lo + hi)
+                        lhs_mid = 0.0
+                        for p in range(start_p, end_p):
+                            idx_i = a_indices[p]
+                            a_mi = a_data[p]
+                            xim = _solve_single_item_oda_smooth_numba(
+                                idx_i, gamma[idx_i] + mid * a_mi, eta, x_lb[idx_i], top_vec[idx_i], step_vec[idx_i],
+                                max_m_vec[idx_i], s0_vec[idx_i], use_round_adj,
+                                cu_vec, cu_plus_co_vec, cexp_vec,
+                                p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                                s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                            )
+                            lhs_mid += a_mi * xim
+                        if lhs_mid > cap_m:
+                            lo = mid
+                        else:
+                            hi = mid
+                        if abs(lhs_mid - cap_m) <= row_btol or (hi - lo) <= 1e-12 * (1.0 if hi < 1.0 else hi):
+                            break
+                    new_lm = hi
+                    for p in range(start_p, end_p):
+                        idx_i = a_indices[p]
+                        gamma[idx_i] += new_lm * a_data[p]
+
+                lam[m] = new_lm
+                if new_lm > max_lam_val:
+                    max_lam_val = new_lm
+                diff_lm = abs(new_lm - old_lm)
+                if diff_lm > max_rel_lam_diff:
+                    max_rel_lam_diff = diff_lm
+
+            if max_rel_lam_diff <= stage_tol * max_lam_val:
+                kkt_ok = True
+                for m in range(m_con):
+                    start_p = a_indptr[m]
+                    end_p = a_indptr[m + 1]
+                    lhs_m = 0.0
+                    for p in range(start_p, end_p):
+                        idx_i = a_indices[p]
+                        xim = _solve_single_item_oda_smooth_numba(
+                            idx_i, gamma[idx_i], eta, x_lb[idx_i], top_vec[idx_i], step_vec[idx_i],
+                            max_m_vec[idx_i], s0_vec[idx_i], use_round_adj,
+                            cu_vec, cu_plus_co_vec, cexp_vec,
+                            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+                            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+                        )
+                        lhs_m += a_data[p] * xim
+                    denom_b = abs(b[m]) if abs(b[m]) > 1.0 else 1.0
+                    err_m = abs(lhs_m - b[m]) if lam[m] > 0.0 else (lhs_m - b[m] if lhs_m > b[m] else 0.0)
+                    if err_m > stage_tol * denom_b + feas_tol_vec[m]:
+                        kkt_ok = False
+                        break
+                if kkt_ok:
+                    break
+
+            # Safe geometric ridge extrapolation when consecutive Gauss-Seidel dual displacements
+            # align strongly (e.g. collinear store budget + department sub-budget constraints):
+            dot_cc = 0.0
+            dot_pp = 0.0
+            dot_cp = 0.0
+            for m in range(m_con):
+                dl = lam[m] - lam_before[m]
+                cur_dlam[m] = dl
+                dot_cc += dl * dl
+                dot_pp += prev_dlam[m] * prev_dlam[m]
+                dot_cp += dl * prev_dlam[m]
+            if sw_idx >= 2 and (sw_idx % 3 == 2) and dot_cc > 1e-24 and dot_pp > 1e-24 and dot_cp > 0.0:
+                cos_sim = dot_cp / math.sqrt(dot_cc * dot_pp)
+                if cos_sim > 0.90:
+                    ratio = math.sqrt(dot_cc / dot_pp)
+                    if ratio > 0.92:
+                        ratio = 0.92
+                    extrap = ratio / (1.0 - ratio)
+                    if extrap > 6.0:
+                        extrap = 6.0
+                    for m in range(m_con):
+                        nl = lam[m] + extrap * cur_dlam[m]
+                        lam[m] = nl if nl > 0.0 else 0.0
+                    for i in range(n):
+                        gamma[i] = 0.0
+                    for m in range(m_con):
+                        lm_val = lam[m]
+                        if lm_val > 0.0:
+                            for p in range(a_indptr[m], a_indptr[m + 1]):
+                                gamma[a_indices[p]] += lm_val * a_data[p]
+                    for m in range(m_con):
+                        prev_dlam[m] = 0.0
+                    continue
+            for m in range(m_con):
+                prev_dlam[m] = cur_dlam[m]
+
+    eta_final = eta_schedule[len(eta_schedule) - 1]
+    x_smooth = np.empty(n, dtype=np.float64)
+    for i in range(n):
+        x_smooth[i] = _solve_single_item_oda_smooth_numba(
+            i, gamma[i], eta_final, x_lb[i], top_vec[i], step_vec[i],
+            max_m_vec[i], s0_vec[i], use_round_adj,
+            cu_vec, cu_plus_co_vec, cexp_vec,
+            p_tags, p_means, p_cdf, p_kpmf, p_doff, p_dlen, p_dmin, p_dbin, p_gmu, p_gsig, p_gg0, p_kx, p_kcdf, p_kint, p_koff, p_klen,
+            s_tags, s_means, s_cdf, s_kpmf, s_doff, s_dlen, s_dmin, s_dbin, s_gmu, s_gsig, s_gg0, s_kx, s_kcdf, s_kint, s_koff, s_klen,
+        )
+    return x_smooth, lam
+
+
 def _build_incremental_pwl_model(
     A: np.ndarray,
     b: np.ndarray,
@@ -2991,6 +3651,7 @@ def _build_incremental_pwl_model(
     max_breakpoints: int,
     eval_item_cost_fn: Any,
     asymptotic_slopes: np.ndarray,
+    disc_kink_steps: np.ndarray | None = None,
     zoom_centers: np.ndarray | None = None,
     zoom_radius_steps: int = 12,
 ) -> tuple[
@@ -3056,7 +3717,7 @@ def _build_incremental_pwl_model(
                         else np.empty(0, dtype=np.int64)
                     )
                     m_knots = np.unique(np.concatenate([left_coarse, fine, right_coarse]))
-                elif total_steps <= max_breakpoints:
+                elif total_steps <= max(max_breakpoints, 128):
                     m_knots = np.arange(0, total_steps + 1, dtype=np.int64)
                 else:
                     any_coarse_lattice = True
@@ -3097,7 +3758,47 @@ def _build_incremental_pwl_model(
         else:
             span = top_i - lb_i
             if span > 1e-12:
-                if zoom_centers is not None:
+                dk_i = float(disc_kink_steps[i]) if disc_kink_steps is not None else 0.0
+                if dk_i > 0.0:
+                    # Discrete PMF has exact piecewise-linear kinks exclusively at multiples of dk_i:
+                    k_lo = int(math.ceil((lb_i + 1e-12) / dk_i))
+                    k_hi = int(math.floor((top_i - 1e-12) / dk_i))
+                    n_kinks = max(0, k_hi - k_lo + 1)
+                    if n_kinks <= max(max_breakpoints, 128):
+                        mid_kinks = (
+                            (np.arange(k_lo, k_hi + 1, dtype=np.float64) * dk_i)
+                            if n_kinks > 0
+                            else np.empty(0, dtype=np.float64)
+                        )
+                        t_knots = np.unique(
+                            np.concatenate([np.array([lb_i], dtype=np.float64), mid_kinks, np.array([top_i], dtype=np.float64)])
+                        )
+                    elif zoom_centers is not None:
+                        zc_k = int(round(max(lb_i, min(top_i, float(zoom_centers[i]))) / dk_i))
+                        zlo_k = max(k_lo, zc_k - zoom_radius_steps)
+                        zhi_k = min(k_hi, zc_k + zoom_radius_steps)
+                        fine_k = np.arange(zlo_k, zhi_k + 1, dtype=np.int64)
+                        left_k = (
+                            np.rint(np.linspace(k_lo, zlo_k, min(zlo_k - k_lo + 1, 10))).astype(np.int64)
+                            if zlo_k > k_lo
+                            else np.empty(0, dtype=np.int64)
+                        )
+                        right_k = (
+                            np.rint(np.linspace(zhi_k, k_hi, min(k_hi - zhi_k + 1, 10))).astype(np.int64)
+                            if zhi_k < k_hi
+                            else np.empty(0, dtype=np.int64)
+                        )
+                        all_k = np.unique(np.concatenate([left_k, fine_k, right_k])).astype(np.float64) * dk_i
+                        t_knots = np.unique(
+                            np.concatenate([np.array([lb_i], dtype=np.float64), all_k, np.array([top_i], dtype=np.float64)])
+                        )
+                    else:
+                        any_coarse_lattice = True
+                        sub_k = np.unique(np.rint(np.linspace(k_lo, k_hi, max_breakpoints)).astype(np.int64)).astype(np.float64) * dk_i
+                        t_knots = np.unique(
+                            np.concatenate([np.array([lb_i], dtype=np.float64), sub_k, np.array([top_i], dtype=np.float64)])
+                        )
+                elif zoom_centers is not None:
                     zc = max(lb_i, min(top_i, float(zoom_centers[i])))
                     rad_x = max(1e-3, 0.08 * span)
                     zlo = max(lb_i, zc - rad_x)
@@ -3232,17 +3933,20 @@ def solve_constrained_newsvendor(
     Solver methods
     --------------
     - ``"auto"`` (default): Upfront ``O(M*N)`` feasibility & unconstrained checks -> 1D Numba
-      bisection when ``M == 1, A >= 0`` -> convex incremental-delta HiGHS LP feasibility check &
-      optimal dual warm-start ``lambda^(0)`` -> exact Numba Lagrangian dual refinement + compiled
-      Numba discrete primal polish (with automatic HiGHS MILP fallback on mixed-sign discrete constraints).
-    - ``"lagrangian"``: Pure Numba Lagrangian dual optimization (1D bisection or multi-constraint
-      L-BFGS-B dual maximization) + discrete primal polish without invoking HiGHS.
-    - ``"highs"``: Convex incremental-delta LP/MILP solved directly via HiGHS (with automatic
-      2-pass coarse-to-unit-step local refinement so discrete solutions are exact on the true PMFs).
+      bisection when ``M == 1, A >= 0`` -> pure Numba Optimal Distribution Algorithm (ODA,
+      Perakis, Singhvi & Spantidakis, 2020) via coordinate 1D binary searches with Moreau-Yosida
+      smoothing for discrete CDFs when ``M >= 2, A >= 0`` (plus zero-SOS2 HiGHS MILP polish on
+      coarse case-pack knapsack gaps or mixed-sign ``A``).
+    - ``"oda"`` (alias ``"lagrangian"``): Pure compiled Numba ODA dual coordinate 1D binary search
+      + discrete primal lattice polish without invoking HiGHS (requires ``A >= 0``).
+    - ``"highs"``: Convex incremental-delta LP/MILP solved directly via HiGHS (zero SOS2 or
+      binary variables, with 2-pass coarse-to-unit-step local refinement).
     """
     m_norm = str(method).strip().lower()
-    if m_norm not in ("auto", "lagrangian", "highs"):
-        raise ValueError(f"method must be 'auto', 'lagrangian', or 'highs', got {method!r}.")
+    if m_norm == "lagrangian":
+        m_norm = "oda"
+    if m_norm not in ("auto", "oda", "highs"):
+        raise ValueError(f"method must be 'auto', 'oda', 'highs', or 'lagrangian', got {method!r}.")
 
     r_norm = str(quantile_rounding).strip().lower()
     if r_norm in ("exact", "continuous"):
@@ -3337,7 +4041,7 @@ def solve_constrained_newsvendor(
         cp_arr = np.ones(n, dtype=np.float64)
 
     is_lattice = has_case_pack or ((r_norm != "none") and all_primary_discrete)
-    return_int_dtype = is_lattice and (r_norm != "none") and all_primary_discrete and bool(
+    return_int_dtype = is_lattice and (r_norm != "none") and bool(
         np.all(np.abs(cp_arr - np.rint(cp_arr)) <= 1e-9)
     )
     if return_int_dtype:
@@ -3491,6 +4195,7 @@ def solve_constrained_newsvendor(
         duals_act: np.ndarray,
         method_tag: str,
         msg: str = "Optimal solution found.",
+        x_unc_ref: np.ndarray | None = None,
     ) -> NewsvendorResult:
         if is_lattice:
             x_clean = x_lb + np.rint((x_sol_float - x_lb) / step_vec) * step_vec
@@ -3503,8 +4208,35 @@ def solve_constrained_newsvendor(
         total_profit = base_margin - total_cost
 
         full_duals = np.zeros(m_raw, dtype=np.float64)
+        clean_act_duals = np.maximum(0.0, duals_act) if m_act > 0 else np.zeros(0, dtype=np.float64)
         if m_act > 0:
-            full_duals[active_con_idx] = np.maximum(0.0, duals_act)
+            full_duals[active_con_idx] = clean_act_duals
+
+        hi_hint = x_unc_ref if x_unc_ref is not None else init_hi
+        if m_act == 0 or not np.any(clean_act_duals > 0.0):
+            if not use_round_adj:
+                dual_lb = total_cost if method_tag == "unconstrained" else float(
+                    _eval_lagrangian_dual_bound_numba(
+                        A_act, b_act, clean_act_duals, x_lb, x_ub, step_vec, hi_hint, search_cap, *packed_args
+                    )
+                )
+            else:
+                dual_lb = float(
+                    _eval_lagrangian_dual_bound_numba(
+                        A_act, b_act, clean_act_duals, x_lb, x_ub, step_vec, hi_hint, search_cap, *packed_args
+                    )
+                )
+        else:
+            dual_lb = float(
+                _eval_lagrangian_dual_bound_numba(
+                    A_act, b_act, clean_act_duals, x_lb, x_ub, step_vec, hi_hint, search_cap, *packed_args
+                )
+            )
+        if dual_lb > total_cost:
+            dual_lb = total_cost
+        opt_gap = max(0.0, total_cost - dual_lb) / max(1.0, abs(total_cost))
+        if opt_gap < 1e-12:
+            opt_gap = 0.0
 
         lhs_full = (A_mat @ x_clean) if m_raw > 0 else np.zeros(0, dtype=np.float64)
         slack_full = b_vec - lhs_full
@@ -3526,6 +4258,8 @@ def solve_constrained_newsvendor(
             max_violation=max_v,
             method_used=method_tag,
             message=msg,
+            dual_lower_bound=dual_lb,
+            optimality_gap=opt_gap,
         )
 
     # Evaluate unconstrained (box/lattice-constrained, lambda=0) minimizer x_unc:
@@ -3535,7 +4269,7 @@ def solve_constrained_newsvendor(
     )
 
     if m_act == 0:
-        return _finalize_optimal(x_unc, np.zeros(0, dtype=np.float64), "unconstrained")
+        return _finalize_optimal(x_unc, np.zeros(0, dtype=np.float64), "unconstrained", x_unc_ref=x_unc)
 
     lhs_unc = A_act @ x_unc
     if np.all(lhs_unc <= b_act + tol_act):
@@ -3544,17 +4278,24 @@ def solve_constrained_newsvendor(
             np.zeros(m_act, dtype=np.float64),
             "unconstrained",
             msg="Unconstrained newsvendor solution satisfies all capacity constraints.",
+            x_unc_ref=x_unc,
         )
 
     all_nonneg_A = bool(np.all(A_act >= 0.0))
     has_neg_A_per_item = np.any(A_act < 0.0, axis=0)
 
-    # Fast Path: 1D non-negative constraint (M == 1, A >= 0) in "auto" or "lagrangian" mode
-    # (except continuous mode over DiscreteDistribution atoms where LP gives exact fractional split):
+    if m_norm == "oda" and not all_nonneg_A:
+        raise ValueError(
+            "ODA dual coordinate bisection requires a non-negative constraint matrix A >= 0; "
+            "use method='auto' or method='highs' when A contains negative entries."
+        )
+
+    # Fast Path: 1D non-negative constraint (M == 1, A >= 0) in "auto" or "oda" mode
+    # (except continuous mode over DiscreteDistribution atoms where LP/ODA gives exact fractional split):
     use_1d_bisect = (
         m_act == 1
         and all_nonneg_A
-        and m_norm in ("auto", "lagrangian")
+        and m_norm in ("auto", "oda")
         and (is_lattice or not all_primary_discrete)
     )
     if use_1d_bisect:
@@ -3576,12 +4317,19 @@ def solve_constrained_newsvendor(
             x_1d = _primal_polish_lattice_numba(
                 x_1d, A_act, b_act, lam_arr, x_lb, x_ub, step_vec, tol_act, True, *packed_args
             )
-        return _finalize_optimal(x_1d, lam_arr, "bisection_1d")
+        return _finalize_optimal(x_1d, lam_arr, "bisection_1d", x_unc_ref=x_unc)
 
     def _eval_item_cost_py(idx_i: int, x_val: float) -> float:
         return float(_eval_item_cost_numba(idx_i, x_val, *packed_args, use_round_adj))
 
-    # Helper to run HiGHS LP and/or 2-pass MILP:
+    disc_kink_steps = np.where(
+        (p_tags == _SLOT_DISCRETE)
+        & ((s_tags == _SLOT_NONE) | ((s_tags == _SLOT_DISCRETE) & (s_dbin == p_dbin))),
+        p_dbin.astype(np.float64),
+        0.0,
+    )
+
+    # Helper to run zero-SOS2 Incremental-Delta HiGHS LP and/or 2-pass MILP:
     def _run_highs_solver(solve_milp: bool) -> tuple[bool, np.ndarray, np.ndarray, str, str]:
         c_vec, ub_vec, integ, A_csc, b_rhs, item_idx_arr, scale_arr, any_coarse = _build_incremental_pwl_model(
             A=A_act,
@@ -3596,6 +4344,7 @@ def solve_constrained_newsvendor(
             max_breakpoints=int(max_breakpoints),
             eval_item_cost_fn=_eval_item_cost_py,
             asymptotic_slopes=asymptotic_slopes,
+            disc_kink_steps=disc_kink_steps,
         )
         if len(c_vec) == 0:
             if np.all(b_rhs >= -tol_act):
@@ -3624,8 +4373,7 @@ def solve_constrained_newsvendor(
         x_lp = _reconstruct_x_from_deltas(np.asarray(lp_res.x, dtype=np.float64), x_lb, item_idx_arr, scale_arr)
 
         if not solve_milp:
-            # In continuous mode, run 1 zoomed local LP pass if non-discrete distributions are present:
-            if not is_lattice and not all_primary_discrete:
+            if not is_lattice and (not all_primary_discrete or any_coarse):
                 c2, ub2, _, A2, b2, idx2, sc2, _ = _build_incremental_pwl_model(
                     A=A_act,
                     b=b_act,
@@ -3639,7 +4387,9 @@ def solve_constrained_newsvendor(
                     max_breakpoints=int(max_breakpoints),
                     eval_item_cost_fn=_eval_item_cost_py,
                     asymptotic_slopes=asymptotic_slopes,
+                    disc_kink_steps=disc_kink_steps,
                     zoom_centers=x_lp,
+                    zoom_radius_steps=16,
                 )
                 lp2 = optimize.linprog(
                     c=c2,
@@ -3655,7 +4405,9 @@ def solve_constrained_newsvendor(
                         duals = np.maximum(0.0, -np.asarray(m2, dtype=np.float64))
             return True, x_lp, duals, "highs_lp", "Optimal LP solution."
 
-        # MILP solve for discrete / case-pack lattice:
+        # Scale MIP relative gap for shifted objective F(x) - F(x_lb) on small/medium portfolios
+        # while capping solve time on massive N >= 300 multi-knapsack instances:
+        milp_opts: dict[str, Any] = {"mip_rel_gap": 1e-6 if n <= 250 else 1e-4}
         milp_con = optimize.LinearConstraint(A_csc, -np.inf, b_rhs)
         milp_bounds = optimize.Bounds(np.zeros(len(c_vec), dtype=np.float64), ub_vec)
         milp_res = optimize.milp(
@@ -3663,6 +4415,7 @@ def solve_constrained_newsvendor(
             integrality=integ,
             bounds=milp_bounds,
             constraints=milp_con,
+            options=milp_opts,
         )
         if not milp_res.success or milp_res.x is None:
             return (
@@ -3674,7 +4427,6 @@ def solve_constrained_newsvendor(
             )
         x_milp = _reconstruct_x_from_deltas(np.asarray(milp_res.x, dtype=np.float64), x_lb, item_idx_arr, scale_arr)
 
-        # Pass 2 local unit-pack refinement if any SKU had coarse breakpoints (total_steps > max_breakpoints):
         if any_coarse:
             c2, ub2, integ2, A2, b2, idx2, sc2, _ = _build_incremental_pwl_model(
                 A=A_act,
@@ -3689,6 +4441,7 @@ def solve_constrained_newsvendor(
                 max_breakpoints=int(max_breakpoints),
                 eval_item_cost_fn=_eval_item_cost_py,
                 asymptotic_slopes=asymptotic_slopes,
+                disc_kink_steps=disc_kink_steps,
                 zoom_centers=x_milp,
                 zoom_radius_steps=16,
             )
@@ -3697,96 +4450,43 @@ def solve_constrained_newsvendor(
                 integrality=integ2,
                 bounds=optimize.Bounds(np.zeros(len(c2), dtype=np.float64), ub2),
                 constraints=optimize.LinearConstraint(A2, -np.inf, b2),
+                options=milp_opts,
             )
             if milp2.success and milp2.x is not None:
                 x_milp = _reconstruct_x_from_deltas(np.asarray(milp2.x, dtype=np.float64), x_lb, idx2, sc2)
 
         return True, x_milp, duals, "highs_milp", "Optimal MILP solution."
 
-    # Direct HiGHS mode (or continuous mode on piecewise-linear DiscreteDistribution atoms):
-    if m_norm == "highs" or (not is_lattice and all_primary_discrete):
+    # Direct HiGHS mode, mixed-sign A, or continuous fractional LP over discrete atoms in "auto":
+    if m_norm == "highs" or (not all_nonneg_A) or (m_norm == "auto" and not is_lattice and all_primary_discrete):
         ok, x_h, duals_h, tag_h, msg_h = _run_highs_solver(solve_milp=is_lattice)
         if not ok:
             return _finish_infeasible(msg_h, lhs_diag=A_mat @ x_lb, method_tag=tag_h)
-        return _finalize_optimal(x_h, duals_h, tag_h, msg=msg_h)
+        return _finalize_optimal(x_h, duals_h, tag_h, msg=msg_h, x_unc_ref=x_unc)
 
-    # Hybrid ("auto") or Pure ("lagrangian") multi-constraint Lagrangian solver:
-    if m_norm == "auto":
-        ok_lp, x_lp_init, lam_init, tag_lp, msg_lp = _run_highs_solver(solve_milp=False)
-        if not ok_lp:
-            return _finish_infeasible(msg_lp, lhs_diag=A_mat @ x_lb, method_tag=tag_lp)
-    else:
-        lam_init = np.zeros(m_act, dtype=np.float64)
-
-    # Maximize the Lagrangian dual D(lambda) <=> minimize Phi(lambda) = -D(lambda) for lambda >= 0:
-    # In continuous mode, evaluate smooth exact primal x*(lambda); in lattice mode, refine duals on
-    # the smooth continuous relaxation (step=0) first if continuous distributions exist, or via
-    # regularized subgradient / L-BFGS-B around lam_init:
-    zero_steps = np.zeros(n, dtype=np.float64)
-
-    def _dual_neg_obj_and_grad(lam_vec: np.ndarray) -> tuple[float, np.ndarray]:
-        lam_c = np.maximum(0.0, np.asarray(lam_vec, dtype=np.float64))
-        gamma = A_act.T @ lam_c
-        st_eval = step_vec if (is_lattice and m_norm == "lagrangian") else zero_steps
-        x_star = _solve_all_items_penalized_numba(
-            gamma,
-            x_lb,
-            x_ub,
-            st_eval,
-            x_unc,
-            search_cap,
-            use_round_adj and (is_lattice and m_norm == "lagrangian"),
-            *packed_args,
-        )
-        f_tot = _eval_total_cost_numba(x_star, *packed_args)
-        # Phi(lambda) = lambda^T b - [f(x*) + (lambda^T A) x*] = lambda^T (b - A x*) - f(x*)
-        residual = b_act - (A_act @ x_star)
-        phi = float(np.dot(lam_c, residual) - f_tot)
-        return phi, residual
-
-    dual_bounds = [(0.0, None)] * m_act
-    opt_res = optimize.minimize(
-        _dual_neg_obj_and_grad,
-        x0=lam_init,
-        jac=True,
-        method="L-BFGS-B",
-        bounds=dual_bounds,
-        options={"maxiter": int(max_iters), "ftol": float(tol) * 1e-4, "gtol": float(tol)},
-    )
-    lam_opt = np.maximum(0.0, np.asarray(opt_res.x, dtype=np.float64))
-
-    # For pure "lagrangian" on discrete lattices where L-BFGS-B line search can stop early on step
-    # discontinuities, run projected Polyak/diminishing subgradient + coordinate bisection polish:
-    if m_norm == "lagrangian":
-        best_phi, _ = _dual_neg_obj_and_grad(lam_opt)
-        best_lam = lam_opt.copy()
-        lam_curr = lam_opt.copy()
-        row_norm_sq = np.maximum(1e-12, np.sum(A_act * A_act, axis=1))
-        for it in range(int(max_iters)):
-            gamma = A_act.T @ lam_curr
-            x_sub = _solve_all_items_penalized_numba(
-                gamma, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj, *packed_args
-            )
-            viol_vec = (A_act @ x_sub) - b_act
-            f_sub = _eval_total_cost_numba(x_sub, *packed_args)
-            phi_sub = float(-np.dot(lam_curr, viol_vec) - f_sub)
-            if phi_sub < best_phi:
-                best_phi = phi_sub
-                best_lam = lam_curr.copy()
-            if np.max(np.abs(np.where(lam_curr > 0.0, viol_vec, np.maximum(0.0, viol_vec)))) <= float(tol):
-                break
-            alpha_step = 1.0 / math.sqrt(float(it) + 4.0)
-            lam_curr = np.maximum(0.0, lam_curr + alpha_step * (viol_vec / row_norm_sq))
-        lam_opt = best_lam
-
-    gamma_opt = A_act.T @ lam_opt
-    x_cand = _solve_all_items_penalized_numba(
-        gamma_opt, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj, *packed_args
+    # Pure Compiled Numba ODA (Perakis, Singhvi & Spantidakis, 2020) for A >= 0:
+    x_smooth, lam_opt = _solve_oda_constrained_numba(
+        A_act,
+        b_act,
+        x_lb,
+        x_ub,
+        step_vec,
+        x_unc,
+        tol_act,
+        is_lattice,
+        all_primary_discrete,
+        use_round_adj,
+        int(max_iters),
+        float(tol),
+        *packed_args,
     )
 
     if is_lattice:
+        # Candidate 1: Guaranteed-feasible lattice floor of smooth ODA iterate + marginal slack fill-in:
+        x_floor = x_lb + np.floor((x_smooth - x_lb + 1e-9) / step_vec) * step_vec
+        x_floor = np.clip(x_floor, x_lb, np.minimum(x_ub, np.maximum(x_lb, x_unc)))
         x_cand = _primal_polish_lattice_numba(
-            x_cand,
+            x_floor,
             A_act,
             b_act,
             lam_opt,
@@ -3797,40 +4497,52 @@ def solve_constrained_newsvendor(
             bool(polish_discrete),
             *packed_args,
         )
-        max_viol = float(np.max((A_act @ x_cand) - b_act - tol_act))
-        if max_viol > 0.0:
-            if m_norm == "auto":
-                ok_m, x_m, duals_m, tag_m, msg_m = _run_highs_solver(solve_milp=True)
-                if not ok_m:
-                    return _finish_infeasible(msg_m, lhs_diag=A_mat @ x_lb, method_tag=tag_m)
-                return _finalize_optimal(x_m, duals_m, tag_m, msg=msg_m)
-            return _finish_infeasible(
-                f"Lagrangian solver did not find a feasible lattice vector (max violation={max_viol:.4f}); "
-                "use method='auto' or method='highs' for mixed-sign integer constraints.",
-                lhs_diag=A_mat @ x_cand,
-                method_tag="lagrangian",
-            )
-        return _finalize_optimal(
+
+        # Candidate 2: Exact discrete subproblem minimizer at lam_opt + repair/fill-in:
+        gamma_opt = A_act.T @ lam_opt
+        x_jump = _solve_all_items_penalized_numba(
+            gamma_opt, x_lb, x_ub, step_vec, x_unc, search_cap, use_round_adj, *packed_args
+        )
+        x_jump = _primal_polish_lattice_numba(
+            x_jump,
+            A_act,
+            b_act,
+            lam_opt,
+            x_lb,
+            x_ub,
+            step_vec,
+            tol_act,
+            bool(polish_discrete),
+            *packed_args,
+        )
+        if np.all((A_act @ x_jump) <= b_act + tol_act):
+            if _eval_total_cost_numba(x_jump, *packed_args) < _eval_total_cost_numba(x_cand, *packed_args) - 1e-12:
+                x_cand = x_jump
+
+        res_oda = _finalize_optimal(
             x_cand,
             lam_opt,
-            "hybrid_lp_lagrangian" if m_norm == "auto" else "lagrangian",
+            "oda",
+            msg="Optimal ODA discrete lattice solution.",
+            x_unc_ref=x_unc,
         )
 
-    # Continuous mode feasibility verification:
-    max_viol_c = float(np.max((A_act @ x_cand) - b_act - np.maximum(tol_act, float(tol) * np.maximum(1.0, np.abs(b_act)))))
-    if max_viol_c > 0.0:
-        if m_norm == "auto":
-            return _finalize_optimal(x_lp_init, lam_init, "highs_lp")
-        return _finish_infeasible(
-            f"Lagrangian dual did not converge to a feasible primal solution (max violation={max_viol_c:.4f}); "
-            "use method='auto' or method='highs'.",
-            lhs_diag=A_mat @ x_cand,
-            method_tag="lagrangian",
-        )
+        # On small/medium coarse case-pack instances in "auto" mode where combinatorial knapsack
+        # swaps leave an integrality gap > 0.5%, refine via zero-SOS2 HiGHS MILP:
+        if m_norm == "auto" and np.any(step_vec > 1.0) and n <= 2000 and res_oda.optimality_gap > 5e-3:
+            ok_m, x_m, duals_m, tag_m, msg_m = _run_highs_solver(solve_milp=True)
+            if ok_m:
+                res_milp = _finalize_optimal(x_m, lam_opt if np.any(lam_opt > 0.0) else duals_m, tag_m, msg=msg_m, x_unc_ref=x_unc)
+                if res_milp.expected_cost < res_oda.expected_cost - 1e-9:
+                    return res_milp
+        return res_oda
+
     return _finalize_optimal(
-        x_cand,
+        x_smooth,
         lam_opt,
-        "hybrid_lp_lagrangian" if m_norm == "auto" else "lagrangian",
+        "oda",
+        msg="Optimal ODA continuous solution.",
+        x_unc_ref=x_unc,
     )
 
 
@@ -4002,4 +4714,176 @@ def _solve_constrained_newsvendor_df(
     result_df[out_col_name] = res_single.x
     result_df.attrs["newsvendor_result"] = res_single
     return result_df
+
+
+def solve_constrained_newsvendor_kings(
+    mu_ddlt: Sequence[float] | np.ndarray,
+    sigma_king: Sequence[float] | np.ndarray,
+    selling_price: Sequence[float] | np.ndarray | float,
+    purchase_cost: Sequence[float] | np.ndarray | float,
+    shortage_penalty: Sequence[float] | np.ndarray | float,
+    salvage_value: Sequence[float] | np.ndarray | float | None = None,
+    *,
+    A: np.ndarray | Sequence[Sequence[float]] | Sequence[float] | None = None,
+    b: np.ndarray | Sequence[float] | float | None = None,
+    available_budget: float | None = None,
+    x_min: np.ndarray | Sequence[float] | float | int | None = None,
+    x_max: np.ndarray | Sequence[float] | float | int | None = None,
+    case_pack: np.ndarray | Sequence[float] | float | int | None = None,
+    shelf_life_distributions: Sequence[PredictiveDistribution | tuple[float, float] | None] | pd.Series | None = None,
+    holding_cost: Sequence[float] | np.ndarray | float | None = None,
+    rounding: str = "round",
+    method: str = "auto",
+    max_breakpoints: int = 48,
+    max_iters: int = 200,
+    tol: float = 1e-5,
+    polish_discrete: bool = True,
+    raise_on_infeasible: bool = False,
+) -> NewsvendorResult:
+    """
+    Multi-constraint multi-product newsvendor solver backed by **King's / Forecast-King's
+    zero-rectified Gaussian DDLT distributions** ``D_{+,i} = max(0, N(mu_ddlt_i, sigma_king_i^2))``:
+
+        minimize_{x}   sum_{i=1}^N f_i(x_i)
+        subject to     A @ x <= b
+                       x_min <= x <= x_max
+
+    Because :class:`GaussianDemandDistribution` has an analytically invertible continuous CDF on
+    ``(0, +inf)``, ``method="oda"`` (and ``method="auto"`` for ``A >= 0``) executes Perakis,
+    Singhvi & Spantidakis (2020) Optimal Distribution Algorithm (ODA) in compiled Numba.
+    """
+    r_norm = str(rounding).strip().lower()
+    if r_norm in ("exact", "continuous"):
+        r_norm = "none"
+    if r_norm not in ("ceil", "round", "none"):
+        raise ValueError(f"rounding must be 'ceil', 'round', or 'none', got {rounding!r}.")
+
+    mu_arr = np.ascontiguousarray(mu_ddlt, dtype=np.float64)
+    sigma_arr = np.ascontiguousarray(sigma_king, dtype=np.float64)
+    if mu_arr.ndim != 1 or sigma_arr.ndim != 1 or len(mu_arr) != len(sigma_arr):
+        raise ValueError(
+            f"mu_ddlt and sigma_king must be 1D arrays of equal length, got {mu_arr.shape} and {sigma_arr.shape}."
+        )
+    if np.any(np.isnan(mu_arr)) or np.any(np.isnan(sigma_arr)):
+        raise ValueError("mu_ddlt and sigma_king must not contain NaN values.")
+    if np.any(mu_arr < 0.0) or np.any(sigma_arr < 0.0):
+        raise ValueError("mu_ddlt and sigma_king must be non-negative.")
+
+    gauss_dists = [
+        GaussianDemandDistribution(float(mu_arr[i]), float(sigma_arr[i]))
+        for i in range(len(mu_arr))
+    ]
+    eff_case_pack = (1 if (case_pack is None and r_norm != "none") else case_pack)
+    return solve_constrained_newsvendor(
+        demand_distributions=gauss_dists,
+        selling_price=selling_price,
+        purchase_cost=purchase_cost,
+        shortage_penalty=shortage_penalty,
+        salvage_value=salvage_value,
+        A=A,
+        b=b,
+        available_budget=available_budget,
+        x_min=x_min,
+        x_max=x_max,
+        case_pack=eff_case_pack,
+        shelf_life_distributions=shelf_life_distributions,
+        holding_cost=holding_cost,
+        quantile_rounding=r_norm,
+        method=method,
+        max_breakpoints=max_breakpoints,
+        max_iters=max_iters,
+        tol=tol,
+        polish_discrete=polish_discrete,
+        raise_on_infeasible=raise_on_infeasible,
+    )
+
+
+def _solve_constrained_newsvendor_kings_df(
+    df: pd.DataFrame,
+    mu_ddlt: np.ndarray,
+    sigma_king: np.ndarray,
+    *,
+    total_budget: float | dict[object, float] | None = float("inf"),
+    constraints: dict[str, float | dict[object, float]] | None = None,
+    A: np.ndarray | Sequence[Sequence[float]] | None = None,
+    b: np.ndarray | Sequence[float] | float | None = None,
+    x_min: float | int | str | Sequence[float] | np.ndarray | None = None,
+    x_max: float | int | str | Sequence[float] | np.ndarray | None = None,
+    case_pack: float | int | str | Sequence[float] | np.ndarray | None = None,
+    shelf_life: int | float | str | Sequence[float | int | None] | np.ndarray | None = None,
+    shelf_life_dist_col: str = "shelf_life_distribution",
+    clt_threshold: int = 30,
+    holding_cost: float | str | Sequence[float] | np.ndarray | None = None,
+    period_mu: np.ndarray | None = None,
+    period_std: np.ndarray | None = None,
+    out_col_name: str = "target_inventory",
+    group_cols: list[str] | None = None,
+    rounding: str = "round",
+    method: str = "auto",
+    polish_discrete: bool = True,
+    raise_on_infeasible: bool = True,
+) -> pd.DataFrame:
+    """
+    DataFrame wrapper around :func:`solve_constrained_newsvendor_kings` supporting per-store/period
+    grouping, multi-resource ``constraints``, ``x_min``, ``x_max``, ``case_pack``, ``holding_cost``,
+    and ``shelf_life`` perishability.
+    """
+    mu_arr = np.asarray(mu_ddlt, dtype=np.float64)
+    sig_arr = np.asarray(sigma_king, dtype=np.float64)
+    work_df = df.copy()
+    if shelf_life_dist_col not in work_df.columns and shelf_life is not None:
+        try:
+            work_df = compute_shelf_life_demand(
+                work_df,
+                shelf_life=shelf_life,
+                clt_threshold=clt_threshold,
+                out_col=shelf_life_dist_col,
+            )
+        except ValueError:
+            if period_mu is None or period_std is None:
+                raise
+            sl_arr = _resolve_shelf_life_array(work_df, shelf_life)
+            p_mu = np.asarray(period_mu, dtype=np.float64)
+            p_sd = np.asarray(period_std, dtype=np.float64)
+            work_df[shelf_life_dist_col] = [
+                (
+                    GaussianDemandDistribution(
+                        max(0.0, float(sl_arr[i]) * float(p_mu[i])),
+                        math.sqrt(max(0.0, float(sl_arr[i]))) * max(0.0, float(p_sd[i])),
+                    )
+                    if sl_arr[i] > 0
+                    else None
+                )
+                for i in range(len(work_df))
+            ]
+
+    r_norm = str(rounding).strip().lower()
+    if r_norm in ("exact", "continuous"):
+        r_norm = "none"
+    eff_cp = (1 if (case_pack is None and r_norm != "none") else case_pack)
+
+    work_df["demand_distribution"] = [
+        GaussianDemandDistribution(float(mu_arr[i]), float(sig_arr[i]))
+        for i in range(len(work_df))
+    ]
+    return _solve_constrained_newsvendor_df(
+        work_df,
+        total_budget=total_budget,
+        constraints=constraints,
+        A=A,
+        b=b,
+        x_min=x_min,
+        x_max=x_max,
+        case_pack=eff_cp,
+        shelf_life=None,
+        shelf_life_dist_col=shelf_life_dist_col,
+        clt_threshold=clt_threshold,
+        holding_cost=holding_cost,
+        out_col_name=out_col_name,
+        group_cols=group_cols,
+        quantile_rounding=r_norm,
+        method=method,
+        polish_discrete=polish_discrete,
+        raise_on_infeasible=raise_on_infeasible,
+    )
 

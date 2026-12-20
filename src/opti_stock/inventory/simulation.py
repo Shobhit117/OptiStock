@@ -52,6 +52,7 @@ from opti_stock.ddlt import (
 from opti_stock.distributions.discrete import DiscreteDistribution
 from opti_stock.inventory.newsvendor import (
     _solve_constrained_newsvendor_df,
+    _solve_constrained_newsvendor_kings_df,
     _solve_multi_product_newsvendor,
     _solve_multi_product_newsvendor_kings,
 )
@@ -1717,6 +1718,19 @@ def _resolve_newsvendor_kings(
     forecast_suffix: str,
     seasonal_period: int | None,
     context: PolicyContext,
+    constraints: dict[str, float | dict[Any, float]] | None = None,
+    A: Any = None,
+    b: Any = None,
+    x_min: Any = None,
+    x_max: Any = None,
+    case_pack: Any = None,
+    shelf_life: Any = None,
+    shelf_life_dist_col: str = "shelf_life_distribution",
+    clt_threshold: int = 30,
+    holding_cost: Any = None,
+    opt_method: str = "auto",
+    polish_discrete: bool = True,
+    raise_on_infeasible: bool = True,
 ) -> pd.DataFrame:
     p_label = "newsvendor_forecast_kings" if use_forecast else "newsvendor_kings"
     missing_econ = [c for c in ("sell_price", "purchase_cost", "shortage_penalty") if c not in out.columns]
@@ -1735,7 +1749,7 @@ def _resolve_newsvendor_kings(
         if seasonal_period is not None
         else parse_time_granularity(context.freq).primary_seasonal_period
     )
-    hist_method = "trailing" if kings_method.lower().strip() == "model" else kings_method.lower().strip()
+    hist_method = "trailing" if kings_method.lower().strip() in ("model", "auto", "oda", "lagrangian", "highs") else kings_method.lower().strip()
     mu_d, std_d = _compute_historical_demand_moments(
         out=out,
         history=context.history,
@@ -1761,6 +1775,45 @@ def _resolve_newsvendor_kings(
         out["kings_cycle_stock"] = mu_ddlt
     out["kings_sigma"] = sigma_king
     nv_budget = budget if isinstance(budget, dict) else float(budget)
+
+    use_generalized = (
+        constraints is not None
+        or A is not None
+        or b is not None
+        or x_min is not None
+        or x_max is not None
+        or case_pack is not None
+        or shelf_life is not None
+        or holding_cost is not None
+        or shelf_life_dist_col in out.columns
+        or opt_method != "auto"
+    )
+    if use_generalized:
+        return _solve_constrained_newsvendor_kings_df(
+            out,
+            mu_ddlt=mu_ddlt,
+            sigma_king=sigma_king,
+            total_budget=nv_budget,
+            constraints=constraints,
+            A=A,
+            b=b,
+            x_min=x_min,
+            x_max=x_max,
+            case_pack=case_pack,
+            shelf_life=shelf_life,
+            shelf_life_dist_col=shelf_life_dist_col,
+            clt_threshold=clt_threshold,
+            holding_cost=holding_cost,
+            period_mu=mu_d,
+            period_std=std_d,
+            out_col_name=context.target_col,
+            group_cols=context.group_cols,
+            rounding=r_norm,
+            method=opt_method,
+            polish_discrete=polish_discrete,
+            raise_on_infeasible=raise_on_infeasible,
+        )
+
     return _solve_multi_product_newsvendor_kings(
         out,
         mu_ddlt=mu_ddlt,
