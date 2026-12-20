@@ -155,6 +155,11 @@ def parse_args():
             "or 'auto' for max(L) + cycle_time (default: 0)."
         ),
     )
+    parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip automatic SvgFlow HTML report generation at the end of the pipeline run.",
+    )
     return parser.parse_args()
 
 
@@ -204,6 +209,7 @@ def main(
     baseline="none",
     baseline_window=56,
     warmup_periods=0,
+    no_report=False,
 ):
     setup_logging(log_file=log_file, level=log_level)
     pipeline_t0 = time.perf_counter()
@@ -442,6 +448,14 @@ def main(
         summary_str = quantile_metrics.groupby('quantile')[['pinball_loss', 'coverage']].mean().to_string()
         logger.info("Quantile evaluation summary (saved to %s):\n%s", qm_path, summary_str)
     logger.info("Pipeline finished in %.2fs", time.perf_counter() - pipeline_t0)
+    if not no_report:
+        try:
+            from opti_stock.reporting import build_pipeline_report
+
+            rep_p = build_pipeline_report(out_dir, suffix=suffix)
+            logger.info("Auto-generated SvgFlow pipeline HTML report: %s", rep_p)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Skipped automatic SvgFlow report generation: %s", exc)
 
 
 if __name__ == '__main__':
@@ -464,4 +478,5 @@ if __name__ == '__main__':
         baseline=args.baseline,
         baseline_window=args.baseline_window,
         warmup_periods=args.warmup_periods,
+        no_report=args.no_report,
     )

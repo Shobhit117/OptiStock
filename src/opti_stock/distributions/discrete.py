@@ -682,6 +682,31 @@ class DiscreteDistribution(PredictiveDistribution):
         trunc = None if any(t is None for t in rv_truncs) else float(self.max * max(rv_truncs, default=0.0))
         return DiscreteDistribution(pmf, overall_min, bin_size, truncation_tol=trunc)
 
+    def to_svgflow(
+        self,
+        *,
+        title: str | None = None,
+        xlabel: str = "Demand (units)",
+        show_cdf: bool = True,
+        service_levels: tuple[float, ...] = (0.90, 0.95),
+        height: int = 360,
+        width: int = 860,
+        theme: str = "ocean",
+    ):
+        """Render the discrete PMF (and optional step CDF) as a publication-quality SvgFlow canvas."""
+        from opti_stock.reporting.charts import plot_discrete_distribution
+
+        return plot_discrete_distribution(
+            self,
+            title=title,
+            xlabel=xlabel,
+            show_cdf=show_cdf,
+            service_levels=service_levels,
+            height=height,
+            width=width,
+            theme=theme,
+        )
+
     def plot(self, label : str = None
                  , title : str = None
                  , xlabel : str = None

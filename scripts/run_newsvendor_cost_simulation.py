@@ -743,6 +743,8 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--include-ddlt-round", action="store_true", default=True)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--no-report", action="store_true", help="Skip automatic SvgFlow HTML report & slide generation.")
+    parser.add_argument("--no-slides", action="store_true", help="Skip automatic SvgFlow HTML slide deck generation.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     # Internal single-section subprocess worker flags:
     parser.add_argument("--_worker-store", type=str, default=None, help=argparse.SUPPRESS)
@@ -1762,6 +1764,14 @@ def main() -> None:
         out_dir,
         time.perf_counter() - bench_t0,
     )
+    if not args.no_report:
+        try:
+            from opti_stock.reporting import build_newsvendor_report
+
+            rep_p, sld_p = build_newsvendor_report(out_dir, generate_slides=not args.no_slides)
+            logger.info("Auto-generated SvgFlow HTML report: %s%s", rep_p, f" and slides: {sld_p}" if sld_p else "")
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Skipped automatic SvgFlow report generation: %s", exc)
 
 
 if __name__ == "__main__":

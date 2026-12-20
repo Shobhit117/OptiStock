@@ -499,6 +499,16 @@ def parse_args() -> argparse.Namespace:
         help="Save per-(store, section) checkpoints and resume from already-completed sections if interrupted.",
     )
     parser.add_argument(
+        "--no-report",
+        action="store_true",
+        help="Skip automatic SvgFlow HTML report and slide deck generation at the end of the run.",
+    )
+    parser.add_argument(
+        "--no-slides",
+        action="store_true",
+        help="Skip automatic 16:9 HTML slide deck generation while still building the interactive HTML report.",
+    )
+    parser.add_argument(
         "--log-level",
         type=str,
         default="INFO",
@@ -1316,6 +1326,14 @@ def main() -> None:
         )
 
     logger.info("All simulation tables saved to %s", output_dir)
+    if not args.no_report:
+        try:
+            from opti_stock.reporting import build_inventory_policy_report
+
+            rep_p, sld_p = build_inventory_policy_report(output_dir, generate_slides=not args.no_slides)
+            logger.info("Auto-generated SvgFlow HTML report: %s%s", rep_p, f" and slides: {sld_p}" if sld_p else "")
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Skipped automatic SvgFlow report generation: %s", exc)
 
 
 if __name__ == "__main__":

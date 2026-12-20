@@ -151,6 +151,15 @@ _LAZY_EXPORTS: dict[str, str] = {
     "attach_dynamic_economics": "inventory.economics",
     "summarize_economic_scenario": "inventory.economics",
     "validate_economic_dataframe": "inventory.economics",
+    # reporting & visualization (svgflow)
+    "build_forecast_report": "reporting.builders",
+    "build_inventory_policy_report": "reporting.builders",
+    "build_newsvendor_report": "reporting.builders",
+    "build_pipeline_report": "reporting.builders",
+    "build_m5_suite_report": "reporting.builders",
+    "generate_experiment_artifacts": "reporting.builders",
+    "plot_discrete_distribution": "reporting.charts",
+    "build_optistock_pipeline_flow": "reporting.charts",
     # utils
     "setup_logging": "logging_utils",
 }

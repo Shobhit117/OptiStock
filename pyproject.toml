@@ -19,13 +19,14 @@ dependencies = [
 catboost = ["catboost"]
 xgboost = ["xgboost"]
 glm = ["statsmodels"]
-plot = ["matplotlib"]
+report = ["svgflow>=1.4.3"]
+plot = ["svgflow>=1.4.3", "matplotlib"]
 # Extra dependencies for the M5 example scripts (download + Polars preprocessing + Parquet I/O)
 m5 = ["polars", "pyarrow", "requests"]
 # Optional: makes NumPy FFT available inside Numba kernels (otherwise a pure-Numba radix-2 FFT is used)
 fft = ["rocket-fft"]
-all = ["catboost", "xgboost", "statsmodels", "matplotlib", "polars", "pyarrow", "requests", "rocket-fft"]
-dev = ["pytest", "catboost", "statsmodels", "matplotlib", "polars", "pyarrow", "requests"]
+all = ["catboost", "xgboost", "statsmodels", "svgflow>=1.4.3", "matplotlib", "polars", "pyarrow", "requests", "rocket-fft"]
+dev = ["pytest", "catboost", "statsmodels", "svgflow>=1.4.3", "matplotlib", "polars", "pyarrow", "requests"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
