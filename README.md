@@ -1,83 +1,122 @@
 # OptiStock
 
-**From probabilistic demand forecasts to inventory decisions — in one Python library.**
-
-Most forecasting projects stop at a point forecast. Replenishment decisions, however, need the **full distribution of demand over the lead time and review period**, combined with unit economics and operational constraints. OptiStock connects every step of that chain — forecasting, uncertainty propagation, target-inventory policies and multi-period simulation — on top of fast, Numba-accelerated discrete distribution algebra.
+**An experimental framework for probabilistic demand forecasting, stochastic lead-time propagation, multi-resource newsvendor optimization, and multi-period inventory simulation.**
 
 ```mermaid
 flowchart LR
-    A["Sales history<br/>+ calendar, price, promo"] --> B["DiscreteTimeSeries<br/>leak-free features"]
-    B --> C["Forecaster<br/>GLM · CatBoost · XGBoost · count GBTs · router"]
+    A["Sales history<br/>+ calendar, price, OOS"] --> B["DiscreteTimeSeries<br/>leak-free features & EM de-censoring"]
+    B --> C["Forecaster<br/>GLM · CatBoost · XGBoost · count/hurdle · router"]
     C --> D["Daily predictive<br/>distributions"]
-    D --> E["DDLT<br/>lead time + review period"]
-    E --> F["Target inventory<br/>quantile · King's · newsvendor"]
-    F --> G["Inventory simulation<br/>fill rate · stock · cost"]
+    D --> E["DDLT propagation<br/>direct / FFT convolution & Gaussian"]
+    E --> F["Target optimization<br/>quantile · King's · ODA / MILP newsvendor"]
+    F --> G["Multi-period simulation<br/>service · waste · accrual cost"]
 ```
 
 > [!NOTE]
-> **Status:** v0.3 (alpha) — the public API may still change. OptiStock is installed as the `opti-stock` distribution and imported as **`opti_stock`**.
+> **Project Status:** Completed research prototype (`v0.3.0`, archived on GitHub; not published to PyPI). This repository preserves the modular Python implementation (`import opti_stock`), mathematical formulations, and reproducible M5 benchmark suite developed to study how probabilistic demand forecasts interact with downstream inventory decisions.
 
 ---
 
-## Why OptiStock?
+## Core Technical Contributions
 
-| You want to… | OptiStock gives you… |
-|---|---|
-| Forecast intermittent, count-valued retail demand | Poisson / negative-binomial / zero-hurdle GLMs, count GBTs and multi-quantile gradient boosting that all return proper **discrete** predictive distributions |
-| Know how much stock covers the next *L* days | Exact **demand during lead time (DDLT)** distributions under stochastic lead times and periodic review (direct / FFT convolutions in Numba) |
-| Turn forecasts into decisions | Service-level quantile targets, classical **King's formula**, hybrid forecast + King's, and **budget-constrained multi-product newsvendor** |
-| Check that decisions actually work | **Numba-parallel inventory simulation** with lost sales or backorders, warm-up, Monte Carlo bands and accrual cost / P&L KPIs |
-| Trust your uncertainty estimates | WMAPE, pinball, CRPS, discrete **PIT calibration**, WSPL and DDLT-level calibration reports |
-| Use rich calendars | Gregorian, event and **Hindu lunisolar** calendars, festival-aligned annual lags and event-lift features as pluggable feature blocks |
+OptiStock integrates four distinct methodological components within a unified Numba-accelerated computational pipeline:
 
-## Feature overview
+### 1. Probabilistic Demand Modeling
+- **Statistical & ML count/quantile forecasters** — Poisson, negative-binomial (NB2), and zero-hurdle GLMs (`GLMForecaster`); parametric count and hurdle boosted trees (`CatBoostCountForecaster`, GPU-native `XGBoostCountForecaster`, `XGBoostHurdleForecaster`); joint multi-horizon quantile boosting (`CatBoostQuantileForecaster`, vector-leaf `XGBoostQuantileForecaster`); conditional-mean boosting (`XGBoostMeanForecaster`); and Syntetos–Boylan (SBC) demand-regime routing (`RegimeRouterForecaster`). → [Models Guide](docs/guides/models.md)
+- **Leak-free panel engineering & stockout de-censoring** — Arbitrary time granularities (`TimeGranularity`), future-known covariates, Gregorian / event / Hindu lunisolar calendars with festival-aligned annual lags, and Numba-parallel right-censored EM out-of-stock de-censoring (`decensor_oos`). → [Feature Engineering Guide](docs/guides/feature-engineering.md)
 
-- **Forecasting models** — `GLMForecaster` (Poisson / NB / hurdle, SBC regime partitioning), global multi-horizon `CatBoostQuantileForecaster`, GPU-native `XGBoostQuantileForecaster`, `XGBoostMeanForecaster`, parametric `XGBoostCountForecaster` & `XGBoostHurdleForecaster` (GPU/CPU Poisson / NB / hurdle), `CatBoostCountForecaster` (Poisson / NB / hurdle), `RegimeRouterForecaster`, and `EmpiricalQuantileForecaster` baselines. → [Model guide](docs/guides/models.md)
-- **Feature engineering** — leak-free lags and rolling statistics, future-known covariates (planned promotions, prices, holidays), calendar dimensions with annual anchors, event lifts, hierarchy features, intraday features. → [Feature-engineering guide](docs/guides/feature-engineering.md)
-- **Any time granularity** — daily, weekly, monthly or sub-daily panels via `TimeGranularity`. → [Tutorial 11](docs/tutorials/11-time-granularity.md)
-- **Distribution algebra** — `DiscreteDistribution` with convolution, random sums, quantiles, CDF, CRPS and sampling; quantile grids → proper PMFs. → [Tutorial 10](docs/tutorials/10-distribution-algebra.md)
-- **Inventory layer** — DDLT, target policies, newsvendor solvers, synthetic unit economics and budgets, simulation KPIs. → [Inventory guide](docs/guides/inventory.md)
-- **Train once, predict many times** — self-contained model bundles (`save` / `load_forecaster` / `predict_from_raw`) that replay feature engineering on new raw data. → [Tutorial 05](docs/tutorials/05-save-load-production.md)
+### 2. Stochastic Lead-Time Modeling
+- **Discrete distribution algebra** — Exact PMF arithmetic (`DiscreteDistribution`), adaptive direct vs. radix-2 FFT convolution in Numba, stochastic lead-time mixtures (`DDLTCalculator`), quantile-grid-to-PMF inversion, and moment-matched Gaussian / CLT approximations. → [Inventory Math](docs/theory/inventory-math.md) · [Tutorial 10](docs/tutorials/10-distribution-algebra.md)
+- **Distributional evaluation** — Non-randomized discrete Probability Integral Transform (PIT), CRPS, Weighted Scaled Pinball Loss (WSPL), Pinball WMAPE, and convolved DDLT dispersion diagnostics across rolling-origin folds. → [Evaluation Guide](docs/guides/evaluation.md)
+
+### 3. Mathematical Optimization
+- **Multi-product, multi-resource constrained newsvendor** — Single-location separable convex optimization (`solve_constrained_newsvendor`) subject to general linear resource constraints $A x \le b$ (working capital, shelf volume, weight, category sub-budgets), MOQ bounds, discrete `case_pack` lattices, and finite `shelf_life` perishability (via economically weighted protection/shelf-life mixture CDFs).
+- **Structure-exploiting dual & MILP solvers** — Compiled Numba **Optimal Distribution Algorithm (`method="oda"`)** using Moreau-Yosida $\eta$-smoothed coordinate 1D binary searches with $O(1)$ telescoping slope queries and certified weak-duality optimality bounds (`dual_lower_bound`, `optimality_gap`), paired with a **zero-SOS2 incremental-delta HiGHS LP/MILP (`method="highs"`)** for mixed-sign constraints and exact lattice branch-and-cut. → [Multi-Constraint Newsvendor Theory](docs/theory/constrained-newsvendor.md)
+
+### 4. Inventory Policy Evaluation
+- **Multi-period replenishment simulation** — Numba-parallel trajectory and Monte Carlo simulation (`InventorySimulator`) supporting lost sales or backorders, warm-up burn-in, MOQs, case packs, FIFO shelf-life expiration, composable policies (`QuantilePolicy`, `KingsPolicy`, `ForecastKingsPolicy`, `NewsvendorPolicy`), causal synthetic retail economic scenarios, accrual operational cost / P&L accounting, and SvgFlow interactive HTML reports (`opti_stock.reporting`). → [Inventory Guide](docs/guides/inventory.md) · [Synthetic Economics](docs/theory/synthetic-economics.md)
+
+---
+
+## Key Empirical & Algorithmic Findings
+
+Summary of results from rolling-origin benchmarks on the **M5 Walmart** dataset (up to **9,147 SKUs** across `CA_1`, `TX_1`, `WI_1`, 7 lead-time distributions, and 5 economic scenarios × 4 budget regimes; full details in **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)**):
+
+1. **Simple statistical models remain competitive.**  
+   Zero-hurdle GLMs matched gradient-boosted trees within `< 0.2%` on daily CRPS and `< 0.7%` on convolved DDLT CRPS across 6.57M daily horizon observations at 15–25× lower CPU compute cost—and achieved the **#1 lowest pooled operational cost (`$41.81M`, winning `66 / 140` regime cells)** when paired with an exposure-aligned multi-product newsvendor (`E11`).
+2. **Explicit DDLT propagation outperforms Gaussian baselines—especially in upper tails and disrupted lead times.**  
+   Across 140 exposure-aligned lost-sales newsvendor regimes (`E11`), **all six exact DDLT policies ranked `#1`–`#6` on pooled cost**, winning **`132 / 140` cells (`94.3%`)** vs. `0 / 140` for pure King's formula. On service-level frontiers, exact DDLT reduced lost sales by 39%–40% at `q = 0.95` (`E6/E7`) and saved up to **20.3% iso-service on-hand stock** under backordering on disrupted bimodal lead times (`E10`), while hybrid ML point forecasts + rounded King's safety stock remained strong, fast baselines at moderate fill rates (`85%–91%`).
+3. **Statistical calibration translates into economic value only when the decision model is physically aligned.**  
+   Under a naive single-review holding cost $h_i R$ (`E8/E9`), querying inflated `0.90–0.98` quantiles on multi-day lost-sales windows penalized `glm_hurdle`'s calibrated right tail by **+\$3.73M**, dropping it from **#1 to #8** and creating an artificial preference for tight budgets. Scaling holding cost over the $(\mathbb{E}[L_i] + R)$-period exposure cycle (`E11`, Huh et al., 2009) cut unconstrained portfolio cost by **\$2.3M–\$3.4M (−19% to −25%)**, restored convex budget monotonicity, and reconciled statistical calibration with realized economic performance.
+4. **Inventory policy mechanics matter as much as model architecture.**  
+   Integer discretization (`round` vs. `ceil` caused a **\$7.1M** shadow-price distortion on `nv_xgb_mean_kings_ceil`), simulation warm-up burn-in, and lost-sales clamping vs. backorder carryover materially alter operational outcomes—often more than swapping GBDT architectures. Even among DDLT models, specialization persists (`xgb_count_hurdle` leads unconstrained and perishable high-holding cells; `glm_hurdle` leads capital-rationed cells).
+5. **Exploiting optimization structure pays off.**  
+   The specialized Numba Lagrangian coordinate binary-search solver (`method="oda"`) achieved objective values within `< 0.3%–1.5%` of exact zero-SOS2 HiGHS MILP (`method="highs"`) with certified duality bounds while executing **26–32× faster** in 1,000-SKU multi-resource benchmarks (tested with and without shelf-life perishability).
+
+---
+
+## Conclusion
+
+Extensive experiments on the M5 retail dataset demonstrate that probabilistic demand forecasting and downstream inventory optimization must be co-designed rather than evaluated in silos. When the decision rule properly accounts for multi-period exposure holding costs ($h_i(\mathbb{E}[L_i] + R)$) and unbiased integer rounding, calibrated discrete DDLT distributions consistently outperform Gaussian safety-stock approximations across multi-product working-capital regimes—with SBC-routed count-hurdle boosting leading unconstrained and perishable portfolios and zero-hurdle GLMs leading under tight capital rationing. Conversely, a mis-specified holding horizon ($h_i R$) or naive ceiling rounding can completely invert forecasting model rankings.
+
+OptiStock provides a completed, modular computational testbed for reproducing and studying these statistical, algorithmic, and operational trade-offs. Potential extensions—such as cross-period demand covariance, decision-focused policy learning, and dynamic stochastic lost-sales programming—remain outside the scope of this project.
+
+Read the full experimental synthesis, limitations, and tables in **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)**.
 
 ---
 
 ## Installation
 
-Requires **Python ≥ 3.10**.
+Requires **Python ≥ 3.10**. Clone the repository and install in editable mode:
 
 ```bash
-git clone https://github.com/<your-github-user>/OptiStock.git
+git clone https://github.com/Shobhit117/OptiStock.git
 cd OptiStock
 python -m venv .venv
 # Linux/macOS: source .venv/bin/activate      Windows: .venv\Scripts\Activate.ps1
-pip install -e .              # core library
-pip install -e ".[m5,dev]"    # + M5 example scripts and the test suite
-pip install -e ".[fft]"       # optional: rocket-fft for NumPy FFT inside Numba
+
+pip install -e ".[all,dev]"    # full research environment (models, M5 scripts, FFT, reporting, pytest)
 ```
 
-| Extra | Adds | Needed for |
+| Extra | Packages added | Purpose |
 |---|---|---|
-| *(core)* | numpy, pandas, scipy, statsmodels, numba, catboost, xgboost, matplotlib | the library |
-| `m5` | polars, pyarrow, requests | downloading / processing M5, Parquet I/O |
-| `fft` | rocket-fft | optional faster FFT path inside Numba |
-| `dev` | pytest (+ `m5` dependencies) | running the tests |
-
-GPU training (CatBoost / XGBoost CUDA) is optional. See [Getting started](docs/getting-started.md) for details and troubleshooting.
+| *(core)* | `numpy`, `pandas`, `scipy`, `numba` | Distribution algebra, DDLT kernels, ODA/HiGHS solvers, simulator |
+| `glm` / `catboost` / `xgboost` | `statsmodels` / `catboost` / `xgboost` | Individual forecasting model backends |
+| `m5` | `polars`, `pyarrow`, `requests` | Downloading, verifying, and partitioning the M5 dataset |
+| `fft` | `rocket-fft` | Optional NumPy FFT acceleration inside Numba (falls back to pure-Numba radix-2 FFT) |
+| `report` / `plot` | `svgflow>=1.4.3` (+ `matplotlib`) | Standalone interactive HTML experiment reports & 16:9 slide decks |
+| `all` | All optional runtime extras above | Complete experimentation setup |
+| `dev` | `pytest` + test dependencies | Running the unit and numerical verification suite |
 
 ---
 
-## Quick start
+## Reproducible End-to-End Example
 
 ```python
+import numpy as np
+import pandas as pd
 from opti_stock import (
     DiscreteDistribution,
     DiscreteTimeSeries,
     GLMForecaster,
+    QuantilePolicy,
     compute_lead_time_demand,
     simulate_inventory,
 )
 
-# 1. Leak-free panel features from a long DataFrame (store_id, item_id, day, demand)
+# 1. Synthetic two-SKU daily panel (self-contained, runs in ~2 seconds)
+rng = np.random.default_rng(42)
+days = np.arange(1, 121)
+sales_df = pd.DataFrame(
+    [
+        {"store_id": "S1", "item_id": f"SKU_{i}", "day": int(d), "demand": int(rng.poisson(mu))}
+        for i, mu in enumerate([4.5, 1.2])
+        for d in days
+    ]
+)
+calendar_df = pd.DataFrame({"day": days, "wday": (days - 1) % 7})
+
+# 2. Leak-free panel features + zero-hurdle count GLM
 ts = DiscreteTimeSeries(
     sales_df,
     ts_id_cols=["store_id", "item_id"],
@@ -88,121 +127,95 @@ ts = DiscreteTimeSeries(
 )
 ts.add_calendar_features(calendar_df, day_of_week_col="wday")
 
-# 2. Fit a zero-hurdle count GLM (or CatBoostQuantileForecaster / XGBoostQuantileForecaster)
 forecaster = GLMForecaster(train_groups=["store_id"], hurdle=True, velocity_tiers="demand_regime")
 forecaster.fit(ts)
-forecaster.save("artifacts/glm_bundle")            # reload anytime via load_forecaster()
 
-# 3. Demand during stochastic lead time (+ 1-day review period)
-lead_time = {"CA_1": DiscreteDistribution.from_parametric("poisson", (3.0, 1))}
+# 3. Propagate daily distributions through stochastic supplier lead time + 1-day review period
+lead_time = {"S1": DiscreteDistribution.from_parametric("poisson", (2.0, 1))}
 ddlt = compute_lead_time_demand(
-    ts, forecaster, lead_time=lead_time, lead_time_keys=["store_id"],
-    cycle_time=1, return_distribution=True, pred_first_period=False,
+    ts,
+    forecaster,
+    lead_time=lead_time,
+    lead_time_keys=["store_id"],
+    cycle_time=1,
+    return_distribution=True,
+    pred_first_period=False,
 )
 
-# 4. Simulate a 95% service-level replenishment policy
+# 4. Multi-period lost-sales simulation with 7-day warm-up burn-in
 result = simulate_inventory(
-    ddlt, lead_time=lead_time, lead_time_keys=["store_id"],
-    policy="quantile", service_level=0.95, ts_id_cols=["store_id", "item_id"],
-    n_mc_simulations=100,
+    ddlt,
+    lead_time=lead_time,
+    lead_time_keys=["store_id"],
+    policy=QuantilePolicy(service_level=0.95, rounding="round"),
+    ts_id_cols=["store_id", "item_id"],
+    warmup_periods=7,
+    n_mc_simulations=50,
 )
 print(result.summary_df[["fill_rate", "cycle_service_level", "avg_on_hand"]])
 ```
 
-Continue with the [5-minute quick-start tutorial](docs/tutorials/01-quickstart.md), which explains every step and output.
-
----
-
-## Documentation
-
-| | |
-|---|---|
-| 🚀 [Getting started](docs/getting-started.md) | Installation, first forecast, troubleshooting |
-| 🧠 [Core concepts](docs/concepts.md) | The pipeline, data contracts, horizons, distributions, glossary |
-| 🎓 [Tutorials](docs/tutorials/README.md) | 12 hands-on, step-by-step tutorials with learning paths |
-| 📚 [Guides](docs/index.md#guides) | Architecture, feature engineering, models, evaluation, inventory, performance, scripts |
-| 📐 [Theory](docs/index.md#theory) | Inventory math, multi-constraint newsvendor (Lagrangian & MILP), synthetic economics, GLM-tree note, [slides (PDF)](docs/slides/prob_forecasting_main.pdf) |
-| 📊 [Experiments](docs/EXPERIMENTS.md) | Every benchmark on M5, headline results and exact reproduction commands |
-
-Start at the **[documentation home](docs/index.md)**.
-
----
-
-## Results at a glance
-
-Highlights from our full-scale M5 Walmart benchmarks (**9,147 SKUs** across `CA_1`, `TX_1`, `WI_1`, 7 lead-time regimes, 5 synthetic retail economic scenarios × 4 budget regimes):
-
-- **Calibration & speed**: `GLMForecaster(hurdle=True)` matches GBDT CRPS within `< 0.7%` across 6.57M horizon observations at 15–25× faster CPU runtime; GPU vector-leaf `XGBoostQuantileForecaster` trains in **~46s per 3,049-SKU store** with **0.00% raw quantile crossings**.
-- **Operational service**: In steady state (`warmup_periods=14`, `q=0.95`), exact DDLT policies cut lost sales by **39%–40%** vs. pure King's formula and **18%–20%** vs. hybrid forecast-King's, saving up to **9.9% on-hand stock** on disrupted bimodal lead times.
-- **Accrual operational cost (6,720 newsvendor portfolio simulations)**: Exact DDLT newsvendor (`round`) reduces total operational cost (holding + underage) by up to **−12.2%** (`perishable_high_holding`), **−12.1%** (`high_contrast_portfolio`), and **−15.4%** (`service_critical_high_penalty`) vs. King's formula.
-
-Full details, tables and reproduction commands: **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md)**.
-
----
-
-## Reproducing the M5 experiments
+### Reproducing the M5 Benchmarks
 
 ```bash
-pip install -e ".[m5,dev]"
-python scripts/process_m5_dataset.py --download                       # download, verify, reshape and partition M5
-python scripts/run_m5_pipeline.py --model glm --stores CA_1           # forecast → DDLT → targets → simulation
-python scripts/run_m5_experiments.py --stores CA_1 --max-sections 2 --sample-skus 100   # quick multi-section benchmark
+python scripts/process_m5_dataset.py --download                                         # download & partition M5
+python scripts/generate_m5_economic_scenarios.py --stores CA_1 TX_1 WI_1 --train-end-day 1913
+python scripts/run_m5_pipeline.py --model glm --stores CA_1                             # end-to-end single-store run
+python scripts/run_m5_experiments.py --stores CA_1 --max-sections 2 --sample-skus 100   # fast 100-SKU smoke benchmark
+python scripts/build_m5_report.py                                                       # build HTML report & slides
 ```
 
-See [Tutorial 12 — M5 end to end](docs/tutorials/12-m5-end-to-end.md), the [scripts reference](docs/guides/scripts.md) and the [experiments summary](docs/EXPERIMENTS.md).
+Exact CLI commands for every experiment (`E1`–`E9`, both 100-SKU smoke runs and full 9,147-SKU reproductions) are documented in **[docs/EXPERIMENTS.md](docs/EXPERIMENTS.md#7-complete-reproduction-guide)**.
 
 ---
 
-## Repository layout
+## Documentation & Mathematical Formulations
+
+| Resource | Contents |
+|---|---|
+| [Documentation Home](docs/index.md) | Full navigation across getting started, core concepts, guides, tutorials, and theory |
+| [Experiments & Reproduction Guide](docs/EXPERIMENTS.md) | Consolidated E1–E9 benchmark tables, reproduction CLI commands, limitations, and conclusion |
+| [Inventory & DDLT Math](docs/theory/inventory-math.md) | Mixture-of-convolutions DDLT, periodic-review physics, King's formula, accrual cost identities |
+| [Multi-Constraint Newsvendor Theory](docs/theory/constrained-newsvendor.md) | Separable convex formulation, perishable mixture CDF, Moreau-Yosida smooth Numba ODA, zero-SOS2 HiGHS LP/MILP |
+| [Synthetic Retail Economics](docs/theory/synthetic-economics.md) | Causal hierarchical generative model for margins, holding, goodwill penalties, and budgets |
+| [GLM-Tree Research Note](docs/theory/glmtree.md) · [Theory Slides (PDF)](docs/slides/prob_forecasting_main.pdf) | Theoretical note on Stochastic-EM GLM trees and Beamer presentation deck |
+| [Tutorials (01–12)](docs/tutorials/README.md) · [Guides](docs/index.md#guides) | Step-by-step tutorials and API/architecture references |
+
+---
+
+## Repository Layout
 
 ```text
 src/opti_stock/
-├── distributions/   discrete PMF algebra · quantile → distribution tools
-├── models/          GLM · CatBoost quantile & count · XGBoost quantile & mean · router · empirical baseline · legacy
-├── features/        calendars (Gregorian · Hindu · events) · CalendarDimension · feature blocks
-├── evaluation/      WMAPE · pinball · PIT · WSPL · rolling-origin sections · DDLT calibration
-├── inventory/       newsvendor solvers · synthetic economics · multi-period simulation
-├── ddlt.py          Numba kernels + DDLTCalculator
-├── time_series.py   DiscreteTimeSeries · TimeSeriesFeatureSpec · demand-regime classification
+├── distributions/   discrete PMF algebra · quantile-to-PMF inversion · method-of-moments utilities
+├── models/          GLM · CatBoost quantile & count · XGBoost quantile, count/hurdle & mean · SBC router · baselines
+├── features/        Gregorian, Hindu lunisolar & event calendars · CalendarDimension · pluggable feature blocks
+├── evaluation/      WMAPE · pinball · non-randomized discrete PIT · WSPL · DDLT calibration · rolling sections
+├── inventory/       ODA & HiGHS constrained newsvendor solvers · composable policies · synthetic economics · simulator
+├── reporting/       SvgFlow interactive HTML benchmark reports & 16:9 slide deck builders
+├── ddlt.py          Numba kernels (direct / radix-2 FFT convolution, PMF quantiles, CRPS) & DDLTCalculator
+├── time_series.py   DiscreteTimeSeries · TimeSeriesFeatureSpec · SBC regimes · right-censored EM OOS de-censoring
 └── time_granularity.py
-scripts/             M5 data prep, pipeline and experiment runners
-tests/               pytest suite (+ opt-in speed benchmarks)
-notebooks/           Colab notebook for the full M5 benchmark
+scripts/             M5 data prep, end-to-end pipeline, experiment runners, and HTML report builder
+tests/               pytest verification suite (+ opt-in `@pytest.mark.benchmark` timing tests)
+notebooks/           Colab notebook for cloud M5 reproductions
 docs/                guides · tutorials · theory · EXPERIMENTS.md · slides/
 ```
 
-A module-by-module map is in the [architecture guide](docs/guides/architecture.md).
-
 ---
 
-## Development
+## Running the Test Suite
 
 ```bash
-python -m pytest -q                    # full test suite (timing benchmarks skipped)
-python -m pytest -m benchmark -s -q    # speed benchmarks with printed timings
+python -m pytest -q                    # full verification suite (machine-dependent timing benchmarks skipped)
+python -m pytest -m benchmark -s -q    # opt-in Numba & solver speed benchmarks
 ```
-
-Numba kernels are JIT-compiled on first use and cached on disk, so the first run is slower.
-
-### Roadmap
-
-- [x] Leak-free feature engineering with future-known covariates
-- [x] Poisson / NB / hurdle GLMs, global multi-horizon CatBoost, GPU XGBoost multi-quantile, count GBTs, SBC regime router
-- [x] Numba DDLT with adaptive FFT convolution
-- [x] Quantile, King's, hybrid and budgeted multi-product newsvendor policies
-- [x] Multi-period inventory simulation with warm-up, Monte Carlo and accrual cost KPIs
-- [x] Synthetic unit economics and budget scenarios
-- [x] Rolling-origin M5 benchmarks (WMAPE, PIT, WSPL, DDLT calibration, decision simulations)
-- [x] Non-daily time granularities
-- [ ] Further inventory policies ((s, S), (R, s, S)) and constraints (capacity, MOQ) inside the simulation
-- [ ] Rename the import package to `optistock` and publish to PyPI
 
 ---
 
-## Disclaimer
+## Known Limitations & Disclaimer
 
-For research, experimentation and education. The synthetic lead-time and economic inputs used in the M5 experiments do not represent any real retailer; validate data, assumptions, calibration and operational constraints before using outputs for real decisions.
+This repository is provided for research and educational reference:
 
-## Acknowledgements
-
-Uses the [M5 Forecasting Accuracy](https://zenodo.org/records/12636070) dataset, originally released for the M5 competition.
+- **Synthetic operational parameters**: While historical unit sales, calendars, and selling prices in `E1`–`E9` come from the [M5 Forecasting Accuracy](https://zenodo.org/records/12636070) dataset, supplier lead-time distributions, unit margins, holding/shortage parameters, shelf lives, and store budgets are synthetic experimental constructs.
+- **Modeling assumptions**: DDLT convolution assumes conditionally independent forecast errors across horizons within a protection window; `NewsvendorPolicy` applies single-period constrained optimization (`A x <= b`) at each review period rather than multi-period dynamic programming; and M5 benchmarks treat recorded zero sales as uncensored demand. See [Known Limitations & Experimental Assumptions](docs/EXPERIMENTS.md#8-known-limitations--experimental-assumptions) for full methodological caveats.

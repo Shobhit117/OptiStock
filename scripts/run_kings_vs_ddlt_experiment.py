@@ -136,13 +136,14 @@ def aggregate_simulation_across_sections(
 
         tot_demand = int(g["total_demand"].sum())
         tot_sold = int(g["total_sold"].sum())
+        tot_imm_sold = int(g["total_immediate_sold"].sum()) if "total_immediate_sold" in g.columns else tot_sold
         tot_lost = int(g["total_lost_sales"].sum())
         tot_ordered = int(g["total_ordered"].sum())
         tot_arrivals = int(g["total_arrivals"].sum())
         init_inv_total = int(g["initial_inventory_total"].sum()) if "initial_inventory_total" in g.columns else 0
         tot_deployed = init_inv_total + tot_ordered
 
-        fill_rate = float(tot_sold / tot_demand) if tot_demand > 0 else 1.0
+        fill_rate = float(tot_imm_sold / tot_demand) if tot_demand > 0 else 1.0
         stockout_freq = float(np.average(g["stockout_frequency"], weights=w))
         cycle_sl = 1.0 - stockout_freq
         avg_target = float(np.average(g["avg_target_inventory"], weights=w))
@@ -158,6 +159,7 @@ def aggregate_simulation_across_sections(
                 "n_item_days": int(w_sum),
                 "total_demand": tot_demand,
                 "total_sold": tot_sold,
+                "total_immediate_sold": tot_imm_sold,
                 "total_lost_sales": tot_lost,
                 "total_ordered": tot_ordered,
                 "initial_inventory_total": init_inv_total,
@@ -475,6 +477,14 @@ def parse_args() -> argparse.Namespace:
         help="Directory to save simulation benchmark CSV tables and logs.",
     )
     parser.add_argument(
+        "--allow-backlog",
+        action="store_true",
+        help=(
+            "Simulate backordering (allow_backlog=True) instead of lost sales (default: False). "
+            "Under backordering, fill_rate measures Type-2 immediate shelf fulfillment."
+        ),
+    )
+    parser.add_argument(
         "--no-forecast-kings",
         action="store_true",
         help="Disable hybrid forecast-cycle-stock + King's safety-stock policies (fcst_kings_<model>_*).",
@@ -585,10 +595,11 @@ def main() -> None:
         args.max_sections,
     )
     logger.info(
-        "  Replenishment          : cycle_time=%d, kings_window=%d, init_mode=%s, shared_lead_times=True",
+        "  Replenishment          : cycle_time=%d, kings_window=%d, init_mode=%s, allow_backlog=%s, shared_lead_times=True",
         args.cycle_time,
         args.kings_window,
         args.initial_inventory_mode,
+        args.allow_backlog,
     )
     logger.info("  Output directory       : %s (resume=%s)", output_dir, args.resume)
     logger.info("=====================================================================")
@@ -812,6 +823,7 @@ def main() -> None:
                     policy="precomputed",
                     initial_inventory=init_inv,
                     warmup_days=warmup_days,
+                    allow_backlog=args.allow_backlog,
                     lead_times=shared_lt_by_profile[lt_prof_name],
                     group_cols=["cat_id"],
                     random_seed=args.random_seed,

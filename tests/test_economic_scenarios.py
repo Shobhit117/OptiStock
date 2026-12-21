@@ -349,3 +349,61 @@ def test_synthetic_shelf_life_generation_and_end_to_end_perishable_simulation():
     for (st, _d), grp in sim_sl.trajectory_df.groupby(["store_id", "day"], observed=True):
         spend_t = float(np.sum(grp["target_inventory"].to_numpy() * grp["purchase_cost"].to_numpy()))
         assert spend_t <= tight_budgets[st] + 1e-6
+
+
+def test_exposure_holding_horizon_and_backlog_type2_fill_rate():
+    sales_df, prices_df = _make_synthetic_m5_panel(seed=77)
+    lt_long = DiscreteDistribution(np.array([0.3, 0.4, 0.3]), 6, 1)  # E[L] = 7.0, E[L] + R = 8.0
+
+    b_rev = generate_economic_scenario(
+        sales_df=sales_df,
+        prices_df=prices_df,
+        scenario="perishable_high_holding",
+        seed=42,
+        train_end_day=70,
+        cycle_time=1,
+        lead_time=lt_long,
+        holding_horizon="review",
+    )
+    b_exp = generate_economic_scenario(
+        sales_df=sales_df,
+        prices_df=prices_df,
+        scenario="perishable_high_holding",
+        seed=42,
+        train_end_day=70,
+        cycle_time=1,
+        lead_time=lt_long,
+        holding_horizon="exposure",
+    )
+    ec_rev = b_rev.sku_economics_df
+    ec_exp = b_exp.sku_economics_df
+
+    # Physical daily holding cost and purchase cost remain bit-for-bit identical:
+    np.testing.assert_allclose(ec_rev["unit_holding_cost"], ec_exp["unit_holding_cost"], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(ec_rev["purchase_cost"], ec_exp["purchase_cost"], rtol=0, atol=1e-12)
+
+    # Exposure holding overage cost equals h * (E[L] + R) = 8 * h (even when > purchase_cost -> v < 0):
+    expected_co = 8.0 * ec_exp["unit_holding_cost"].to_numpy()
+    actual_co = (ec_exp["purchase_cost"] - ec_exp["salvage_value"]).to_numpy()
+    np.testing.assert_allclose(actual_co, expected_co, rtol=1e-5)
+    assert np.all(ec_exp["unconstrained_crit_fractile"].to_numpy() < ec_rev["unconstrained_crit_fractile"].to_numpy())
+    assert validate_economic_dataframe(ec_exp)["valid"] is True
+
+    # Type-2 immediate fill rate under allow_backlog=True stays strictly in [0, 1) when backorders occur:
+    eval_df = sales_df[sales_df["day"] > 70].rename(columns={"demand": "target_t_plus_0"}).copy()
+    eval_df["target_inventory"] = 2  # tight fixed base-stock forcing recurring backorders
+    sim_bl = simulate_inventory(
+        eval_df,
+        lead_time=2,
+        cycle_time=1,
+        policy="precomputed",
+        initial_inventory=0,
+        warmup_periods=5,
+        allow_backlog=True,
+    )
+    fr_bl = float(sim_bl.summary_df["fill_rate"].iloc[0])
+    tot_sold_bl = int(sim_bl.summary_df["total_sold"].iloc[0])
+    tot_imm_bl = int(sim_bl.summary_df["total_immediate_sold"].iloc[0])
+    assert 0.0 <= fr_bl < 1.0
+    assert tot_sold_bl > tot_imm_bl
+

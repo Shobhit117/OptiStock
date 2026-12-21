@@ -173,7 +173,7 @@ class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
 def get_memory_snapshot_mb() -> dict[str, float]:
     """Return current process RSS, Private Commit, Peak Commit, and System Available Physical RAM in MB."""
     if sys.platform != "win32":
-        return {"rss_mb": 0.0, "commit_mb": 0.0, "peak_commit_mb": 0.0, "sys_avail_mb": 99999.0}
+        return {"rss_mb": 0.0, "commit_mb": 0.0, "peak_commit_mb": 0.0, "sys_avail_mb": 99999.0, "sys_avail_commit_mb": 99999.0}
     kernel32 = ctypes.windll.kernel32
     psapi = ctypes.windll.psapi
     kernel32.GetCurrentProcess.argtypes = []
@@ -197,6 +197,7 @@ def get_memory_snapshot_mb() -> dict[str, float]:
         "commit_mb": pmc.PrivateUsage / mb,
         "peak_commit_mb": pmc.PeakPagefileUsage / mb,
         "sys_avail_mb": ms.ullAvailPhys / mb,
+        "sys_avail_commit_mb": ms.ullAvailPageFile / mb,
     }
 
 
@@ -204,28 +205,30 @@ def check_memory_guardrail(
     stage: str,
     max_ram_gb: float,
     logger: Any,
-    min_free_sys_ram_gb: float = 1.0,
+    min_free_sys_ram_gb: float = 0.5,
 ) -> dict[str, float]:
-    """Log current memory usage and abort cleanly if process commit exceeds ``max_ram_gb`` or system free RAM < ``min_free_sys_ram_gb``."""
+    """Log current memory usage and abort cleanly if process commit exceeds ``max_ram_gb`` or system available commit < ``min_free_sys_ram_gb``."""
     snap = get_memory_snapshot_mb()
     limit_mb = float(max_ram_gb) * 1024.0
     min_free_mb = float(min_free_sys_ram_gb) * 1024.0
+    eff_free_mb = max(snap["sys_avail_mb"], snap.get("sys_avail_commit_mb", snap["sys_avail_mb"]))
     logger.info(
-        "[MEM | %-28s] RSS=%6.0f MB | Commit=%6.0f MB | PeakCommit=%6.0f MB | SysFree=%6.0f MB",
+        "[MEM | %-28s] RSS=%6.0f MB | Commit=%6.0f MB | PeakCommit=%6.0f MB | PhysFree=%6.0f MB | CommitFree=%6.0f MB",
         stage,
         snap["rss_mb"],
         snap["commit_mb"],
         snap["peak_commit_mb"],
         snap["sys_avail_mb"],
+        snap.get("sys_avail_commit_mb", snap["sys_avail_mb"]),
     )
     if snap["commit_mb"] > limit_mb or snap["rss_mb"] > limit_mb:
         raise MemoryError(
             f"Safety guardrail triggered at '{stage}': process memory ({max(snap['commit_mb'], snap['rss_mb']):.0f} MB) "
             f"exceeded --max-worker-ram-gb ({limit_mb:.0f} MB)."
         )
-    if min_free_mb > 0.0 and snap["sys_avail_mb"] < min_free_mb:
+    if min_free_mb > 0.0 and eff_free_mb < min_free_mb:
         raise MemoryError(
-            f"Safety guardrail triggered at '{stage}': system free physical RAM dropped to {snap['sys_avail_mb']:.0f} MB (< {min_free_sys_ram_gb:.1f} GB)."
+            f"Safety guardrail triggered at '{stage}': system free memory/commit dropped to {eff_free_mb:.0f} MB (< {min_free_sys_ram_gb:.1f} GB)."
         )
     return snap
 
@@ -712,6 +715,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max-sections", type=int, default=2)
     parser.add_argument("--horizon", type=int, default=14)
     parser.add_argument("--cycle-time", type=int, default=1)
+    parser.add_argument(
+        "--holding-horizon",
+        type=str,
+        default="exposure",
+        choices=["exposure", "review"],
+        help=(
+            "Newsvendor overage holding horizon: 'exposure' uses h * (E[L] + R) for lost-sales "
+            "alignment (Huh et al., 2009; default); 'review' uses legacy h * R."
+        ),
+    )
     parser.add_argument("--kings-window", type=int, default=56)
     parser.add_argument("--sample-skus", type=int, default=None)
     parser.add_argument("--sample-seed", type=int, default=42)
@@ -931,6 +944,7 @@ def run_single_section_worker(args: argparse.Namespace) -> None:
                 lead_time_keys=["store_id", "cat_id"],
                 budget_window=args.kings_window,
                 budget_tightness_grid=budget_grid,
+                holding_horizon=args.holding_horizon,
                 _precomputed_inputs=precomputed_econ,
             )
             sku_econ = eb.sku_economics_df.sort_values(["store_id", "item_id"], ignore_index=True)
@@ -1651,6 +1665,7 @@ def main() -> None:
     logger.info("==========================================================================")
     logger.info("Coordinator: Multi-Product Newsvendor Cost Benchmark (Subprocess-Isolated)")
     logger.info("  Stores              : %s", stores)
+    logger.info("  Holding Horizon     : %s", args.holding_horizon)
     logger.info("  Worker RAM Cap      : %.1f GB (Win32 Job Object Kernel Limit)", args.max_worker_ram_gb)
     logger.info("  Output Directory    : %s (resume=%s)", out_dir, args.resume)
     logger.info("==========================================================================")

@@ -11,7 +11,7 @@ Welcome to the **OptiStock** documentation. OptiStock connects probabilistic dem
 | [Getting Started](getting-started.md) | Installation, optional extras & GPU setup, 20-line first run, troubleshooting |
 | [Core Concepts](concepts.md) | End-to-end pipeline, data contracts, horizons, distributions, SBC regimes, glossary |
 | [Tutorials Index](tutorials/README.md) | 12 hands-on tutorials with curated learning paths |
-| [Experiments Summary](EXPERIMENTS.md) | Consolidated summary of all M5 benchmarks and exact reproduction commands |
+| [Experiments Summary & Conclusion](EXPERIMENTS.md) | Consolidated M5 benchmark results (E1–E9), reproduction commands, limitations, and project conclusion |
 
 ---
 

@@ -47,6 +47,7 @@ OptiStock/
 │   │   ├── catboost_quantile.py     # HorizonStackSpec, stacked training, GPUQuantileEnsemble
 │   │   ├── catboost_count.py        # CatBoostCountForecaster (Poisson / NB2 / hurdle count GBTs)
 │   │   ├── xgboost_quantile.py      # XGBoostQuantileForecaster (GPU vector-leaf MultiQuantile)
+│   │   ├── xgboost_count.py         # XGBoostCountForecaster & XGBoostHurdleForecaster (GPU/CPU Poisson / NB2 / hurdle)
 │   │   ├── xgboost_mean.py          # XGBoostMeanForecaster (mean-only GBDT for hybrid King's policies)
 │   │   ├── router.py                # RegimeRouterForecaster (SBC regime routing)
 │   │   ├── baseline.py              # EmpiricalQuantileForecaster (trailing / seasonal baselines)
@@ -55,11 +56,17 @@ OptiStock/
 │   │   ├── __init__.py
 │   │   ├── forecast_evaluation.py   # PanelSection / M5Section, WMAPE, non-randomized discrete PIT, WSPL
 │   │   └── ddlt_calibration.py      # Convolved DDLT PIT, coverage, dispersion ratio, CRPS
-│   └── inventory/
+│   ├── inventory/
+│   │   ├── __init__.py
+│   │   ├── economics.py             # Synthetic unit economics, 5 scenarios, causal store budgets
+│   │   ├── newsvendor.py            # Single-location multi-product, multi-constraint newsvendor (ODA & HiGHS MILP)
+│   │   ├── policies.py              # Composable ReplenishmentPolicy strategies & resolve_target_inventory
+│   │   └── simulation.py            # InventorySimulator (MOQ, case packs, shelf life, lost sales / backlog) & KPIs
+│   └── reporting/
 │       ├── __init__.py
-│       ├── economics.py             # Synthetic unit economics, 5 scenarios, causal store budgets
-│       ├── newsvendor.py            # Single-location multi-product, multi-constraint newsvendor (ODA & HiGHS MILP)
-│       └── simulation.py            # InventorySimulator, policies (quantile/kings/forecast_kings/newsvendor), KPIs
+│       ├── builders.py              # SvgFlow interactive HTML benchmark reports & 16:9 slide deck builders
+│       ├── charts.py                # Reusable SVG frontier, calibration, and cost-decomposition plots
+│       └── labels.py                # Shared display labels, equations, and visual styling
 ├── scripts/                         # M5 data prep, pipeline & experiment runners
 ├── notebooks/                       # Colab notebook for full M5 benchmark
 ├── tests/                           # pytest suite + opt-in speed benchmarks

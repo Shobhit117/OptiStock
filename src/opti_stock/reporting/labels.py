@@ -22,6 +22,10 @@ REFERENCES: dict[str, str | tuple[str, str]] = {
         "King, P. L. (2011). Crack the code: Understanding safety stock and mastering its equations. "
         "APICS Magazine, 21(4), 33-36."
     ),
+    "huh2009": (
+        "Huh, W. T., Janakiraman, G., Muckstadt, J. A., & Rusmevichientong, P. (2009). Asymptotic "
+        "optimality of order-up-to policies in lost sales inventory systems. Operations Research, 57(4), 893-906."
+    ),
 }
 
 MODEL_LABELS: dict[str, str] = {
@@ -213,3 +217,86 @@ def is_kings_baseline(policy: str) -> bool:
 
 def is_hybrid_kings(policy: str) -> bool:
     return policy.startswith(("fcst_kings_", "nv_xgb_mean_kings_"))
+
+
+# Maximally perceptually distinct qualitative palette (avoiding monochromatic blue/teal ramps)
+DISTINCT_PALETTE: tuple[str, ...] = (
+    "#1d4ed8",  # Royal Blue
+    "#dc2626",  # Crimson Red
+    "#16a34a",  # Emerald Green
+    "#d97706",  # Amber Gold
+    "#7c3aed",  # Vivid Violet
+    "#0891b2",  # Cerulean Cyan
+    "#db2777",  # Hot Magenta
+    "#65a30d",  # Lime Olive
+    "#92400e",  # Saddle Brown
+    "#334155",  # Charcoal Slate
+    "#ea580c",  # Flame Orange
+    "#4338ca",  # Deep Indigo
+    "#0f766e",  # Pine Teal
+    "#ca8a04",  # Ochre Gold
+    "#be123c",  # Ruby
+    "#9333ea",  # Amethyst
+)
+
+# Explicit (color, dash_spec, marker_type, thickness) per policy so no two curves look alike
+POLICY_VISUALS: dict[str, tuple[str, bool | str, str, float]] = {
+    # Newsvendor policies (10 distinct hues + dash/marker differentiation)
+    "nv_kings_ceil": ("#334155", "7,3", "square", 1.9),
+    "nv_kings_round": ("#92400e", "2,2.5", "square", 1.9),
+    "nv_xgb_mean_kings_ceil": ("#ea580c", "7,3", "cross", 1.9),
+    "nv_xgb_mean_kings_round": ("#db2777", "2,2.5", "cross", 1.9),
+    "nv_ddlt_glm_hurdle": ("#16a34a", False, "circle", 2.5),
+    "nv_ddlt_glm_hurdle_round": ("#0891b2", "7,3", "circle", 2.4),
+    "nv_ddlt_xgb_count_hurdle": ("#1d4ed8", False, "circle", 2.6),
+    "nv_ddlt_xgb_count_hurdle_round": ("#7c3aed", "7,3", "circle", 2.5),
+    "nv_ddlt_xgboost": ("#dc2626", False, "circle", 2.5),
+    "nv_ddlt_xgboost_round": ("#ca8a04", "7,3", "circle", 2.4),
+    # King's Formula baselines
+    "kings_trailing_ceil": ("#334155", "7,3", "square", 1.9),
+    "kings_trailing_round": ("#92400e", "2,2.5", "square", 1.9),
+    "kings_seasonal_round": ("#4d7c0f", "5,2,1.5,2", "square", 1.9),
+    # Hybrid Forecast + King's SS
+    "fcst_kings_glm_hurdle_ceil": ("#c2410c", "7,3", "cross", 1.8),
+    "fcst_kings_glm_hurdle_round": ("#d97706", "2,2.5", "cross", 1.8),
+    "fcst_kings_catboost_ceil": ("#e11d48", "7,3", "cross", 1.8),
+    "fcst_kings_catboost_round": ("#c026d3", "2,2.5", "cross", 1.8),
+    "fcst_kings_xgboost_ceil": ("#0e7490", "7,3", "cross", 1.8),
+    "fcst_kings_xgboost_round": ("#ea580c", "2,2.5", "cross", 1.9),
+    "fcst_kings_xgb_count_hurdle_ceil": ("#4338ca", "7,3", "cross", 1.8),
+    "fcst_kings_xgb_count_hurdle_round": ("#db2777", "2,2.5", "cross", 1.9),
+    # Exact DDLT Convolution policies
+    "ddlt_glm": ("#166534", False, "circle", 2.4),
+    "ddlt_glm_hurdle": ("#16a34a", False, "circle", 2.5),
+    "ddlt_glm_hurdle_round": ("#0284c7", False, "circle", 2.5),
+    "ddlt_catboost": ("#ca8a04", False, "circle", 2.4),
+    "ddlt_catboost_round": ("#65a30d", False, "circle", 2.5),
+    "ddlt_xgboost": ("#dc2626", False, "circle", 2.5),
+    "ddlt_xgboost_round": ("#b45309", "7,3", "circle", 2.4),
+    "ddlt_xgb_count_hurdle": ("#1d4ed8", False, "circle", 2.6),
+    "ddlt_xgb_count_hurdle_round": ("#7c3aed", False, "circle", 2.6),
+    "ddlt_empirical_trailing": ("#475569", "7,3", "circle", 2.0),
+    "ddlt_empirical_seasonal": ("#78350f", "2,2.5", "circle", 2.0),
+}
+
+
+def policy_visual_spec(policy: str, fallback_idx: int = 0) -> tuple[str, bool | str, float, str]:
+    """Return `(color, dashed, thickness, marker)` with guaranteed distinct hues."""
+    if policy in POLICY_VISUALS:
+        color, dashed, marker, thick = POLICY_VISUALS[policy]
+        return (color, dashed, thick, marker)
+    color = DISTINCT_PALETTE[fallback_idx % len(DISTINCT_PALETTE)]
+    if is_kings_baseline(policy):
+        return (color, "7,3", 1.9, "square")
+    if is_hybrid_kings(policy):
+        return (color, "2,2.5", 1.9, "cross")
+    return (color, False, 2.5, "circle")
+
+
+def model_visual_spec(fallback_idx: int) -> tuple[str, bool | str, str]:
+    """Return `(color, dashed, marker)` for multi-model forecast/calibration curves."""
+    markers = ("circle", "square", "cross")
+    dashes: tuple[bool | str, ...] = (False, "7,3", "2,2.5")
+    color = DISTINCT_PALETTE[fallback_idx % len(DISTINCT_PALETTE)]
+    tier = (fallback_idx // 5) % 3
+    return (color, dashes[tier] if fallback_idx >= 8 else False, markers[fallback_idx % 3] if fallback_idx >= 6 else "circle")

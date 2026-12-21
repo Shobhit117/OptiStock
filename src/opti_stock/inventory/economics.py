@@ -256,6 +256,7 @@ class EconomicScenarioBundle:
     summary_df: pd.DataFrame
     freq: str = "D"
     include_shelf_life: bool = False
+    holding_horizon: str = "review"
 
     def get_store_budget(self, store_id: str, budget_tightness: float = float("inf")) -> float:
         """
@@ -283,6 +284,7 @@ class EconomicScenarioBundle:
         price_is_log1p: bool = False,
         period_col: str = "day",
         include_shelf_life: bool | None = None,
+        holding_horizon: str | None = None,
     ) -> pd.DataFrame:
         """
         Attach this scenario's unit economics and dynamic selling prices onto a panel DataFrame.
@@ -295,6 +297,7 @@ class EconomicScenarioBundle:
             price_is_log1p=price_is_log1p,
             period_col=period_col,
             include_shelf_life=self.include_shelf_life if include_shelf_life is None else bool(include_shelf_life),
+            holding_horizon=self.holding_horizon if holding_horizon is None else str(holding_horizon),
         )
 
 
@@ -546,8 +549,8 @@ def validate_economic_dataframe(df: pd.DataFrame) -> dict[str, Any]:
         raise ValueError("Column 'purchase_cost' must be finite and strictly positive.")
     if np.any(~np.isfinite(b)) or np.any(b < 0.0):
         raise ValueError("Column 'shortage_penalty' must be finite and non-negative.")
-    if np.any(~np.isfinite(v)) or np.any(v < 0.0) or np.any(v >= c):
-        raise ValueError("Column 'salvage_value' must satisfy 0 <= salvage_value < purchase_cost on every row.")
+    if np.any(~np.isfinite(v)) or np.any(v >= c):
+        raise ValueError("Column 'salvage_value' must be finite and strictly less than 'purchase_cost' on every row.")
 
     denom = p - v + b
     if np.any(denom <= 0.0):
@@ -709,6 +712,7 @@ def generate_economic_scenario(
     var_col: str = "demand",
     freq: str | TimeGranularity = "D",
     include_shelf_life: bool = False,
+    holding_horizon: str = "review",
     _precomputed_inputs: tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame] | None = None,
     *,
     train_end_day: Any = None,
@@ -762,6 +766,9 @@ def generate_economic_scenario(
         raise ValueError(f"Unknown scenario '{scenario}'. Choose from {list(ECONOMIC_SCENARIOS)}.")
     if int(cycle_time) < 1:
         raise ValueError("'cycle_time' must be >= 1.")
+    hh_mode = str(holding_horizon).strip().lower()
+    if hh_mode not in ("review", "exposure"):
+        raise ValueError(f"Unsupported holding_horizon={holding_horizon!r}. Choose from 'review' (h*R) or 'exposure' (h*(E[L]+R)).")
 
     gran = parse_time_granularity(freq)
     spec = SCENARIO_SPECS[scenario]
@@ -966,8 +973,16 @@ def generate_economic_scenario(
 
     unit_hold_cost = purch_cost * period_h_rate
     cycle_hold_cost = unit_hold_cost * float(cycle_time)
-    carryover_salvage_val = np.maximum(0.0, purch_cost - cycle_hold_cost)
-    carryover_salvage_val = np.minimum(carryover_salvage_val, purch_cost * (1.0 - 1e-6))
+    exp_lt_vec = _resolve_expected_lead_times(econ_df, lead_time=lead_time, lead_time_keys=lead_time_keys)
+    exposure_periods_vec = np.maximum(float(cycle_time), exp_lt_vec + float(cycle_time))
+    exposure_hold_cost = unit_hold_cost * exposure_periods_vec
+    eff_hold_cost = exposure_hold_cost if hh_mode == "exposure" else cycle_hold_cost
+    if hh_mode == "exposure":
+        # Do not clamp effective carry-over salvage at 0 when h * (E[L] + R) > c, so C_o = c - v == h * (E[L] + R) holds exactly:
+        carryover_salvage_val = np.minimum(purch_cost - eff_hold_cost, purch_cost * (1.0 - 1e-6))
+    else:
+        carryover_salvage_val = np.maximum(0.0, purch_cost - cycle_hold_cost)
+        carryover_salvage_val = np.minimum(carryover_salvage_val, purch_cost * (1.0 - 1e-6))
 
     sl_days_col = econ_df["_sku_sl_days"].to_numpy(dtype=np.int64)
     sl_periods_col = econ_df["_sku_sl_periods"].to_numpy(dtype=np.int64)
@@ -991,7 +1006,7 @@ def generate_economic_scenario(
     shortage_pen = goodwill_rate * p_ref
 
     cu_ref = (p_ref - purch_cost) + shortage_pen
-    co_ref = cycle_hold_cost if include_shelf_life else (purch_cost - salvage_val)
+    co_ref = eff_hold_cost if include_shelf_life else (purch_cost - salvage_val)
     crit_fractile = np.clip(cu_ref / np.maximum(1e-12, cu_ref + co_ref), 0.0, 1.0)
 
     econ_df["gross_margin_ref"] = (p_ref - purch_cost) / p_ref
@@ -1000,6 +1015,8 @@ def generate_economic_scenario(
     econ_df["daily_holding_rate"] = daily_h_rate
     econ_df["unit_holding_cost"] = unit_hold_cost
     econ_df["cycle_holding_cost"] = cycle_hold_cost
+    econ_df["exposure_periods_mean"] = exposure_periods_vec
+    econ_df["exposure_holding_cost"] = exposure_hold_cost
     econ_df["is_perishable"] = is_perish_col
     econ_df["shelf_life_days"] = sl_days_col
     econ_df["shelf_life_periods"] = sl_periods_col
@@ -1062,6 +1079,7 @@ def generate_economic_scenario(
         summary_df=summary_df,
         freq=gran.freq,
         include_shelf_life=bool(include_shelf_life),
+        holding_horizon=hh_mode,
     )
 
 
@@ -1073,6 +1091,7 @@ def attach_dynamic_economics(
     price_is_log1p: bool = False,
     period_col: str = "day",
     include_shelf_life: bool = False,
+    holding_horizon: str = "review",
 ) -> pd.DataFrame:
     """
     Join SKU-store unit economics and dynamic ``sell_price`` onto forecast / simulation rows.
@@ -1088,6 +1107,9 @@ def attach_dynamic_economics(
     """
     if int(cycle_time) < 1:
         raise ValueError("'cycle_time' must be >= 1.")
+    hh_mode = str(holding_horizon).strip().lower()
+    if hh_mode not in ("review", "exposure"):
+        raise ValueError(f"Unsupported holding_horizon={holding_horizon!r}. Choose from 'review' or 'exposure'.")
 
     out = df.copy()
     econ_cols = [
@@ -1101,6 +1123,8 @@ def attach_dynamic_economics(
             "daily_holding_rate",
             "unit_holding_cost",
             "cycle_holding_cost",
+            "exposure_periods_mean",
+            "exposure_holding_cost",
             "is_perishable",
             "shelf_life_days",
             "shelf_life_periods",
@@ -1154,10 +1178,24 @@ def attach_dynamic_economics(
     b_arr = out["shortage_penalty"].to_numpy(dtype=np.float64)
     cyc_h = h_arr * float(cycle_time)
     out["cycle_holding_cost"] = cyc_h
+    if hh_mode == "exposure":
+        if "exposure_periods_mean" in out.columns:
+            exp_p = out["exposure_periods_mean"].to_numpy(dtype=np.float64)
+            eff_h = h_arr * np.maximum(float(cycle_time), exp_p)
+        elif "exposure_holding_cost" in out.columns:
+            eff_h = out["exposure_holding_cost"].to_numpy(dtype=np.float64)
+        else:
+            eff_h = cyc_h
+        out["exposure_holding_cost"] = eff_h
+    else:
+        eff_h = cyc_h
 
     if include_shelf_life and "expiration_salvage_value" in out.columns:
         v_arr = np.minimum(out["expiration_salvage_value"].to_numpy(dtype=np.float64), c_arr * (1.0 - 1e-6))
-        co_dyn = cyc_h
+        co_dyn = eff_h
+    elif hh_mode == "exposure":
+        v_arr = np.minimum(c_arr - eff_h, c_arr * (1.0 - 1e-6))
+        co_dyn = c_arr - v_arr
     else:
         # Recompute cycle-adjusted carry-over salvage_value = max(0, c - h * R) < c:
         v_arr = np.maximum(0.0, c_arr - cyc_h)
@@ -1193,6 +1231,7 @@ def generate_economic_scenario_suite(
     var_col: str = "demand",
     freq: str | TimeGranularity = "D",
     include_shelf_life: bool = False,
+    holding_horizon: str = "review",
     *,
     train_end_day: Any = None,
 ) -> dict[tuple[str, int], EconomicScenarioBundle]:
@@ -1231,6 +1270,7 @@ def generate_economic_scenario_suite(
                 var_col=var_col,
                 freq=gran,
                 include_shelf_life=include_shelf_life,
+                holding_horizon=holding_horizon,
                 _precomputed_inputs=precomputed,
             )
     return bundles

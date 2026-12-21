@@ -87,9 +87,12 @@ $$\alpha_i(k) = \operatorname{clip}\!\left(\frac{p_i - c_i(1 + k) + b_i}{p_i - v
 
 Because $S_i(k)$ is monotonically non-increasing in $k$, total spend $\sum_i c_i S_i(k)$ is monotone in $k$ and solved to tolerance `tol` via 1D bisection in Numba (`_solve_packed_newsvendor_matrix_numba`).
 
-To align the single-cycle newsvendor with multi-period retail carry-over (where unsold stock is not discarded at day-end, only charged daily holding cost $h_i$ over $R$ days), OptiStock sets:
+To align the single-cycle newsvendor with multi-period retail carry-over (where unsold stock is not discarded at period-end), the effective overage cost depends on the replenishment physics ([`inventory/economics.py`](../../src/opti_stock/inventory/economics.py)):
 
-$$v_i = \max(0,\; c_i - h_i R) \implies \alpha_i(k) = \operatorname{clip}\!\left(\frac{(p_i - c_i + b_i) - k\,c_i}{(p_i - c_i + b_i) + h_i R},\; 0,\; 1\right)$$
+1. **Per-period backorder systems (`holding_horizon="review"`, `allow_backlog=True` with per-period backorder rate $b_{\text{per-period}}$)**: Both holding cost $h_i$ and backorder penalty $b_{\text{per-period}}$ are rates per unit-period, so scaling over the $R$-period review interval gives $C_{o,i} = h_i R$ ($v_i = \max(0,\; c_i - h_i R)$).
+2. **Lost-sales retail systems (`holding_horizon="exposure"`, `allow_backlog=False` with one-time lost-sale cost $C_{u,i} = p_i - c_i + b_i$)**: In the DDLT newsvendor objective, $\mathbb{E}[(D_i - S_i)^+]$ accumulates excess demand across the full $(\mathbb{E}[L_i] + R)$-period protection window, during which a marginal physical unit of base-stock can prevent at most one lost sale ($C_{u,i}$ saved once per replenishment cycle) while incurring daily holding cost $h_i$ across non-stockout periods. Matching both terms over the $(\mathbb{E}[L_i] + R)$-period exposure cycle yields the **Huh, Janakiraman, Muckstadt & Rusmevichientong (2009)** lost-sales critical fractile (with unrestricted effective carry-over valuation $v_i = c_i - h_i(\mathbb{E}[L_i] + R) < c_i$ so $C_{o,i} = c_i - v_i$ is never artificially capped at $c_i$):
+
+$$v_i = c_i - h_i\bigl(\mathbb{E}[L_i] + R\bigr) \implies \alpha_i(k) = \operatorname{clip}\!\left(\frac{(p_i - c_i + b_i) - k\,c_i}{(p_i - c_i + b_i) + h_i\bigl(\mathbb{E}[L_i] + R\bigr)},\; 0,\; 1\right)$$
 
 > [!TIP]
 > **General Multi-Constraint & Perishable Extension**: When multiple linear resource constraints $A x \le b$ (budget, shelf volume, cold-storage weight), Type-1 MOQ bounds $x_{\min} \le x \le x_{\max}$, `case_pack` multiples, or finite `shelf_life` perishability ($D_i^{\text{SL}}$) are present, see **[Multi-Product, Multi-Constraint Newsvendor Optimization](constrained-newsvendor.md)** for the full Lagrangian dual decomposition, zero-SOS2 incremental-delta LP/MILP formulation, and hybrid Numba + HiGHS solution pipeline (`solve_constrained_newsvendor`).

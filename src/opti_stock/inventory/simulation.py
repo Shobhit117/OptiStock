@@ -565,7 +565,7 @@ def _simulate_inventory_mc_ext_numba(
     shelf_life_vec: np.ndarray,
     max_shelf_life: int,
     stockout_eps: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Dtype-polymorphic (`int64` or `float64`) parallel Monte Carlo kernel simulating ``n_sims``
     independent stochastic lead-time replications with order MOQ, case-pack multiples, and
@@ -584,6 +584,7 @@ def _simulate_inventory_mc_ext_numba(
     buf_len = n_periods + max_lt + 2
 
     tot_sold = np.zeros((n_sims, n_items), dtype=qty_dtype)
+    tot_imm_sold = np.zeros((n_sims, n_items), dtype=qty_dtype)
     tot_lost = np.zeros((n_sims, n_items), dtype=qty_dtype)
     tot_ordered = np.zeros((n_sims, n_items), dtype=qty_dtype)
     tot_expired = np.zeros((n_sims, n_items), dtype=qty_dtype)
@@ -612,6 +613,7 @@ def _simulate_inventory_mc_ext_numba(
             bs = int(bin_sizes[k_lt])
 
             s_acc = zero
+            imm_acc = zero
             l_acc = zero
             o_acc = zero
             e_acc = zero
@@ -708,6 +710,8 @@ def _simulate_inventory_mc_ext_numba(
 
                 if t >= warmup_periods:
                     s_acc = s_acc + s
+                    unmet_new = d if unfulfilled > d else unfulfilled
+                    imm_acc = imm_acc + (d - unmet_new)
                     l_acc = l_acc + unfulfilled
                     e_acc = e_acc + exp_u
                     c_acc = c_acc + oh
@@ -715,13 +719,14 @@ def _simulate_inventory_mc_ext_numba(
                         so_acc += 1
 
             tot_sold[sim, i] = s_acc
+            tot_imm_sold[sim, i] = imm_acc
             tot_lost[sim, i] = l_acc
             tot_ordered[sim, i] = o_acc
             tot_expired[sim, i] = e_acc
             sum_closing_inv[sim, i] = c_acc
             stockout_periods[sim, i] = so_acc
 
-    return tot_sold, tot_lost, tot_ordered, tot_expired, sum_closing_inv, stockout_periods
+    return tot_sold, tot_imm_sold, tot_lost, tot_ordered, tot_expired, sum_closing_inv, stockout_periods
 
 
 def _simulate_inventory_mc_numba(
@@ -749,7 +754,7 @@ def _simulate_inventory_mc_numba(
     mult_v = zeros_q if order_multiple_vec is None else order_multiple_vec
     rop_v = zeros_q if reorder_point_vec is None else reorder_point_vec
     sl_zeros = np.zeros(n_items, dtype=np.int64)
-    tot_s, tot_l, tot_o, _tot_exp, sum_c, so_p = _simulate_inventory_mc_ext_numba(
+    tot_s, _tot_imm, tot_l, tot_o, _tot_exp, sum_c, so_p = _simulate_inventory_mc_ext_numba(
         demand_mat,
         target_mat,
         pmfs,
@@ -1946,9 +1951,16 @@ def compute_simulation_kpis(
         n_items = gdf[id_cols].drop_duplicates().shape[0] if id_cols else max(1, n_item_days // max(1, n_days))
 
         has_exp_col = "expired" in gdf.columns
+        imm_series = (
+            gdf["immediate_sold"]
+            if "immediate_sold" in gdf.columns
+            else (gdf["demand"] - np.minimum(gdf["demand"], gdf["lost_sales"]))
+        )
         if is_float_qty:
             tot_demand: int | float = round(float(gdf["demand"].sum()), 4)
             tot_sold: int | float = round(float(gdf["sold"].sum()), 4)
+            raw_imm_sold = float(imm_series.sum())
+            tot_imm_sold: int | float = round(raw_imm_sold, 4)
             tot_lost: int | float = round(float(gdf["lost_sales"].sum()), 4)
             tot_ordered: int | float = round(float(gdf["order_placed"].sum()), 4)
             tot_arrivals: int | float = round(float(gdf["arrivals"].sum()), 4)
@@ -1959,6 +1971,8 @@ def compute_simulation_kpis(
         else:
             tot_demand = int(gdf["demand"].sum())
             tot_sold = int(gdf["sold"].sum())
+            tot_imm_sold = int(imm_series.sum())
+            raw_imm_sold = float(tot_imm_sold)
             tot_lost = int(gdf["lost_sales"].sum())
             tot_ordered = int(gdf["order_placed"].sum())
             tot_arrivals = int(gdf["arrivals"].sum())
@@ -1967,7 +1981,7 @@ def compute_simulation_kpis(
             raw_dem = float(tot_demand)
             raw_sold = float(tot_sold)
 
-        fill_rate = float(raw_sold / raw_dem) if raw_dem > 0.0 else 1.0
+        fill_rate = float(raw_imm_sold / raw_dem) if raw_dem > 0.0 else 1.0
         stockout_freq = float((gdf["lost_sales"] > so_eps).mean()) if n_item_days > 0 else 0.0
         cycle_sl = 1.0 - stockout_freq
         waste_denom = raw_sold + raw_exp
@@ -1988,6 +2002,7 @@ def compute_simulation_kpis(
             "n_item_days": int(n_item_days),
             "total_demand": tot_demand,
             "total_sold": tot_sold,
+            "total_immediate_sold": tot_imm_sold,
             "total_lost_sales": tot_lost,
             "total_ordered": tot_ordered,
             "total_arrivals": tot_arrivals,
@@ -2776,6 +2791,7 @@ class InventorySimulator:
                 stockout_eps,
             )
 
+        immediate_sold = demand_mat - np.minimum(demand_mat, lost_sales)
         df["opening_inv"] = opening_inv.ravel()
         df["arrivals"] = arrivals_out.ravel()
         df["on_hand_before_demand"] = on_hand_before_demand.ravel()
@@ -2786,6 +2802,7 @@ class InventorySimulator:
         df["lead_time_drawn"] = lead_times_mat.ravel()
         df["demand"] = demand_mat.ravel()
         df["sold"] = sold.ravel()
+        df["immediate_sold"] = immediate_sold.ravel()
         df["lost_sales"] = lost_sales.ravel()
         df["expired"] = expired_mat.ravel()
         df["closing_inv"] = closing_inv.ravel()
@@ -2888,6 +2905,7 @@ class InventorySimulator:
             eval_df = df.loc[~is_warmup_row].reset_index(drop=True)
             d_eval = demand_mat[:, w_periods:]
             s_eval = sold[:, w_periods:]
+            imm_s_eval = immediate_sold[:, w_periods:]
             l_eval = lost_sales[:, w_periods:]
             o_eval = order_placed[:, w_periods:]
             a_eval = arrivals_out[:, w_periods:]
@@ -2902,6 +2920,7 @@ class InventorySimulator:
             eval_df = df
             d_eval = demand_mat
             s_eval = sold
+            imm_s_eval = immediate_sold
             l_eval = lost_sales
             o_eval = order_placed
             a_eval = arrivals_out
@@ -2922,13 +2941,14 @@ class InventorySimulator:
         )
         tot_d_item = d_eval.sum(axis=1)
         tot_s_item = s_eval.sum(axis=1)
+        tot_imm_s_item = imm_s_eval.sum(axis=1)
         tot_l_item = l_eval.sum(axis=1)
         tot_o_item = o_eval.sum(axis=1)
         tot_a_item = a_eval.sum(axis=1)
         tot_e_item = e_eval.sum(axis=1)
         waste_denom_item = tot_s_item.astype(np.float64) + tot_e_item.astype(np.float64)
         waste_item = np.where(waste_denom_item > 0.0, tot_e_item.astype(np.float64) / np.where(waste_denom_item > 0.0, waste_denom_item, 1.0), 0.0)
-        fr_item = np.where(tot_d_item > 0, tot_s_item / np.where(tot_d_item > 0, tot_d_item, 1.0), 1.0)
+        fr_item = np.where(tot_d_item > 0, tot_imm_s_item / np.where(tot_d_item > 0, tot_d_item, 1.0), 1.0)
         so_item = (l_eval > stockout_eps).mean(axis=1) if n_eval_periods > 0 else np.zeros(n_items, dtype=np.float64)
         csl_item = 1.0 - so_item
         avg_t_item = t_eval.mean(axis=1) if n_eval_periods > 0 else np.zeros(n_items, dtype=np.float64)
@@ -2958,6 +2978,7 @@ class InventorySimulator:
         if resolved_qdtype == "float":
             item_summary_df["total_demand"] = np.round(tot_d_item.astype(np.float64), 4)
             item_summary_df["total_sold"] = np.round(tot_s_item.astype(np.float64), 4)
+            item_summary_df["total_immediate_sold"] = np.round(tot_imm_s_item.astype(np.float64), 4)
             item_summary_df["total_lost_sales"] = np.round(tot_l_item.astype(np.float64), 4)
             item_summary_df["total_ordered"] = np.round(tot_o_item.astype(np.float64), 4)
             item_summary_df["total_arrivals"] = np.round(tot_a_item.astype(np.float64), 4)
@@ -2965,6 +2986,7 @@ class InventorySimulator:
         else:
             item_summary_df["total_demand"] = tot_d_item.astype(np.int64)
             item_summary_df["total_sold"] = tot_s_item.astype(np.int64)
+            item_summary_df["total_immediate_sold"] = tot_imm_s_item.astype(np.int64)
             item_summary_df["total_lost_sales"] = tot_l_item.astype(np.int64)
             item_summary_df["total_ordered"] = tot_o_item.astype(np.int64)
             item_summary_df["total_arrivals"] = tot_a_item.astype(np.int64)
@@ -3021,6 +3043,7 @@ class InventorySimulator:
             if use_custom_sl_policy:
                 n_s = int(n_mc_simulations)
                 tot_s = np.empty((n_s, n_items), dtype=np_qdtype)
+                tot_imm_s = np.empty((n_s, n_items), dtype=np_qdtype)
                 tot_l = np.empty((n_s, n_items), dtype=np_qdtype)
                 tot_o = np.empty((n_s, n_items), dtype=np_qdtype)
                 tot_e = np.empty((n_s, n_items), dtype=np_qdtype)
@@ -3059,13 +3082,15 @@ class InventorySimulator:
                         eff_sl_policy,
                     )
                     tot_s[s_idx] = s_sim[:, w_periods:].sum(axis=1)
+                    imm_sim = d_eval - np.minimum(d_eval, l_sim[:, w_periods:])
+                    tot_imm_s[s_idx] = imm_sim.sum(axis=1)
                     tot_l[s_idx] = l_sim[:, w_periods:].sum(axis=1)
                     tot_o[s_idx] = o_sim[:, w_periods:].sum(axis=1)
                     tot_e[s_idx] = e_sim[:, w_periods:].sum(axis=1)
                     sum_c[s_idx] = c_sim[:, w_periods:].sum(axis=1)
                     so_periods[s_idx] = (l_sim[:, w_periods:] > stockout_eps).sum(axis=1)
             else:
-                tot_s, tot_l, tot_o, tot_e, sum_c, so_periods = _simulate_inventory_mc_ext_numba(
+                tot_s, tot_imm_s, tot_l, tot_o, tot_e, sum_c, so_periods = _simulate_inventory_mc_ext_numba(
                     demand_mat,
                     target_mat,
                     pmfs,
@@ -3089,7 +3114,7 @@ class InventorySimulator:
                 )
             total_dem_all = float(d_eval.sum())
             sim_fill_rates = (
-                tot_s.sum(axis=1) / total_dem_all
+                tot_imm_s.sum(axis=1) / total_dem_all
                 if total_dem_all > 0.0
                 else np.ones(int(n_mc_simulations), dtype=np.float64)
             )

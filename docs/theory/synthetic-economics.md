@@ -26,13 +26,17 @@ Generating these naively (e.g. uniform random costs, `salvage_value = 0`, and a 
 
 ## 2. Aligning multi-product newsvendor with multi-period simulation
 
-In multi-period lost-sales replenishment with review period $R$ (`cycle_time`):
-- **Underage cost**: $C_{u,i,t} = (p_{i,t} - c_i) + b_i$ (forfeited gross margin + walk-away goodwill).
-- **Per-cycle overage cost**: $C_{o,i} = h_i R$ (leftover units carry forward rather than being written off).
+In multi-period replenishment with review period $R$ (`cycle_time`) and supplier lead time $L_i$:
+- **Underage cost**: $C_{u,i,t} = (p_{i,t} - c_i) + b_i$ (one-time forfeited gross margin + walk-away goodwill per lost unit).
+- **Effective carry-over overage cost (`holding_horizon`)**:
+  - `holding_horizon="exposure"` (**recommended for lost-sales simulations**, `allow_backlog=False`): $C_{o,i} = h_i (\mathbb{E}[L_i] + R)$, matching one-time lost-sales risk over the $(\mathbb{E}[L_i] + R)$-period DDLT exposure window against cumulative holding cost over the same replenishment cycle (Huh et al., 2009), via unrestricted carry-over valuation $v_i = c_i - h_i (\mathbb{E}[L_i] + R) < c_i$.
+  - `holding_horizon="review"` (classical single-review / per-period backorder convention): $C_{o,i} = h_i R$, setting $v_i = \max(0, c_i - h_i R)$.
 
-Setting the effective salvage value to the carry-over value $v_i = \max(0, c_i - h_i R)$ aligns [`solve_multi_product_newsvendor`](../../src/opti_stock/inventory/newsvendor.py) directly with [`InventorySimulator`](../../src/opti_stock/inventory/simulation.py):
+Substituting $v_i = c_i - C_{o,i}$ into [`solve_multi_product_newsvendor`](../../src/opti_stock/inventory/newsvendor.py) aligns the solver directly with [`InventorySimulator`](../../src/opti_stock/inventory/simulation.py):
 
-$$\alpha_{i,t}(k) = \operatorname{clip}\!\left(\frac{(p_{i,t} - c_i + b_i) - k\,c_i}{(p_{i,t} - c_i + b_i) + h_i R},\; 0,\; 1\right), \qquad q_{i,t}(k) = F_{i,t}^{-1}\!\big(\alpha_{i,t}(k)\big)$$
+$$\alpha_{i,t}(k) = \operatorname{clip}\!\left(\frac{(p_{i,t} - c_i + b_i) - k\,c_i}{(p_{i,t} - c_i + b_i) + C_{o,i}},\; 0,\; 1\right), \qquad q_{i,t}(k) = F_{i,t}^{-1}\!\big(\alpha_{i,t}(k)\big)$$
+
+Physical daily `unit_holding_cost` $h_i$ charged by the simulator is identical under both `holding_horizon` modes, while causal store reference budgets $B^{\text{ref}}_s$ automatically calibrate at the corresponding unconstrained critical fractile $\alpha_{i,s}(0)$.
 
 When unconstrained ($k = 0$), $\alpha_{i,t}(0) = C_{u,i,t} / (C_{u,i,t} + C_{o,i})$. Under a binding budget ($k > 0$), low margin-to-cost SKUs are rationed first while protecting high-margin / high-goodwill items. Deep markdowns where $p_{i,t} - c_i(1 + k) + b_i \le 0$ safely clip to $\alpha_{i,t}(k) = 0$.
 

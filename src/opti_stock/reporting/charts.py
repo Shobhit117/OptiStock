@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
-from svgflow import DataFramePlots, Figure, Flow, FlowStyle, PALETTES, Plot, PlotStyle
+from svgflow import DataFramePlots, Figure, Flow, FlowStyle, Plot, PlotStyle
 from svgflow.dataframe_plots import nice_axis
 
 from opti_stock.reporting.labels import (
@@ -21,12 +21,12 @@ from opti_stock.reporting.labels import (
     fmt_target,
     is_hybrid_kings,
     is_kings_baseline,
+    model_visual_spec,
+    policy_visual_spec,
 )
 
 if TYPE_CHECKING:
     from opti_stock.distributions.discrete import DiscreteDistribution
-
-_PALETTE: tuple[str, ...] = tuple(PALETTES["ocean"]) + tuple(PALETTES["vibrant"])
 
 
 def _safe_nice_axis(
@@ -54,26 +54,29 @@ def _safe_nice_axis(
     return nice_axis(lo, hi, target=target, include_zero=include_zero)
 
 
-def build_optistock_pipeline_flow(*, height: int = 290, width: int = 1040, theme: str = "ocean") -> Flow:
-    """Build an automated DAG of the OptiStock forecasting -> DDLT -> optimization pipeline."""
+def build_optistock_pipeline_flow(*, height: int = 370, width: int = 1280, theme: str = "ocean") -> Flow:
+    """Build a spacious 5-column symmetric diamond-merge DAG with zero node or label overlaps."""
     dag = Flow(height, width, style=FlowStyle.theme(theme), background="white")
     dag.addGrid(
         [
             [
                 None,
-                ("sbc", "SBC Demand Regimes\n(Smooth / Lumpy / ...)", "Syntetos-Boylan-Croston ADI & CV² router"),
-                ("fcst", "Probabilistic Forecasters\n(Hurdle GLM / XGB / CB)", "Daily horizon distributions t+0 .. t+H-1"),
+                ("sbc", "SBC Regime Router\n(ADI & CV²)", "Syntetos-Boylan-Croston ADI & CV² router"),
+                ("fcst", "Probabilistic Models\n(Hurdle GLM / XGB)", "Daily horizon distributions t+0 .. t+H-1"),
+                None,
                 None,
             ],
             [
-                ("panel", "Panel & Calendar\nFeature Blocks", "Lags, rolling stats, SNAP & calendar events"),
+                ("panel", "Panel & Calendar\nFeatures", "Lags, rolling stats, SNAP & calendar events"),
                 None,
-                ("ddlt", "Numba / FFT DDLT\nDiscrete Convolution", "Exact compound sum over stochastic lead time L+R"),
-                ("opt", "Inventory Control &\nNewsvendor Simulation", "Budget-constrained shadow-price solver & simulator"),
+                None,
+                ("ddlt", "Numba / FFT DDLT\nConvolution", "Exact compound sum over stochastic lead time L+R"),
+                ("opt", "Newsvendor &\nPolicy Simulation", "Budget-constrained shadow-price solver & simulator"),
             ],
             [
                 None,
-                ("lt", "Stochastic Lead-Time\nDistribution P(L = l)", "Empirical or parametric supplier lead-time PMF"),
+                None,
+                ("lt", "Lead-Time PMF\nP(L = l)", "Empirical or parametric supplier lead-time PMF"),
                 None,
                 None,
             ],
@@ -86,6 +89,8 @@ def build_optistock_pipeline_flow(*, height: int = 290, width: int = 1040, theme
             ("lt", "ddlt", "P(L)"),
             ("ddlt", "opt", "F_DDLT"),
         ],
+        pad=24,
+        text_size=16,
         elbow=False,
     )
     return dag
@@ -261,10 +266,7 @@ def build_pareto_frontier_figure(
         qs = g["target_quantile"].to_numpy()[mask]
         lost = g["total_lost_sales"].to_numpy()[mask] if "total_lost_sales" in g.columns else np.zeros_like(xs)
 
-        color = "#64748b" if is_kings_baseline(pol) else _PALETTE[idx % len(_PALETTE)]
-        dashed = is_kings_baseline(pol) or is_hybrid_kings(pol)
-        thick = 2.5 if not dashed else 1.8
-        marker = "square" if is_kings_baseline(pol) else ("cross" if is_hybrid_kings(pol) else "circle")
+        color, dashed, thick, marker = policy_visual_spec(pol, idx)
         lbl = fmt_policy(pol)
 
         tips_fr = [
@@ -502,14 +504,14 @@ def make_calibration_explorer(cov_df: pd.DataFrame, *, prefix: str = "DDLT") -> 
             xs = g["level"].to_numpy(dtype=np.float64) * 100.0
             ys = g["pit_coverage"].to_numpy(dtype=np.float64) * 100.0
             gp = g["gap_pp"].to_numpy(dtype=np.float64)
-            color = _PALETTE[idx % len(_PALETTE)]
+            color, dashed, marker = model_visual_spec(idx)
             lbl = fmt_model(mdl)
             tips = [
                 f"{lbl} @ {x:.0f}%: PIT Cov={y:.2f}% (Gap={d:+.2f} pp)"
                 for x, y, d in zip(xs, ys, gp)
             ]
-            ax0.addPlot(xs, ys, color=color, thickness=2.3, marker="circle", label=lbl, tooltip=tips)
-            ax1.addPlot(xs, gp, color=color, thickness=2.3, marker="circle", label=lbl, tooltip=tips)
+            ax0.addPlot(xs, ys, color=color, thickness=2.3, dashed=dashed, marker=marker, label=lbl, tooltip=tips)
+            ax1.addPlot(xs, gp, color=color, thickness=2.3, dashed=dashed, marker=marker, label=lbl, tooltip=tips)
 
         ax0.addAxisLabels("Nominal Target Coverage (%)", "Empirical PIT Coverage (%)")
         ax1.addAxisLabels("Nominal Target Coverage (%)", "Calibration Gap (pp)")
@@ -640,11 +642,11 @@ def make_wmape_explorer(wmape_df: pd.DataFrame) -> DataFramePlots:
             xs = g["quantile_level"].to_numpy(dtype=np.float64)
             pw = g["pinball_wmape"].to_numpy(dtype=np.float64)
             wm = g["wmape"].to_numpy(dtype=np.float64)
-            color = _PALETTE[idx % len(_PALETTE)]
+            color, dashed, marker = model_visual_spec(idx)
             lbl = fmt_model(mdl)
             tips = [f"{lbl} (q={x:.2f}): Pinball WMAPE={p:.2f}%, WMAPE={w:.2f}%" for x, p, w in zip(xs, pw, wm)]
-            ax0.addPlot(xs, pw, color=color, thickness=2.3, marker="circle", label=lbl, tooltip=tips)
-            ax1.addPlot(xs, wm, color=color, thickness=2.3, marker="circle", label=lbl, tooltip=tips)
+            ax0.addPlot(xs, pw, color=color, thickness=2.3, dashed=dashed, marker=marker, label=lbl, tooltip=tips)
+            ax1.addPlot(xs, wm, color=color, thickness=2.3, dashed=dashed, marker=marker, label=lbl, tooltip=tips)
 
         ax0.addAxisLabels("Target Quantile Alpha", "Pinball WMAPE (%)")
         ax1.addAxisLabels("Target Quantile Alpha", "WMAPE (%)")
@@ -774,10 +776,7 @@ def make_newsvendor_budget_explorer(nv_df: pd.DataFrame) -> DataFramePlots:
             ys = g["cost_saving_pct_vs_kings_ceil"].to_numpy(dtype=np.float64)
             fr = g["fill_rate"].to_numpy(dtype=np.float64) * 100.0
 
-            color = "#64748b" if is_kings_baseline(pol) else _PALETTE[idx % len(_PALETTE)]
-            dashed = is_kings_baseline(pol) or is_hybrid_kings(pol)
-            thick = 2.5 if not dashed else 1.8
-            marker = "square" if is_kings_baseline(pol) else ("cross" if is_hybrid_kings(pol) else "circle")
+            color, dashed, thick, marker = policy_visual_spec(pol, idx)
             lbl = fmt_policy(pol)
 
             tips = [

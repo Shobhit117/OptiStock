@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-pytest.importorskip("svgflow")
+pytest.importorskip("svgflow", minversion="1.4.3")
 
 from opti_stock import (
     DiscreteDistribution,
@@ -44,9 +44,17 @@ def _assert_clean_html_artifact(path: Path) -> None:
     assert not unresolved, f"Unresolved ref/cite tokens in {path}: {unresolved}"
     assert "[?]" not in joined and "??" not in joined, f"Missing reference marker in {path}"
     assert "katex" in raw.lower() and "sf-math" in joined, f"Expected bundled KaTeX math in {path}"
+    if '"toc"' in raw:
+        # Ensure HTML report section titles (used in the sidebar TOC) do not contain raw KaTeX $...$
+        for m_sec in re.finditer(r'"type"\s*:\s*"section"[^}]*"title"\s*:\s*"([^"]*)"', joined):
+            assert "$" not in m_sec.group(1), f"KaTeX delimiter found in TOC section title: {m_sec.group(1)!r}"
 
 
 def test_discrete_distribution_to_svgflow_and_flow() -> None:
+    import re
+    import xml.etree.ElementTree as ET
+    from opti_stock.reporting.labels import POLICY_VISUALS, policy_visual_spec
+
     dist = DiscreteDistribution.from_parametric("nbinom", (3, 0.45))
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always", UserWarning)
@@ -61,6 +69,29 @@ def test_discrete_distribution_to_svgflow_and_flow() -> None:
     assert "<svg" in svg_fig and "NB2 Demand" in svg_fig
     assert "<svg" in svg_single and "NB2 PMF Only" in svg_single
     assert "<svg" in svg_flow and "DDLT" in svg_flow
+
+    # Verify zero bounding-box overlap across all Flow nodes
+    root = ET.fromstring(svg_flow)
+    boxes: list[tuple[float, float, float, float]] = []
+    for el in root.iter():
+        if el.tag.endswith("rect") and el.attrib.get("rx"):
+            w = float(el.attrib["width"])
+            h = float(el.attrib["height"])
+            m = re.search(r"translate\(([-\d.]+)\s+([-\d.]+)\)", el.attrib.get("transform", ""))
+            if m:
+                x0, y0 = float(m.group(1)), float(m.group(2))
+                boxes.append((x0, y0, x0 + w, y0 + h))
+    assert len(boxes) == 6
+    for i in range(len(boxes)):
+        for j in range(i + 1, len(boxes)):
+            ax0, ay0, ax1, ay1 = boxes[i]
+            bx0, by0, bx1, by1 = boxes[j]
+            overlaps = (ax0 < bx1 + 20) and (ax1 + 20 > bx0) and (ay0 < by1 + 20) and (ay1 + 20 > by0)
+            assert not overlaps, f"Flow nodes {i} and {j} overlap or have <20px clearance: {boxes[i]} vs {boxes[j]}"
+
+    # Verify all 10 newsvendor policies have 10 unique colors
+    nv_pols = [p for p in POLICY_VISUALS if p.startswith("nv_")]
+    assert len({policy_visual_spec(p)[0] for p in nv_pols}) == len(nv_pols)
 
 
 def test_forecast_report_and_slides(tmp_path: Path) -> None:
