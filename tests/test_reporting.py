@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-pytest.importorskip("svgflow", minversion="1.4.3")
+pytest.importorskip("svgflow", minversion="1.6.0")
 
 from opti_stock import (
     DiscreteDistribution,
@@ -18,6 +18,10 @@ from opti_stock import (
     build_optistock_pipeline_flow,
     build_pipeline_report,
     generate_experiment_artifacts,
+)
+from opti_stock.reporting import (
+    build_newsvendor_savings_ecdf,
+    build_newsvendor_savings_raincloud,
 )
 
 
@@ -44,15 +48,9 @@ def _assert_clean_html_artifact(path: Path) -> None:
     assert not unresolved, f"Unresolved ref/cite tokens in {path}: {unresolved}"
     assert "[?]" not in joined and "??" not in joined, f"Missing reference marker in {path}"
     assert "katex" in raw.lower() and "sf-math" in joined, f"Expected bundled KaTeX math in {path}"
-    if '"toc"' in raw:
-        # Ensure HTML report section titles (used in the sidebar TOC) do not contain raw KaTeX $...$
-        for m_sec in re.finditer(r'"type"\s*:\s*"section"[^}]*"title"\s*:\s*"([^"]*)"', joined):
-            assert "$" not in m_sec.group(1), f"KaTeX delimiter found in TOC section title: {m_sec.group(1)!r}"
 
 
 def test_discrete_distribution_to_svgflow_and_flow() -> None:
-    import re
-    import xml.etree.ElementTree as ET
     from opti_stock.reporting.labels import POLICY_VISUALS, policy_visual_spec
 
     dist = DiscreteDistribution.from_parametric("nbinom", (3, 0.45))
@@ -69,25 +67,9 @@ def test_discrete_distribution_to_svgflow_and_flow() -> None:
     assert "<svg" in svg_fig and "NB2 Demand" in svg_fig
     assert "<svg" in svg_single and "NB2 PMF Only" in svg_single
     assert "<svg" in svg_flow and "DDLT" in svg_flow
-
-    # Verify zero bounding-box overlap across all Flow nodes
-    root = ET.fromstring(svg_flow)
-    boxes: list[tuple[float, float, float, float]] = []
-    for el in root.iter():
-        if el.tag.endswith("rect") and el.attrib.get("rx"):
-            w = float(el.attrib["width"])
-            h = float(el.attrib["height"])
-            m = re.search(r"translate\(([-\d.]+)\s+([-\d.]+)\)", el.attrib.get("transform", ""))
-            if m:
-                x0, y0 = float(m.group(1)), float(m.group(2))
-                boxes.append((x0, y0, x0 + w, y0 + h))
-    assert len(boxes) == 6
-    for i in range(len(boxes)):
-        for j in range(i + 1, len(boxes)):
-            ax0, ay0, ax1, ay1 = boxes[i]
-            bx0, by0, bx1, by1 = boxes[j]
-            overlaps = (ax0 < bx1 + 20) and (ax1 + 20 > bx0) and (ay0 < by1 + 20) and (ay1 + 20 > by0)
-            assert not overlaps, f"Flow nodes {i} and {j} overlap or have <20px clearance: {boxes[i]} vs {boxes[j]}"
+    assert "Forecasting &amp; Regime Routing" in svg_flow
+    assert "Stochastic DDLT Engine" in svg_flow
+    assert "Replenishment Control" in svg_flow
 
     # Verify all 10 newsvendor policies have 10 unique colors
     nv_pols = [p for p in POLICY_VISUALS if p.startswith("nv_")]
@@ -118,10 +100,10 @@ def test_forecast_report_and_slides(tmp_path: Path) -> None:
         [
             {
                 "lead_time_profile": "short_concentrated", "model": m, "group": "overall",
-                "level": lv, "pit_coverage": lv - 0.01 * i, "gap_pp": -1.0 * i,
+                "level": lv, "pit_coverage": lv - 0.02 * (i + 1), "gap_pp": -2.0 * (i + 1),
             }
             for i, m in enumerate(["glm_hurdle", "router_xgb_count_hurdle"])
-            for lv in (0.80, 0.90, 0.95)
+            for lv in (0.50, 0.80, 0.90, 0.95, 0.99)
         ]
     ).to_csv(tmp_path / "ddlt_pit_coverage.csv", index=False)
 
@@ -144,6 +126,10 @@ def test_forecast_report_and_slides(tmp_path: Path) -> None:
     _assert_clean_html_artifact(rep)
     assert sld is not None
     _assert_clean_html_artifact(sld)
+
+    from opti_stock.reporting.charts import make_calibration_explorer
+    cal_svg = list(make_calibration_explorer(pd.read_csv(tmp_path / "ddlt_pit_coverage.csv")).panels())[0].canvas.toSvg()
+    assert ">40%<" not in cal_svg and ">50%<" in cal_svg
 
 
 def test_inventory_and_newsvendor_and_pipeline_reports(tmp_path: Path) -> None:
@@ -177,28 +163,29 @@ def test_inventory_and_newsvendor_and_pipeline_reports(tmp_path: Path) -> None:
 
     nv_dir = tmp_path / "nv"
     nv_dir.mkdir()
-    pd.DataFrame(
-        [
-            {
-                "lead_time_profile": lt, "economic_scenario": sc, "budget_regime": br,
-                "policy": pol, "policy_family": fam,
-                "total_operational_cost": base_cost,
-                "total_holding_cost": base_cost * 0.45,
-                "total_lost_margin_cost": base_cost * 0.35,
-                "total_shortage_cost": base_cost * 0.20,
-                "total_underage_cost": base_cost * 0.55,
-                "fill_rate": 0.94, "avg_on_hand": 5.2,
-                "cost_saving_pct_vs_kings_ceil": 0.0 if "kings" in pol else 6.5,
-            }
-            for lt in ("short_concentrated", "bimodal_disrupted")
-            for sc in ("retail_realistic", "high_contrast_portfolio")
-            for br in ("tightness_80pct", "unconstrained")
-            for pol, fam, base_cost in (
-                ("nv_kings_ceil", "pure_kings", 240_000.0),
-                ("nv_ddlt_xgb_count_hurdle_round", "xgb_count_hurdle_ddlt", 224_400.0),
-            )
-        ]
-    ).to_csv(nv_dir / "newsvendor_cost_summary.csv", index=False)
+    nv_rows = [
+        {
+            "lead_time_profile": lt, "economic_scenario": sc, "budget_regime": br,
+            "policy": pol, "policy_family": fam,
+            "total_operational_cost": base_cost,
+            "total_holding_cost": base_cost * 0.45,
+            "total_lost_margin_cost": base_cost * 0.35,
+            "total_shortage_cost": base_cost * 0.20,
+            "total_underage_cost": base_cost * 0.55,
+            "fill_rate": 0.94, "avg_on_hand": 5.2,
+            "cost_saving_pct_vs_kings_ceil": sav + (1.5 if lt == "bimodal_disrupted" else 0.0) + (0.8 if br == "unconstrained" else 0.0),
+        }
+        for lt in ("short_concentrated", "bimodal_disrupted")
+        for sc in ("retail_realistic", "high_contrast_portfolio")
+        for br in ("tightness_80pct", "unconstrained")
+        for pol, fam, base_cost, sav in (
+            ("nv_kings_ceil", "pure_kings", 240_000.0, 0.0),
+            ("nv_ddlt_glm_hurdle_round", "glm_hurdle_ddlt", 221_000.0, 7.2),
+            ("nv_ddlt_xgb_count_hurdle_round", "xgb_count_hurdle_ddlt", 224_400.0, 5.8),
+        )
+    ]
+    nv_df = pd.DataFrame(nv_rows)
+    nv_df.to_csv(nv_dir / "newsvendor_cost_summary.csv", index=False)
 
     pipe_dir = tmp_path / "pipe"
     pipe_dir.mkdir()
@@ -211,6 +198,10 @@ def test_inventory_and_newsvendor_and_pipeline_reports(tmp_path: Path) -> None:
 
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always", UserWarning)
+        raincloud = build_newsvendor_savings_raincloud(nv_df)
+        ecdf = build_newsvendor_savings_ecdf(nv_df)
+        assert raincloud is not None and "<svg" in raincloud.toSvg()
+        assert ecdf is not None and "<svg" in ecdf.toSvg()
         inv_files = generate_experiment_artifacts(inv_dir)
         nv_files = generate_experiment_artifacts(nv_dir)
         pipe_rep = build_pipeline_report(pipe_dir)

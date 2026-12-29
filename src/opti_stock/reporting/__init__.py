@@ -11,7 +11,9 @@ from opti_stock.reporting.builders import (
 )
 from opti_stock.reporting.charts import (
     build_iso_service_heatmap,
+    build_newsvendor_savings_ecdf,
     build_newsvendor_savings_heatmap,
+    build_newsvendor_savings_raincloud,
     build_optistock_pipeline_flow,
     build_pareto_frontier_figure,
     build_stacked_cost_plot,
@@ -32,7 +34,9 @@ __all__ = [
     "build_iso_service_heatmap",
     "build_m5_suite_report",
     "build_newsvendor_report",
+    "build_newsvendor_savings_ecdf",
     "build_newsvendor_savings_heatmap",
+    "build_newsvendor_savings_raincloud",
     "build_optistock_pipeline_flow",
     "build_pareto_frontier_figure",
     "build_pipeline_report",

@@ -160,6 +160,19 @@ _LAZY_EXPORTS: dict[str, str] = {
     "generate_experiment_artifacts": "reporting.builders",
     "plot_discrete_distribution": "reporting.charts",
     "build_optistock_pipeline_flow": "reporting.charts",
+    # partitioned / out-of-core execution
+    "StorageBackend": "partitioned.storage",
+    "LocalStorageBackend": "partitioned.storage",
+    "register_storage_backend": "partitioned.storage",
+    "registered_storage_backends": "partitioned.storage",
+    "resolve_storage_backend": "partitioned.storage",
+    "HiveDataset": "partitioned.hive",
+    "PartitionedWorkspace": "partitioned.workspace",
+    "PartitionContext": "partitioned.runner",
+    "PartitionResult": "partitioned.runner",
+    "PartitionedRunSummary": "partitioned.runner",
+    "PartitionedPipelineRunner": "partitioned.runner",
+    "shard_partitions": "partitioned.runner",
     # utils
     "setup_logging": "logging_utils",
 }

@@ -60,6 +60,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Also auto-generate individual HTML reports and slide decks inside every subdirectory of --output-root.",
     )
+    parser.add_argument(
+        "--export-pdf",
+        action="store_true",
+        help="Also export PDF copies of the master report and slide deck (requires optional svgflow[playwright]).",
+    )
     return parser.parse_args(argv)
 
 
@@ -81,6 +86,7 @@ def main(argv: list[str] | None = None) -> int:
         report_path=report_path,
         slides_path=slides_path,
         generate_slides=gen_slides,
+        export_pdf=args.export_pdf,
     )
     print(f"wrote {rep}")
     if sld is not None:
