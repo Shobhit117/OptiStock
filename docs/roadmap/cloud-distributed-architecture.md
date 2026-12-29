@@ -1,7 +1,7 @@
 # OptiStock Distributed & Cloud Architecture Roadmap (Local → GCS / GCP)
 
-> **Status:** Architectural Proposal & Implementation Roadmap  
-> **Scope:** Out-of-core Hive-partitioned execution on local disk (Phase 1), followed by horizontal multi-VM execution on Google Cloud Platform (GCP) backed by Google Cloud Storage (GCS) (Phases 2–4).
+> **Status:** Phase 1 Implemented (Local Disk); Phases 2–4 Planned (GCS / GCP)  
+> **Scope:** Out-of-core Hive-partitioned execution on local disk (Phase 1 — **done**), followed by horizontal multi-VM execution on Google Cloud Platform (GCP) backed by Google Cloud Storage (GCS) (Phases 2–4).
 
 ---
 
@@ -162,39 +162,124 @@ flowchart TB
 
 ---
 
-## 5. Phased Implementation Roadmap
+## 5. Extending `opti_stock.partitioned` to Google Cloud Storage (`gs://`)
 
-### Phase 1 — Local Out-of-Core Hive-Partitioned Framework *(Current Focus)*
+Phase 1 was deliberately designed so that moving from local disk to GCS requires **zero changes** to `HiveDataset`, `PartitionedWorkspace`, `PartitionedPipelineRunner`, or any forecaster class (`GLMForecaster`, `CatBoost*`, `XGBoost*`, `RegimeRouterForecaster`).
+
+### How the Plug-In Architecture Works
+
+All I/O in `opti_stock.partitioned` goes through [`StorageBackend`](../../src/opti_stock/partitioned/storage.py) and its URI-scheme registry (`register_storage_backend` / `resolve_storage_backend`):
+
+1. **Parquet reads & writes (`HiveDataset`):** Uses `backend.pyarrow_fs()` (`pyarrow.fs.FileSystem`) for dataset discovery/reads and `backend.write_bytes(...)` for atomic single-partition writes.
+2. **Model bundle persistence (`PartitionedWorkspace.save_forecaster` / `load_forecaster`):** Uses `backend.stage_directory_for_write(remote_dir)` and `backend.stage_directory_for_read(remote_dir)`:
+   - On `LocalStorageBackend`, both hooks are **zero-copy** (they yield the local directory directly).
+   - On `StorageBackend` (inherited by any remote backend like GCS), they automatically yield a temporary local `Path` so existing binary model formats (CatBoost `.cbm`, XGBoost `.ubj`, GLM `.json`/`.npz`) save and load unchanged, then upload/download the directory contents to/from `gs://` on exit/enter.
+3. **Worker sharding (`PartitionedPipelineRunner`):** Every stage (`run_train`, `run_inference`, `run_simulation`, `run_all`) already accepts `task_index` and `task_count` via `shard_partitions(...)`, mapping 1:1 to GCP Cloud Batch's `BATCH_TASK_INDEX` and `BATCH_TASK_COUNT` environment variables.
+
+### Minimal Blueprint for `GCSStorageBackend`
+
+When ready for Phase 2, add `src/opti_stock/partitioned/gcs.py` (with optional extra `gcsfs` or `pyarrow`'s native `GcsFileSystem`):
+
+```python
+from pathlib import Path
+import pyarrow.fs as pafs
+from opti_stock.partitioned.storage import StorageBackend, register_storage_backend
+
+
+class GCSStorageBackend(StorageBackend):
+    scheme: str = "gs"
+
+    def __init__(self) -> None:
+        # Option A (native C++ PyArrow): pafs.GcsFileSystem()
+        # Option B (fsspec / gcsfs):
+        #   import gcsfs
+        #   self._fs = pafs.PyFileSystem(pafs.FSSpecHandler(gcsfs.GCSFileSystem()))
+        self._fs = pafs.GcsFileSystem()
+
+    def pyarrow_fs(self) -> pafs.FileSystem:
+        return self._fs
+
+    def normalize_path(self, uri_or_path: str | Path) -> str:
+        raw = str(uri_or_path).strip()
+        return raw[len("gs://") :] if raw.startswith("gs://") else raw.lstrip("/")
+
+    def exists(self, path: str) -> bool:
+        info = self._fs.get_file_info(self.normalize_path(path))
+        return info.type != pafs.FileType.NotFound
+
+    def makedirs(self, path: str) -> None:
+        pass  # GCS uses flat object prefixes; no directory creation needed
+
+    def list_dir(self, path: str) -> list[str]:
+        norm = self.normalize_path(path).rstrip("/")
+        if not self.exists(norm):
+            return []
+        infos = self._fs.get_file_info(pafs.FileSelector(norm, recursive=False))
+        return sorted(info.path for info in infos)
+
+    def read_bytes(self, path: str) -> bytes:
+        with self._fs.open_input_stream(self.normalize_path(path)) as fh:
+            return fh.read()
+
+    def write_bytes(self, path: str, data: bytes) -> None:
+        # GCS object writes are atomic at finalize time
+        with self._fs.open_output_stream(self.normalize_path(path)) as fh:
+            fh.write(data)
+
+    def remove_tree(self, path: str) -> None:
+        norm = self.normalize_path(path)
+        info = self._fs.get_file_info(norm)
+        if info.type == pafs.FileType.Directory:
+            self._fs.delete_dir(norm)
+        elif info.type == pafs.FileType.File:
+            self._fs.delete_file(norm)
+
+
+register_storage_backend("gs", GCSStorageBackend)
+```
+
+Once registered, switching a local pipeline to GCS is a **one-line URI change**:
+
+```python
+# Local disk (today):
+ws = PartitionedWorkspace("data/runs/exp_001", partition_cols=["store_id"])
+
+# Google Cloud Storage (Phase 2):
+ws = PartitionedWorkspace("gs://my-optistock-bucket/runs/exp_001", partition_cols=["store_id"])
+```
+
+### GCS Implementation Notes to Keep in Mind
+- **Authentication:** Uses Google Application Default Credentials (`gcloud auth application-default login` locally; attached Service Account IAM role on Cloud Batch VMs — no static key files needed).
+- **Atomic writes:** GCS object uploads are already atomic (readers never see half-written objects), so `write_bytes` does not need temp-file renames.
+- **Directory listing:** Because GCS simulates directories via `/` prefixes, `list_partitions()` only scans prefix metadata (never reads Parquet bytes).
+
+---
+
+## 6. Phased Implementation Roadmap
+
+### Phase 1 — Local Out-of-Core Hive-Partitioned Framework *(Completed)*
 - **Goal:** Run the full OptiStock pipeline (`partition -> train -> predict/ddlt -> newsvendor -> simulate`) on a single PC with memory bounded by **one partition at a time**.
-- **Deliverables:**
-  1. `opti_stock.storage` (or `opti_stock.partitioned`):
-     - `HiveDataset`: write/partition raw tables into Hive-style Parquet (`col=val/part-*.parquet`), list partitions, read a single partition with predicate pushdown & column projection.
-     - `StorageBackend` abstraction built on `pyarrow.fs` / `fsspec` (local filesystem now; `gs://` drop-in later).
-  2. Partitioned stage runners:
-     - `PartitionedRunner` / `PartitionedPipeline` supporting:
-       - **Training** per partition (saving one forecaster bundle per partition key),
-       - **Inference + DDLT** per partition,
-       - **Newsvendor** per constraint partition,
-       - **Simulation** per entity/location partition,
-       - **Fused end-to-end execution** (keeps `DiscreteDistribution` in memory per partition, writes only Parquet results),
-       - **Idempotent checkpointing** (`_checkpoints/<key>.done.json`) and resume on failure.
-  3. Optional local multi-process execution (`max_workers > 1`) using the same worker entrypoint.
-  4. Unit & integration tests verifying numerical parity between in-memory execution and partitioned out-of-core execution.
+- **Delivered:**
+  1. [`src/opti_stock/partitioned/storage.py`](../../src/opti_stock/partitioned/storage.py): `StorageBackend` ABC, `LocalStorageBackend` (atomic writes + zero-copy directory staging), and URI scheme registry (`register_storage_backend`, `resolve_storage_backend`).
+  2. [`src/opti_stock/partitioned/hive.py`](../../src/opti_stock/partitioned/hive.py): `HiveDataset` with `write_dataframe`, streaming out-of-core `partition_from_parquet` / `partition_from_csv`, metadata-only `list_partitions`, single-partition `read_partition(key, columns=...)`, and atomic `write_partition`.
+  3. [`src/opti_stock/partitioned/workspace.py`](../../src/opti_stock/partitioned/workspace.py): `PartitionedWorkspace` managing `manifest.json`, broadcast tables, Hive input/output datasets, staged forecaster bundles, and atomic `_checkpoints/<stage>__<key>.done.json` markers.
+  4. [`src/opti_stock/partitioned/runner.py`](../../src/opti_stock/partitioned/runner.py): `PartitionedPipelineRunner` supporting fused (`run_all`) and staged (`run_train`, `run_inference`, `run_simulation`) execution with `gc.collect()`, checkpoint resume, `max_workers`, and `task_index`/`task_count` sharding.
+  5. [`tests/test_partitioned_framework.py`](../../tests/test_partitioned_framework.py): Unit & end-to-end parity tests verifying exact numerical equivalence with monolithic in-memory Hurdle GLM (`GLMForecaster(hurdle=True)`) across training, DDLT, constrained newsvendor, and inventory simulation.
 
-### Phase 2 — Containerization & GCS Storage Backend
-- **Goal:** Make the Phase 1 framework read/write `gs://` URIs seamlessly and run inside Docker.
+### Phase 2 — Containerization & GCS Storage Backend *(Next)*
+- **Goal:** Register `GCSStorageBackend` for `gs://` URIs and package the worker in Docker.
 - **Deliverables:**
-  1. Add optional `[cloud]` extras in `pyproject.toml` (`gcsfs`, `fsspec`).
-  2. Verify `HiveDataset` and model bundle `save()`/`load()` work against `gs://` (with local temp staging for CatBoost/XGBoost binary files if needed).
-  3. Production `Dockerfile` (CPU and CUDA variants) + CLI entrypoint:
+  1. Add optional `[cloud]` extras in `pyproject.toml` (`gcsfs`, `fsspec`, `google-cloud-batch`).
+  2. Implement and register `GCSStorageBackend` (`src/opti_stock/partitioned/gcs.py`) following the blueprint in Section 5, plus integration tests against `fake-gcs-server` or a dev GCS bucket.
+  3. Production `Dockerfile` (CPU and CUDA variants) + CLI worker entrypoint:
      ```bash
-     python -m opti_stock.distributed.worker \
+     python -m opti_stock.partitioned.worker \
        --run-uri gs://my-bucket/runs/exp_001 \
        --stage all \
        --task-index $BATCH_TASK_INDEX \
        --task-count $BATCH_TASK_COUNT
      ```
-  4. Local smoke test with Docker + fake-gcs-server or a dev GCS bucket.
+  4. Local smoke test with Docker + `fake-gcs-server`.
 
 ### Phase 3 — GCP Cloud Batch Multi-VM Execution
 - **Goal:** Distribute partitions across $N$ Spot VMs on GCP with automatic retries and aggregation.
@@ -213,7 +298,7 @@ flowchart TB
 
 ---
 
-## 6. Open Design Decisions to Confirm
+## 7. Open Design Decisions to Confirm
 
 1. **Global vs. Per-Group Models in Cloud Mode:**  
    Most OptiStock workflows train per `train_groups` (e.g., per `store_id` or `(store_id, cat_id)`), which maps 1:1 to independent workers. If you also plan to train a *single global* XGBoost/CatBoost model across all stores at once, that stage would run on one large GPU VM while inference/DDLT/Newsvendor/simulation fan out across Spot CPU VMs.
